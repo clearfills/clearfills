@@ -124,7 +124,7 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 | `clearfills mcp` | Start the local stdio MCP server (`clearfills_firewall` by default; pass `--ibkr` to enable IBKR execution tools). |
 | `clearfills watch` | Local execution worker: claims approved orders, verifies Ed25519 ticket + optional `py_webauthn` passkey, checks 50 bps slippage guard, and routes to IBKR (`--dry-run` supported). |
 | `clearfills sync` | Sync read-only balances and positions from IBKR, EVM wallets, or a local snapshot to ClearFills Cloud. |
-| `clearfills validate` | Validate `.clearfills.yaml` and enforce fail-closed paper/live IBKR safety gates (`allow_live` + `CLEARFILLS_ALLOW_LIVE=1`). |
+| `clearfills validate` | Validate `.clearfills.yaml` and enforce fail-closed paper/live IBKR safety gates (`allow_live` + `CLEARFILLS_ALLOW_LIVE=1`). With `--returns`, `--trial-ledger` or `--forward-log`: offline Deflated Sharpe, trial-ledger and forward-call checks ([docs/EVIDENCE.md](docs/EVIDENCE.md)). |
 | `clearfills redteam` | Run a 3-step live or `--local` offline firewall test (rogue market order, missing stop-loss, attestation replay). |
 | `clearfills benchmark` | Run the 25-scenario adversarial safety benchmark against the local `FirewallService` (`--json` supported). |
 | `clearfills compile-policy` | Deterministically compile plain-English risk rules into a verified `RiskPolicy` YAML (`--output`, `--json`). |
