@@ -60,8 +60,9 @@ def _armed_ks(tmp_path: Path, name: str = "ks.json") -> KillSwitch:
 
 def test_aligned_risk_policy_defaults() -> None:
     policy = RiskPolicy()
-    assert policy.max_risk_per_trade_pct == 1.5
-    assert policy.max_daily_loss_pct == 3.0
+    # v0.9.0: defaults aligned with the clearfills.com console (1% per trade, -2% daily loss).
+    assert policy.max_risk_per_trade_pct == 1.0
+    assert policy.max_daily_loss_pct == 2.0
     assert policy.max_position_concentration_pct == 20.0
     assert policy.max_daily_cumulative_notional_usd == 200_000.0
     assert policy.max_orders_per_minute == 10
