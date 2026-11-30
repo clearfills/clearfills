@@ -2,7 +2,7 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
 
-## 0.9.3 (unreleased)
+## 0.9.3 (2026-11-30)
 
 Fixes from an independent review of 0.9.2. Verdicts under the default policy are unchanged (30,000 random
 cases compared against 0.9.2: approvals, reason codes, metrics and order hashes identical).
