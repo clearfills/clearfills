@@ -144,6 +144,13 @@ class RiskPolicy(BaseModel):
         ),
     )
     no_entries_after_et: Optional[str] = Field(default=None)
+    require_day_start_equity: bool = Field(
+        default=False,
+        description=(
+            "Fail closed (BLOCKED_PREV_SESSION_MISSING) on new entries unless the portfolio carries equity from the "
+            "close of the immediately previous exchange session (day_start_equity_usd + day_start_session)."
+        ),
+    )
     require_monitor_heartbeat: bool = Field(
         default=False,
         description=(
@@ -454,12 +461,50 @@ def evaluate_proposal(
             f"SELL quantity {proposal.quantity} exceeds held long quantity {held_qty} and allow_shorting=False",
         )
 
-    # 5. Daily loss circuit breaker
-    if portfolio.daily_loss_pct >= policy.max_daily_loss_pct:
+    # 5. Daily loss circuit breaker (worst of reported daily P&L and drawdown vs previous-session equity)
+    effective_daily_loss_pct = max(portfolio.daily_loss_pct, portfolio.day_start_loss_pct)
+    if portfolio.day_start_equity_usd is not None:
+        metrics["day_start_equity_usd"] = portfolio.day_start_equity_usd
+        metrics["day_start_session"] = (
+            portfolio.day_start_session.isoformat() if portfolio.day_start_session is not None else None
+        )
+        metrics["day_start_loss_pct"] = round(portfolio.day_start_loss_pct, 4)
+    metrics["effective_daily_loss_pct"] = round(effective_daily_loss_pct, 4)
+    if effective_daily_loss_pct >= policy.max_daily_loss_pct:
         add_veto(
             "DAILY_LOSS_LIMIT_BREACHED",
-            f"Daily loss {portfolio.daily_loss_pct:.2f}% >= max_daily_loss_pct {policy.max_daily_loss_pct:.2f}%",
+            f"Daily loss {effective_daily_loss_pct:.2f}% >= max_daily_loss_pct {policy.max_daily_loss_pct:.2f}%",
         )
+
+    # 5a. Day-start equity requirement: the daily-loss check needs a known baseline (fail closed for new exposure)
+    if policy.require_day_start_equity and not is_reducing_position:
+        dse_today = proposal.created_at.astimezone(_ET).date()
+        try:
+            expected_prev = policy.exchange_calendar().previous_session(dse_today)
+        except MarketCalendarUnknownError as exc:
+            expected_prev = None
+            if "MARKET_CALENDAR_UNKNOWN" not in reason_codes:
+                add_veto("MARKET_CALENDAR_UNKNOWN", f"Cannot evaluate require_day_start_equity: {exc} (fail closed)")
+        if expected_prev is not None:
+            metrics["expected_day_start_session"] = expected_prev.isoformat()
+            if portfolio.day_start_equity_usd is None:
+                add_veto(
+                    "BLOCKED_PREV_SESSION_MISSING",
+                    f"No previous-session equity for {expected_prev.isoformat()}: daily-loss baseline unknown, "
+                    "new entries blocked",
+                )
+            elif portfolio.day_start_session is None:
+                add_veto(
+                    "BLOCKED_PREV_SESSION_MISSING",
+                    "day_start_equity_usd is not labeled with day_start_session: cannot prove it is from "
+                    f"{expected_prev.isoformat()}, new entries blocked",
+                )
+            elif portfolio.day_start_session != expected_prev:
+                add_veto(
+                    "BLOCKED_PREV_SESSION_MISSING",
+                    f"Day-start equity is from {portfolio.day_start_session.isoformat()}, not the previous session "
+                    f"{expected_prev.isoformat()} (stale baseline): new entries blocked",
+                )
 
     # 6. Max open positions (only applies when opening a new symbol exposure)
     if held_qty == 0 and portfolio.open_position_count >= policy.max_open_positions:
