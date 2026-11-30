@@ -1201,6 +1201,99 @@ def _cmd_compile_policy(args: argparse.Namespace) -> int:
     return 0 if result.self_test_passed else 1
 
 
+def _cloud_get(args: argparse.Namespace, path: str) -> dict[str, Any]:
+    """GET a ClearFills Cloud endpoint with the tenant API key. Raises SystemExit(2) without a key."""
+    api_key = (args.api_key or os.environ.get("CLEARFILLS_API_KEY", "")).strip()
+    if not api_key:
+        print("CLEARFILLS_API_KEY is not set (or pass --api-key).", file=sys.stderr)
+        raise SystemExit(2)
+    base = (args.api_url or os.environ.get("CLEARFILLS_API_URL") or DEFAULT_API_URL).rstrip("/")
+    req = urllib.request.Request(
+        f"{base}{path}",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Accept": "application/json",
+            "User-Agent": f"clearfills-cli/{__version__}",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=15.0) as resp:
+        return json.loads(resp.read().decode("utf-8") or "{}")
+
+
+def _cloud_cmd(fn: Any, args: argparse.Namespace) -> int:
+    try:
+        return fn(args)
+    except urllib.error.HTTPError as exc:
+        print(f"ClearFills Cloud returned HTTP {exc.code}.", file=sys.stderr)
+    except urllib.error.URLError as exc:
+        print(f"ClearFills Cloud unreachable: {exc.reason}", file=sys.stderr)
+    return 1
+
+
+def _cmd_rules(args: argparse.Namespace) -> int:
+    me = _cloud_get(args, "/api/v1/cloud/me")
+    if args.json:
+        keys = (
+            "mode", "max_order_notional_usd", "max_risk_per_trade_pct", "max_daily_loss_pct",
+            "max_total_heat_pct", "max_open_positions", "require_stop_loss", "allow_shorting",
+            "kill_switch_tripped",
+        )
+        print(json.dumps({k: me.get(k) for k in keys}, indent=2))
+        return 0
+
+    def yes_no(value: Any) -> str:
+        return "yes" if value else "no"
+
+    def money(value: Any) -> str:
+        return f"${value:,.0f}" if isinstance(value, (int, float)) else "-"
+
+    def pct(value: Any) -> str:
+        return f"{value:g}%" if isinstance(value, (int, float)) else "-"
+
+    rows = [
+        ("max order size", money(me.get("max_order_notional_usd"))),
+        ("max risk per trade", pct(me.get("max_risk_per_trade_pct"))),
+        ("max daily loss", pct(me.get("max_daily_loss_pct"))),
+        ("max open positions", str(me.get("max_open_positions", "-"))),
+        ("stop-loss required", yes_no(me.get("require_stop_loss"))),
+        ("short selling allowed", yes_no(me.get("allow_shorting"))),
+        ("kill switch", "TRIPPED" if me.get("kill_switch_tripped") else "off"),
+    ]
+    print(f"ClearFills rules ({me.get('mode', 'unknown')} mode)")
+    for label, value in rows:
+        print(f"  {label:<22} {value}")
+    return 0
+
+
+def _cmd_audit(args: argparse.Namespace) -> int:
+    data = _cloud_get(args, f"/api/v1/cloud/audit?limit={max(1, min(args.last, 500))}")
+    entries = data.get("entries") or []
+    if args.json:
+        print(json.dumps(data, indent=2))
+        return 0 if data.get("chain_valid") else 1
+
+    print(f"{'SEQ':>4}  {'TIME (UTC)':<19}  {'AGENT':<12} {'DECISION':<8} {'ORDER':<19} BROKEN")
+    for e in entries:
+        p = e.get("payload") or {}
+        ts = str(e.get("timestamp", ""))[:19].replace("T", " ")
+        decision = str(e.get("event_type", "")).replace("PROPOSAL_", "")
+        qty, px = p.get("quantity"), p.get("limit_price")
+        order = f"{p.get('side', '')} {qty:g} {p.get('symbol', '')}" if isinstance(qty, (int, float)) else ""
+        if isinstance(px, (int, float)):
+            order += f" @ {px:g}"
+        codes = p.get("reason_codes") or []
+        reasons = f"{len(codes)} rule{'s' if len(codes) != 1 else ''}" if codes else "-"
+        print(f"{e.get('seq', ''):>4}  {ts:<19}  {str(e.get('actor', ''))[:12]:<12} {decision:<8} {order:<19} {reasons}")
+
+    count, head = data.get("entry_count"), str(data.get("latest_hash", ""))[:12]
+    if data.get("chain_valid"):
+        print(f"\nhash chain: valid ({count} entries, head {head})")
+        return 0
+    print(f"\nhash chain: INVALID ({data.get('error')})")
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clearfills",
@@ -1226,6 +1319,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_doc.add_argument("--config", type=Path, default=None, help="Path to .clearfills.yaml.")
     p_doc.add_argument("--json", action="store_true", help="Output diagnostics as JSON.")
     p_doc.add_argument("--api-url", default=DEFAULT_API_URL, help=f"ClearFills Cloud API URL (default: {DEFAULT_API_URL}).")
+
+    # rules
+    p_rules = sub.add_parser("rules", help="Show the risk rules ClearFills Cloud enforces for your account.")
+    p_rules.add_argument("--json", action="store_true", help="Output the rules as JSON.")
+    p_rules.add_argument("--api-url", default=None, help=f"ClearFills Cloud API URL (default: {DEFAULT_API_URL}).")
+    p_rules.add_argument("--api-key", default=None, help="Override CLEARFILLS_API_KEY.")
+
+    # audit
+    p_audit = sub.add_parser("audit", help="Show recent ClearFills Cloud audit-log decisions and verify the hash chain.")
+    p_audit.add_argument("--last", type=int, default=10, help="Number of recent entries to show (default: 10, max 500).")
+    p_audit.add_argument("--json", action="store_true", help="Output entries and chain status as JSON.")
+    p_audit.add_argument("--api-url", default=None, help=f"ClearFills Cloud API URL (default: {DEFAULT_API_URL}).")
+    p_audit.add_argument("--api-key", default=None, help="Override CLEARFILLS_API_KEY.")
 
     # mcp
     p_mcp = sub.add_parser("mcp", help="Run the ClearFills stdio MCP server (firewall by default, or --ibkr).")
@@ -1326,6 +1432,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_init(args)
     if args.command == "doctor":
         return _cmd_doctor(args)
+    if args.command == "rules":
+        return _cloud_cmd(_cmd_rules, args)
+    if args.command == "audit":
+        return _cloud_cmd(_cmd_audit, args)
     if args.command == "mcp":
         return _cmd_mcp(args, extra)
     if args.command == "watch":
