@@ -25,6 +25,16 @@ CLEARFILLS_ALLOW_LIVE=1 CLEARFILLS_API_KEY="cf_sk_..." \
   clearfills-desk watch --config desk.live.yaml --once --dry-run
 ```
 
+### Desk spec (`clearfills.desk/v1`, opt-in)
+
+```bash
+clearfills-desk init --output desk.yaml --overlay desk.private.yaml
+clearfills-desk check-config desk.yaml --strict --public          # publishable base
+clearfills-desk check-config desk.yaml --overlay desk.private.yaml  # private overlay may only tighten
+```
+
+See [`docs/DESK_SPEC.md`](../../docs/DESK_SPEC.md).
+
 ## MCP Server (`clearfills-desk-mcp`)
 
 Attach `clearfills-desk-mcp` to Claude Code, Codex, or Cursor:

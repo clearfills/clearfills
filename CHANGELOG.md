@@ -2,6 +2,19 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
 
+## Unreleased
+
+### Added
+- **Desk spec `clearfills.desk/v1`** (opt-in; see [docs/DESK_SPEC.md](docs/DESK_SPEC.md)). One YAML file describes
+  a paper desk (identity, broker, `RiskPolicy`, ceilings/floors, sleeve approvals with expiry, telemetry, agent
+  roster). Private overlays are merged over a publishable base and may only tighten it. New commands
+  `clearfills desk init` and `clearfills desk check-config [--overlay ...] [--strict] [--public]` (also
+  `clearfills-desk init|check-config`); Python API `clearfills_desk.load_desk_spec`.
+- **`clearfills_firewall.policy_bounds`**: a direction for every `RiskPolicy` and `SleevePolicy` field and helpers
+  (`loosened_fields`, `bound_violations`) to check that a change only tightens a policy.
+
+No existing default, config format or evaluation result changes.
+
 ## 0.9.1 (2026-11-30)
 
 ### Added

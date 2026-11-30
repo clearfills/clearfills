@@ -72,7 +72,67 @@ def main(argv: list[str] | None = None) -> int:
     p_watch.add_argument("--once", action="store_true", help="Run a single poll cycle and exit.")
     p_watch.add_argument("--dry-run", action="store_true", help="Validate quotes & mint attestations without submitting orders.")
 
+    p_init = sub.add_parser(
+        "init",
+        help="Write a generic clearfills.desk/v1 spec (and optionally a private tighten-only overlay).",
+    )
+    p_init.add_argument("--output", type=Path, default=Path("desk.yaml"), help="Spec path (default: desk.yaml).")
+    p_init.add_argument(
+        "--overlay",
+        type=Path,
+        default=None,
+        help="Also write a private overlay example (mode 0600), e.g. desk.private.yaml.",
+    )
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing files.")
+
+    p_cc = sub.add_parser(
+        "check-config",
+        help="Validate a clearfills.desk/v1 spec plus tighten-only overlays (fail closed) and print the compiled summary.",
+    )
+    p_cc.add_argument("spec", type=Path, help="Base spec (safe to publish).")
+    p_cc.add_argument(
+        "--overlay",
+        type=Path,
+        action="append",
+        default=[],
+        help="Private overlay merged over the spec; may only tighten. Repeatable, applied in order.",
+    )
+    p_cc.add_argument("--strict", action="store_true", help="Refuse RiskPolicy fields left to ClearFills defaults.")
+    p_cc.add_argument("--public", action="store_true", help="Refuse account ids, tokens and hostnames in the base spec.")
+    p_cc.add_argument("--today", default=None, help="Evaluate sleeve expiry as of this ISO date (default: today).")
+
     args = parser.parse_args(argv)
+
+    if args.command == "init":
+        from .spec import write_example
+
+        try:
+            written = write_example(args.output, args.overlay, force=args.force)
+        except FileExistsError as exc:
+            print(json.dumps({"error": f"{exc} exists (use --force to overwrite)"}))
+            return 1
+        print(json.dumps({"written": [str(p) for p in written]}, indent=2))
+        return 0
+
+    if args.command == "check-config":
+        from datetime import date as _date
+
+        from .spec import DeskSpecError, load_desk_spec
+
+        try:
+            today = _date.fromisoformat(args.today) if args.today else None
+            compiled = load_desk_spec(
+                args.spec, args.overlay, today=today, strict=args.strict, public=args.public
+            )
+        except DeskSpecError as exc:
+            print(json.dumps({"valid": False, "errors": [sanitize_text(e) for e in exc.errors]}, indent=2))
+            return 2
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"valid": False, "errors": [sanitize_text(str(exc))]}, indent=2))
+            return 2
+        print(json.dumps(compiled.summary(), indent=2, default=str))
+        return 0
+
 
     if args.command == "watch":
         api_key = os.environ.get("CLEARFILLS_API_KEY", "").strip()
