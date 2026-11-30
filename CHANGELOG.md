@@ -27,6 +27,11 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
   the runtime two-key guard. `check-config` now requires a `risk_officer` agent when any role can trade and
   refuses overlays that drop it, strip its tools or raise broker access. See [docs/STARTER_KIT.md](docs/STARTER_KIT.md).
 
+### Security
+- The attestation authority's private key file is tightened to `0600` when loaded if group/other bits are set
+  (keys created by older releases or copied in with a permissive umask). Only the mode bits are inspected and
+  changed; the key is never read for this. A warning is logged when a file is tightened.
+
 No existing default, config format or evaluation result changes.
 
 ## 0.9.1 (2026-11-30)
