@@ -4,15 +4,34 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Any, Optional
+from typing import Any, ClassVar, Optional
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator, model_serializer
 
 
 def utc_now() -> datetime:
     """Return a timezone-aware UTC timestamp."""
     return datetime.now(timezone.utc)
+
+
+class _OmitUnsetOptionalFields(BaseModel):
+    """Leave opt-in fields out of serialized output while they are None.
+
+    Keeps the wire format of existing payloads byte-for-byte unchanged, so a newer client talking to an older
+    server (models use extra="forbid") keeps working until a caller actually sets one of these fields.
+    """
+
+    _omit_when_none: ClassVar[frozenset[str]] = frozenset()
+
+    @model_serializer(mode="wrap")
+    def _omit_unset_optional(self, handler: SerializerFunctionWrapHandler) -> Any:
+        data = handler(self)
+        if isinstance(data, dict):
+            for name in self._omit_when_none:
+                if name in data and data[name] is None:
+                    del data[name]
+        return data
 
 
 class Side(str, Enum):
@@ -40,10 +59,22 @@ class DecisionStatus(str, Enum):
     VETOED = "VETOED"
 
 
-class TradeProposal(BaseModel):
+class TradeProposal(_OmitUnsetOptionalFields):
     """Normalized pre-trade proposal emitted by any AI agent or strategy."""
 
     model_config = ConfigDict(extra="forbid")
+    _omit_when_none: ClassVar[frozenset[str]] = frozenset(
+        {
+            "signal_score",
+            "sector",
+            "asset_class",
+            "listing_country",
+            "time_in_force",
+            "outside_rth",
+            "data_as_of",
+            "data_interval",
+        }
+    )
 
     proposal_id: str = Field(default_factory=lambda: f"prop_{uuid4().hex[:16]}")
     agent_id: str = Field(..., min_length=1, description="Identifier of the proposing AI agent")
@@ -61,6 +92,29 @@ class TradeProposal(BaseModel):
     confidence: float = Field(default=0.55, ge=0.0, le=1.0, description="Agent win-probability confidence [0, 1]")
     strategy_id: str = Field(default="default", min_length=1)
     created_at: datetime = Field(default_factory=utc_now)
+    # Opt-in inputs for desk entry rules (all None by default; only read when the matching RiskPolicy rule is on).
+    signal_score: Optional[float] = Field(
+        default=None, description="Setup/signal score from an upstream analyst (RiskPolicy.min_signal_score)"
+    )
+    sector: Optional[str] = Field(default=None, description="Sector bucket (RiskPolicy.max_sector_positions)")
+    asset_class: Optional[str] = Field(
+        default=None, description="Asset class, e.g. STK or ETF (RiskPolicy.allowed_asset_classes)"
+    )
+    listing_country: Optional[str] = Field(
+        default=None, description="Listing country, e.g. US (RiskPolicy.allowed_listing_countries)"
+    )
+    time_in_force: Optional[str] = Field(
+        default=None, description="Entry time in force, e.g. DAY or GTC (RiskPolicy.require_day_time_in_force)"
+    )
+    outside_rth: Optional[bool] = Field(
+        default=None, description="Order may fill outside regular trading hours (RiskPolicy.require_regular_hours_entries)"
+    )
+    data_as_of: Optional[datetime] = Field(
+        default=None, description="Timestamp of the newest market-data bar behind the proposal (RiskPolicy.max_stale_bars)"
+    )
+    data_interval: Optional[str] = Field(
+        default=None, description="Bar interval of data_as_of: 1d, 1m, 5m, 15m, 30m, 1h/60m (default 1d)"
+    )
 
     @field_validator("venue")
     @classmethod
@@ -73,10 +127,11 @@ class TradeProposal(BaseModel):
         return v.strip().upper()
 
 
-class Position(BaseModel):
+class Position(_OmitUnsetOptionalFields):
     """Open portfolio position used for exposure, heat, and short-sale checks."""
 
     model_config = ConfigDict(extra="forbid")
+    _omit_when_none: ClassVar[frozenset[str]] = frozenset({"sector"})
 
     symbol: str = Field(..., min_length=1)
     venue: str = Field(..., min_length=1)
@@ -86,6 +141,7 @@ class Position(BaseModel):
     current_price: float = Field(..., gt=0.0)
     stop_price: Optional[float] = Field(default=None, gt=0.0)
     unrealized_pnl_usd: float = Field(default=0.0)
+    sector: Optional[str] = Field(default=None, description="Sector bucket (RiskPolicy.max_sector_positions)")
 
     @field_validator("venue")
     @classmethod
@@ -128,10 +184,13 @@ class LossSaleRecord(BaseModel):
         return v.strip().upper()
 
 
-class PortfolioSnapshot(BaseModel):
+class PortfolioSnapshot(_OmitUnsetOptionalFields):
     """Point-in-time portfolio state passed into deterministic risk evaluation."""
 
     model_config = ConfigDict(extra="forbid")
+    _omit_when_none: ClassVar[frozenset[str]] = frozenset(
+        {"equity_peak_usd", "recent_trade_wins", "pair_correlations", "measured_win_rate", "measured_payoff_ratio"}
+    )
 
     account_id: str = Field(default="DU0000000", min_length=1)
     nav_usd: float = Field(..., gt=0.0, description="Net asset value in USD")
@@ -150,6 +209,34 @@ class PortfolioSnapshot(BaseModel):
         description="Exchange session date whose close produced day_start_equity_usd",
     )
     timestamp: datetime = Field(default_factory=utc_now)
+    # Opt-in trusted inputs for desk rules (supply them from the portfolio provider, not from the proposing agent).
+    equity_peak_usd: Optional[float] = Field(
+        default=None, gt=0.0, description="Running peak account equity (RiskPolicy.max_drawdown_from_peak_pct)"
+    )
+    recent_trade_wins: Optional[list[bool]] = Field(
+        default=None, description="Closed-trade outcomes, oldest first, True = win (RiskPolicy.max_consecutive_losses)"
+    )
+    pair_correlations: Optional[dict[str, float]] = Field(
+        default=None,
+        description="Return correlations keyed 'AAA|BBB' (either order) (RiskPolicy.correlation_merge_threshold)",
+    )
+    measured_win_rate: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0, description="Measured win rate (RiskPolicy.kelly_win_rate_source='measured')"
+    )
+    measured_payoff_ratio: Optional[float] = Field(
+        default=None, gt=0.0, description="Measured average win / average loss (kelly_win_rate_source='measured')"
+    )
+
+    def correlation(self, a: str, b: str) -> Optional[float]:
+        """Correlation between two symbols from pair_correlations (either key order); None when unknown."""
+        if not self.pair_correlations:
+            return None
+        x, y = a.strip().upper(), b.strip().upper()
+        for key in (f"{x}|{y}", f"{y}|{x}"):
+            for k, v in self.pair_correlations.items():
+                if k.strip().upper() == key:
+                    return float(v)
+        return None
 
     @property
     def gross_exposure_usd(self) -> float:

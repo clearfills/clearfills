@@ -24,6 +24,7 @@ class Direction(str, Enum):
     FALSE = "false"                    # bool; False is stricter
     SUBSET = "subset"                  # list allowlist; removing items is stricter
     SUPERSET = "superset"              # list blocklist; adding items is stricter
+    OPTIONAL_SUBSET = "optional_subset"  # list allowlist; None = everything allowed (loosest); shrinking is stricter
     OPTIONAL_EARLIER_HHMM = "optional_earlier_hhmm"  # "HH:MM" cutoff; None = off; earlier is stricter
     NEUTRAL = "neutral"                # no risk meaning (labels, paths); any change allowed
     FIXED = "fixed"                    # no safe direction; may not be changed by an overlay
@@ -65,6 +66,22 @@ RISK_POLICY_DIRECTIONS: dict[str, Direction] = {
     # Where the heartbeat file lives is deployment-specific (usually private); not a limit.
     "monitor_heartbeat_path": Direction.NEUTRAL,
     "max_gross_exposure_pct": Direction.OPTIONAL_LOWER,
+    # Opt-in desk entry rules
+    "min_signal_score": Direction.OPTIONAL_HIGHER,
+    "max_sector_positions": Direction.OPTIONAL_LOWER,
+    # More pairs merge into one bet as the threshold falls, so lower is stricter.
+    "correlation_merge_threshold": Direction.OPTIONAL_LOWER,
+    "max_drawdown_from_peak_pct": Direction.OPTIONAL_LOWER,
+    "max_consecutive_losses": Direction.OPTIONAL_LOWER,
+    "max_stale_bars": Direction.OPTIONAL_LOWER,
+    "require_day_time_in_force": Direction.TRUE,
+    "require_regular_hours_entries": Direction.TRUE,
+    "allowed_asset_classes": Direction.OPTIONAL_SUBSET,
+    "allowed_listing_countries": Direction.OPTIONAL_SUBSET,
+    "max_net_exposure_pct": Direction.OPTIONAL_LOWER,
+    "unstopped_position_heat_pct": Direction.HIGHER,
+    # Switching Kelly inputs is not monotone (either can be larger), so only the base sets it.
+    "kelly_win_rate_source": Direction.FIXED,
     # Sleeves override parent limits (possibly looser); compared field by field via SLEEVE_DIRECTIONS.
     "sleeves": Direction.FIXED,
     "is_us_tax_person": Direction.TRUE,
@@ -153,6 +170,13 @@ def is_looser(direction: Direction, base: Any, new: Any) -> Optional[str]:
         return f"changed {base} -> {new} (false is stricter)" if (not bool(base) and bool(new)) else None
     if direction == Direction.SUBSET:
         added = {_key(x) for x in (new or [])} - {_key(x) for x in (base or [])}
+        return f"adds {sorted(added)} to an allowlist" if added else None
+    if direction == Direction.OPTIONAL_SUBSET:
+        if new is None:
+            return f"allowlist removed (was {base}): everything allowed"
+        if base is None:
+            return None
+        added = {_key(x) for x in new} - {_key(x) for x in base}
         return f"adds {sorted(added)} to an allowlist" if added else None
     if direction == Direction.SUPERSET:
         removed = {_key(x) for x in (base or [])} - {_key(x) for x in (new or [])}

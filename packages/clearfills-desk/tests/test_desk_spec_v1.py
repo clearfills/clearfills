@@ -265,3 +265,17 @@ def test_cli_init_and_check_config(tmp_path: Path, capsys: pytest.CaptureFixture
     assert desk_main(["check-config", str(spec), "--overlay", str(bad)]) == 2
     out = json.loads(capsys.readouterr().out)
     assert out["valid"] is False and any("max_daily_loss_pct" in e for e in out["errors"])
+
+
+def test_overlay_tightens_opt_in_desk_rules(tmp_path: Path) -> None:
+    base = _base(tmp_path, min_signal_score=7.0, max_sector_positions=2, allowed_listing_countries=["US"])
+    ok = _write(tmp_path, "ok.yaml", {"risk": {"min_signal_score": 8.0, "max_sector_positions": 1,
+                                              "max_drawdown_from_peak_pct": 10.0}})
+    compiled = load_desk_spec(base, [ok], env={})
+    assert compiled.policy.min_signal_score == 8.0
+    assert compiled.policy.max_drawdown_from_peak_pct == 10.0
+    bad = _write(tmp_path, "bad.yaml", {"risk": {"min_signal_score": 5.0, "allowed_listing_countries": None}})
+    with pytest.raises(DeskSpecError) as ei:
+        load_desk_spec(base, [bad], env={})
+    joined = "\n".join(ei.value.errors)
+    assert "risk.min_signal_score" in joined and "risk.allowed_listing_countries" in joined

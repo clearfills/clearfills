@@ -49,6 +49,19 @@ risk:
   max_monitor_heartbeat_age_seconds: 180.0
   monitor_heartbeat_path: state/kill_monitor.json
   max_gross_exposure_pct: 100.0
+  min_signal_score: null
+  max_sector_positions: null
+  correlation_merge_threshold: null
+  max_drawdown_from_peak_pct: null
+  max_consecutive_losses: null
+  max_stale_bars: null
+  require_day_time_in_force: false
+  require_regular_hours_entries: false
+  allowed_asset_classes: null
+  allowed_listing_countries: null
+  max_net_exposure_pct: null
+  unstopped_position_heat_pct: 10.0
+  kelly_win_rate_source: proposal_confidence
   sleeves: {}
   is_us_tax_person: false
   pfic_symbols:

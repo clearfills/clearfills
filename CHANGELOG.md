@@ -13,6 +13,14 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
 - **`clearfills_firewall.policy_bounds`**: a direction for every `RiskPolicy` and `SleevePolicy` field and helpers
   (`loosened_fields`, `bound_violations`) to check that a change only tightens a policy.
 
+- **Opt-in desk entry rules** on `RiskPolicy` (all off by default; never block risk-reducing orders; fail closed
+  when on and the input is missing): `min_signal_score`, `max_sector_positions`, `correlation_merge_threshold`,
+  `max_drawdown_from_peak_pct`, `max_consecutive_losses`, `max_stale_bars`, `require_day_time_in_force`,
+  `require_regular_hours_entries`, `allowed_asset_classes`, `allowed_listing_countries`, `max_net_exposure_pct`,
+  configurable `unstopped_position_heat_pct` (default 10.0, the previous fixed value) and
+  `kelly_win_rate_source: measured`. New optional inputs on `TradeProposal`, `Position` and `PortfolioSnapshot`
+  are omitted from serialized output while unset. See [docs/DESK_RULES.md](docs/DESK_RULES.md).
+
 No existing default, config format or evaluation result changes.
 
 ## 0.9.1 (2026-11-30)

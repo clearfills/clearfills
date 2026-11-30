@@ -166,6 +166,75 @@ class RiskPolicy(BaseModel):
         description="Heartbeat JSON file read by RiskFirewall/FirewallService when no heartbeat source is injected.",
     )
     max_gross_exposure_pct: Optional[float] = Field(default=None, gt=0.0, le=500.0)
+    # --- Opt-in desk entry rules (all off by default; they never block risk-reducing orders) ---
+    min_signal_score: Optional[float] = Field(
+        default=None,
+        description="New entries need TradeProposal.signal_score >= this (SIGNAL_SCORE_MISSING / SIGNAL_SCORE_BELOW_MIN).",
+    )
+    max_sector_positions: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="New entries need TradeProposal.sector, and fewer than this many open positions in it (SECTOR_CAP_EXCEEDED).",
+    )
+    correlation_merge_threshold: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        description=(
+            "Open positions with correlation > this to the new symbol (or unknown correlation) count as ONE bet with it: "
+            "their open risk plus the new trade's risk must fit max_risk_per_trade_pct (CORRELATED_RISK_EXCEEDED)."
+        ),
+    )
+    max_drawdown_from_peak_pct: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=100.0,
+        description="Block new entries while NAV is this far or more below PortfolioSnapshot.equity_peak_usd.",
+    )
+    max_consecutive_losses: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Block new entries after this many losing trades in a row (PortfolioSnapshot.recent_trade_wins).",
+    )
+    max_stale_bars: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Block new entries when TradeProposal.data_as_of is missing, in the future, or this many bars old. Daily "
+            "bars count weekdays strictly between the bar and today (holidays count, which is conservative)."
+        ),
+    )
+    require_day_time_in_force: bool = Field(
+        default=False, description="New entries must be TradeProposal.time_in_force == 'DAY' (missing is refused)."
+    )
+    require_regular_hours_entries: bool = Field(
+        default=False, description="New entries must state outside_rth = false (missing is refused)."
+    )
+    allowed_asset_classes: Optional[list[str]] = Field(
+        default=None, description="If set, new entries need TradeProposal.asset_class in this list."
+    )
+    allowed_listing_countries: Optional[list[str]] = Field(
+        default=None, description="If set, new entries need TradeProposal.listing_country in this list."
+    )
+    max_net_exposure_pct: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=500.0,
+        description="Cap on |long - short| market value after the order, as % of NAV (MAX_NET_EXPOSURE_EXCEEDED).",
+    )
+    unstopped_position_heat_pct: float = Field(
+        default=10.0,
+        gt=0.0,
+        le=100.0,
+        description="Heat counted for an open equity position without a stop, as % of its market value.",
+    )
+    kelly_win_rate_source: Literal["proposal_confidence", "measured"] = Field(
+        default="proposal_confidence",
+        description=(
+            "proposal_confidence: Kelly uses the agent's confidence and the target's R:R (needs target_price). "
+            "measured: Kelly uses PortfolioSnapshot.measured_win_rate / measured_payoff_ratio when both are present."
+        ),
+    )
     sleeves: dict[str, SleevePolicy] = Field(default_factory=dict)
     is_us_tax_person: bool = Field(default=False)
     pfic_symbols: list[str] = Field(
@@ -252,8 +321,55 @@ def _compute_effective_portfolio_heat_pct(
             _, pos_sleeve = policy.resolve_sleeve(pos.symbol)
             if pos_sleeve is not None and pos_sleeve.require_stop_loss is False:
                 continue
-            total_risk_usd += pos.market_value_usd * 0.10
+            total_risk_usd += pos.market_value_usd * (policy.unstopped_position_heat_pct / 100.0)
     return (total_risk_usd / portfolio.nav_usd) * 100.0
+
+
+def _position_risk_usd(pos: Any, policy: "RiskPolicy") -> float:
+    """Open risk of one position, counted the same way as portfolio heat."""
+    if pos.stop_price is not None:
+        return abs(pos.current_price - pos.stop_price) * abs(pos.quantity)
+    if pos.venue_type == VenueType.PREDICTION_MARKET or pos.venue in {"polymarket", "kalshi"}:
+        return abs(pos.quantity) * pos.current_price
+    _, pos_sleeve = policy.resolve_sleeve(pos.symbol)
+    if pos_sleeve is not None and pos_sleeve.require_stop_loss is False:
+        return 0.0
+    return pos.market_value_usd * (policy.unstopped_position_heat_pct / 100.0)
+
+
+_INTRADAY_INTERVAL_SECONDS = {"1m": 60, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600, "60m": 3600}
+
+
+def stale_bars_status(
+    data_as_of: Optional[datetime],
+    interval: Optional[str],
+    max_stale_bars: int,
+    *,
+    now: datetime,
+) -> tuple[bool, str]:
+    """(stale, detail). Missing, future-dated (> 5 min) or unsupported-interval data counts as stale."""
+    if data_as_of is None:
+        return True, "data_as_of missing (newest market-data bar unknown)"
+    ts = data_as_of if data_as_of.tzinfo is not None else data_as_of.replace(tzinfo=_ET)
+    now_aware = now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+    ts_et, now_et = ts.astimezone(_ET), now_aware.astimezone(_ET)
+    if ts_et > now_et + timedelta(minutes=5):
+        return True, f"data_as_of {ts_et.isoformat()} is in the future"
+    iv = (interval or "1d").strip().lower()
+    if iv == "1d":
+        d0, today = ts_et.date(), now_et.date()
+        missed = 0
+        day = d0 + timedelta(days=1)
+        while day < today:
+            if day.weekday() < 5:
+                missed += 1
+            day += timedelta(days=1)
+        return missed >= max_stale_bars, f"daily bar {d0.isoformat()}: {missed} newer weekday bar(s) missing (limit {max_stale_bars})"
+    sec = _INTRADAY_INTERVAL_SECONDS.get(iv)
+    if sec is None:
+        return True, f"unsupported data_interval {interval!r}"
+    age = (now_et - ts_et).total_seconds()
+    return age >= max_stale_bars * sec, f"{iv} bar age {age:.0f}s (limit {max_stale_bars * sec}s)"
 
 
 def evaluate_proposal(
@@ -604,6 +720,89 @@ def evaluate_proposal(
         if blocked is not None:
             add_veto(blocked[0], blocked[1])
 
+    # 6d. Opt-in desk entry rules (new exposure only; every rule is off unless its RiskPolicy field is set)
+    if not is_reducing_position:
+        if policy.min_signal_score is not None:
+            if proposal.signal_score is None:
+                add_veto("SIGNAL_SCORE_MISSING", "New entry has no signal_score; min_signal_score requires one")
+            elif proposal.signal_score < policy.min_signal_score:
+                add_veto(
+                    "SIGNAL_SCORE_BELOW_MIN",
+                    f"signal_score {proposal.signal_score:g} < min_signal_score {policy.min_signal_score:g}",
+                )
+        if policy.allowed_asset_classes is not None:
+            allowed_ac = {a.strip().upper() for a in policy.allowed_asset_classes}
+            if not proposal.asset_class:
+                add_veto("ASSET_CLASS_MISSING", "New entry has no asset_class; allowed_asset_classes requires one")
+            elif proposal.asset_class.strip().upper() not in allowed_ac:
+                add_veto(
+                    "ASSET_CLASS_NOT_ALLOWED",
+                    f"Asset class {proposal.asset_class!r} not in allowed_asset_classes {sorted(allowed_ac)}",
+                )
+        if policy.allowed_listing_countries is not None:
+            allowed_lc = {c.strip().upper() for c in policy.allowed_listing_countries}
+            if not proposal.listing_country:
+                add_veto("LISTING_COUNTRY_MISSING", "New entry has no listing_country; allowed_listing_countries requires one")
+            elif proposal.listing_country.strip().upper() not in allowed_lc:
+                add_veto(
+                    "LISTING_COUNTRY_NOT_ALLOWED",
+                    f"Listing country {proposal.listing_country!r} not in allowed_listing_countries {sorted(allowed_lc)}",
+                )
+        if policy.require_day_time_in_force and (proposal.time_in_force or "").strip().upper() != "DAY":
+            add_veto(
+                "TIME_IN_FORCE_NOT_DAY",
+                f"New entries must be DAY orders (time_in_force={proposal.time_in_force!r}); longer orders outlive the risk check",
+            )
+        if policy.require_regular_hours_entries and proposal.outside_rth is not False:
+            add_veto(
+                "OUTSIDE_RTH_ENTRY_BLOCKED",
+                "New entries must be regular-hours only (outside_rth must be false"
+                + (", got true)" if proposal.outside_rth else ", not stated)"),
+            )
+        if policy.max_drawdown_from_peak_pct is not None:
+            if portfolio.equity_peak_usd is None:
+                add_veto("DRAWDOWN_PEAK_UNKNOWN", "equity_peak_usd unknown: drawdown from peak cannot be checked (fail closed)")
+            else:
+                peak = max(portfolio.equity_peak_usd, portfolio.nav_usd)
+                dd_pct = ((peak - portfolio.nav_usd) / peak) * 100.0
+                metrics["drawdown_from_peak_pct"] = round(dd_pct, 4)
+                if dd_pct >= policy.max_drawdown_from_peak_pct:
+                    add_veto(
+                        "MAX_DRAWDOWN_FROM_PEAK_BREACHED",
+                        f"NAV is {dd_pct:.2f}% below its peak (limit {policy.max_drawdown_from_peak_pct:.2f}%)",
+                    )
+        if policy.max_consecutive_losses is not None:
+            if portfolio.recent_trade_wins is None:
+                add_veto("LOSING_STREAK_UNKNOWN", "recent_trade_wins unknown: losing streak cannot be checked (fail closed)")
+            else:
+                n = policy.max_consecutive_losses
+                recent = list(portfolio.recent_trade_wins)
+                if len(recent) >= n and not any(recent[-n:]):
+                    add_veto("LOSING_STREAK_LIMIT_REACHED", f"{n} losing trades in a row (max_consecutive_losses {n})")
+        if policy.max_stale_bars is not None:
+            stale, why_stale = stale_bars_status(
+                proposal.data_as_of, proposal.data_interval, policy.max_stale_bars, now=now or proposal.created_at
+            )
+            metrics["market_data_staleness"] = why_stale
+            if stale:
+                add_veto("MARKET_DATA_STALE", f"Stale or missing market data: {why_stale}")
+        if policy.max_sector_positions is not None:
+            if not proposal.sector:
+                add_veto("SECTOR_MISSING", "New entry has no sector; max_sector_positions requires one")
+            else:
+                sec = proposal.sector.strip().casefold()
+                same = sum(
+                    1
+                    for pos in portfolio.open_positions
+                    if pos.quantity != 0 and pos.sector is not None and pos.sector.strip().casefold() == sec
+                )
+                metrics["sector_open_positions"] = same
+                if same >= policy.max_sector_positions:
+                    add_veto(
+                        "SECTOR_CAP_EXCEEDED",
+                        f"Sector {proposal.sector!r} already has {same} open positions (max_sector_positions {policy.max_sector_positions})",
+                    )
+
     # 7. Reference / entry price required for deterministic sizing
     entry_price: Optional[float] = proposal.limit_price
     if entry_price is None or entry_price <= 0:
@@ -639,6 +838,18 @@ def evaluate_proposal(
                 add_veto(
                     "MAX_GROSS_EXPOSURE_EXCEEDED",
                     f"Projected gross exposure {projected_gross_pct:.2f}% exceeds max_gross_exposure_pct {eff_max_gross_pct:.2f}% (sleeve={sleeve_name})",
+                )
+
+        # 8b'. Opt-in net exposure cap (|long - short| after the order)
+        if policy.max_net_exposure_pct is not None and not is_reducing_position:
+            signed_mv = sum(pos.quantity * pos.current_price for pos in portfolio.open_positions)
+            signed_mv += order_notional_usd if proposal.side == Side.BUY else -order_notional_usd
+            projected_net_pct = (abs(signed_mv) / portfolio.nav_usd) * 100.0
+            metrics["projected_net_exposure_pct"] = round(projected_net_pct, 4)
+            if projected_net_pct > policy.max_net_exposure_pct + 1e-9:
+                add_veto(
+                    "MAX_NET_EXPOSURE_EXCEEDED",
+                    f"Projected net exposure {projected_net_pct:.2f}% exceeds max_net_exposure_pct {policy.max_net_exposure_pct:.2f}%",
                 )
 
         # 8c. Single-position concentration cap (allow risk-reducing closes)
@@ -724,7 +935,36 @@ def evaluate_proposal(
                     f"Projected portfolio heat {projected_heat_pct:.2f}% exceeds max_total_heat_pct {eff_max_heat_pct:.2f}%",
                 )
 
-            # 12. Fractional-Kelly sizing check when target_price is supplied
+            # 11b. Opt-in correlation merge: correlated (or unknown-correlation) open positions + this trade = ONE bet
+            if policy.correlation_merge_threshold is not None and not is_reducing_position:
+                correlated: list[str] = []
+                unknown_corr: list[str] = []
+                cluster_risk_usd = 0.0
+                for pos in portfolio.open_positions:
+                    if pos.quantity == 0:
+                        continue
+                    if pos.symbol == prop_sym:
+                        rho: Optional[float] = 1.0
+                    else:
+                        rho = portfolio.correlation(prop_sym, pos.symbol)
+                    if rho is None:
+                        unknown_corr.append(pos.symbol)
+                    if rho is None or rho > policy.correlation_merge_threshold:
+                        correlated.append(pos.symbol)
+                        cluster_risk_usd += _position_risk_usd(pos, policy)
+                combined_pct = ((cluster_risk_usd + trade_risk_usd) / portfolio.nav_usd) * 100.0
+                metrics["correlated_with"] = correlated
+                metrics["correlation_unknown_treated_as_correlated"] = unknown_corr
+                metrics["correlated_bet_risk_pct"] = round(combined_pct, 4)
+                if correlated and combined_pct > eff_max_risk_pct + 1e-9:
+                    add_veto(
+                        "CORRELATED_RISK_EXCEEDED",
+                        f"Correlated with {correlated}: combined risk {combined_pct:.2f}% exceeds the one-bet limit "
+                        f"max_risk_per_trade_pct {eff_max_risk_pct:.2f}%",
+                    )
+
+            # 12. Fractional-Kelly sizing check (target R:R + agent confidence, or measured win rate / payoff)
+            kelly_inputs: Optional[tuple[float, float, str]] = None
             if proposal.target_price is not None:
                 valid_target = (
                     (proposal.side == Side.BUY and proposal.target_price > entry_price)
@@ -735,39 +975,59 @@ def evaluate_proposal(
                         "INVALID_TARGET_DIRECTION",
                         f"target_price ({proposal.target_price}) is on the wrong side of entry_price ({entry_price}) for {proposal.side.value}",
                     )
+                elif policy.kelly_win_rate_source == "proposal_confidence":
+                    kelly_inputs = (proposal.confidence, abs(proposal.target_price - entry_price) / stop_distance, "confidence")
+            if policy.kelly_win_rate_source == "measured" and not is_reducing_position:
+                if portfolio.measured_win_rate is not None and portfolio.measured_payoff_ratio is not None:
+                    kelly_inputs = (portfolio.measured_win_rate, portfolio.measured_payoff_ratio, "win rate")
+                    metrics["kelly_source"] = "measured"
                 else:
-                    reward_distance = abs(proposal.target_price - entry_price)
-                    payoff_ratio = reward_distance / stop_distance  # b
-                    p = min(proposal.confidence, policy.max_kelly_confidence)
-                    q = 1.0 - p
-                    full_kelly = (p * payoff_ratio - q) / payoff_ratio
-                    fractional_kelly = max(0.0, full_kelly * policy.fractional_kelly_multiplier)
-                    raw_kelly_risk_cap_pct = fractional_kelly * 100.0
-                    # Cap untrusted caller confidence so Kelly sizing can never exceed max_risk_per_trade_pct
-                    kelly_risk_cap_pct = (
-                        min(raw_kelly_risk_cap_pct, eff_max_risk_pct)
-                        if policy.enforce_trusted_kelly
-                        else raw_kelly_risk_cap_pct
-                    )
-                    kelly_max_qty = (portfolio.nav_usd * (kelly_risk_cap_pct / 100.0)) / stop_distance
+                    metrics["kelly_source"] = "measured_unavailable"
+            if kelly_inputs is not None:
+                raw_p, payoff_ratio, p_label = kelly_inputs  # b = payoff ratio
+                p = min(raw_p, policy.max_kelly_confidence)
+                q = 1.0 - p
+                full_kelly = (p * payoff_ratio - q) / payoff_ratio
+                fractional_kelly = max(0.0, full_kelly * policy.fractional_kelly_multiplier)
+                raw_kelly_risk_cap_pct = fractional_kelly * 100.0
+                # Cap untrusted caller confidence so Kelly sizing can never exceed max_risk_per_trade_pct
+                kelly_risk_cap_pct = (
+                    min(raw_kelly_risk_cap_pct, eff_max_risk_pct)
+                    if policy.enforce_trusted_kelly
+                    else raw_kelly_risk_cap_pct
+                )
+                kelly_max_qty = (portfolio.nav_usd * (kelly_risk_cap_pct / 100.0)) / stop_distance
 
-                    metrics["effective_kelly_confidence"] = round(p, 4)
-                    metrics["payoff_ratio"] = round(payoff_ratio, 4)
-                    metrics["full_kelly_fraction"] = round(full_kelly, 4)
-                    metrics["fractional_kelly_pct"] = round(kelly_risk_cap_pct, 4)
-                    metrics["max_qty_by_kelly"] = round(kelly_max_qty, 4)
+                metrics["effective_kelly_confidence"] = round(p, 4)
+                metrics["payoff_ratio"] = round(payoff_ratio, 4)
+                metrics["full_kelly_fraction"] = round(full_kelly, 4)
+                metrics["fractional_kelly_pct"] = round(kelly_risk_cap_pct, 4)
+                metrics["max_qty_by_kelly"] = round(kelly_max_qty, 4)
 
-                    if policy.enforce_kelly_sizing:
-                        if full_kelly <= 0.0:
-                            add_veto(
-                                "NEGATIVE_KELLY_EDGE",
-                                f"Negative Kelly edge ({full_kelly:.4f}) for confidence={p:.2f} and R:R={payoff_ratio:.2f}",
-                            )
-                        elif trade_risk_pct > kelly_risk_cap_pct:
-                            add_veto(
-                                "KELLY_POSITION_SIZE_EXCEEDED",
-                                f"Trade risk {trade_risk_pct:.2f}% exceeds fractional-Kelly cap {kelly_risk_cap_pct:.2f}% (max qty {kelly_max_qty:.2f})",
-                            )
+                if policy.enforce_kelly_sizing:
+                    if full_kelly <= 0.0:
+                        add_veto(
+                            "NEGATIVE_KELLY_EDGE",
+                            f"Negative Kelly edge ({full_kelly:.4f}) for {p_label}={p:.2f} and R:R={payoff_ratio:.2f}",
+                        )
+                    elif trade_risk_pct > kelly_risk_cap_pct:
+                        add_veto(
+                            "KELLY_POSITION_SIZE_EXCEEDED",
+                            f"Trade risk {trade_risk_pct:.2f}% exceeds fractional-Kelly cap {kelly_risk_cap_pct:.2f}% (max qty {kelly_max_qty:.2f})",
+                        )
+
+        # 11c. The correlation merge needs the new trade's risk; without a stop distance it cannot be bounded.
+        if (
+            policy.correlation_merge_threshold is not None
+            and not is_reducing_position
+            and not (stop_distance is not None and stop_distance > 0)
+            and portfolio.open_position_count > 0
+        ):
+            add_veto(
+                "CORRELATED_RISK_UNKNOWN",
+                "correlation_merge_threshold is set but the new trade has no stop distance, so its combined risk with "
+                "open positions cannot be bounded (fail closed)",
+            )
 
         # 13. Prediction market exposure cap
         if is_pm:
