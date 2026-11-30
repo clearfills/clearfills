@@ -1,0 +1,17 @@
+# Changelog
+
+All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
+
+## Unreleased
+
+### Added
+- **Holiday-aware last-session-of-week block.** `block_last_session_of_week` now uses an exchange calendar
+  (`market_calendar`, default `NYSE`; published NYSE full-day closures and early closes for 2025-2028). With
+  Thanksgiving Thursday closed, Wednesday is no longer treated as last (the Friday half-day is); with Good Friday
+  closed, Thursday is blocked. An order entered on a non-session day is judged by the session it would trade in.
+  Unscheduled closures can be added with `extra_market_holidays`. New veto `MARKET_CALENDAR_UNKNOWN` fails closed
+  for dates outside the covered years. New module `clearfills_firewall.market_calendar`.
+
+### Changed (behavior)
+- Policies with `block_last_session_of_week: true` now follow the NYSE calendar instead of "Friday ET". Set
+  `market_calendar: WEEKDAYS` to keep the old holiday-unaware behaviour (and to evaluate dates after 2028).
