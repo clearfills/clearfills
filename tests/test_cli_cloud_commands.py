@@ -85,6 +85,24 @@ def test_audit_table_and_chain(fake_cloud: list[Any], capsys: pytest.CaptureFixt
     assert fake_cloud[0].full_url.endswith("/api/v1/cloud/audit?limit=2")
 
 
+def test_audit_shows_recorded_client_over_agent_label(monkeypatch: pytest.MonkeyPatch,
+                                                     capsys: pytest.CaptureFixture[str]) -> None:
+    claude = _entry(29, "my-trading-bot")
+    claude["payload"]["principal"] = {"auth": "agent_key", "client": {"name": "claude-code", "version": "2.1.305"}}
+    grok = _entry(30, "nvda-agent")
+    grok["payload"]["principal"] = {"auth": "agent_key", "client": {"name": "grok-shell-clearfills"}}
+    oauth = _entry(31, "web-agent")
+    oauth["payload"]["principal"] = {"auth": "oauth", "oauth_app": "Claude"}
+    body = {**AUDIT, "entries": [claude, grok, oauth]}
+    monkeypatch.setenv("CLEARFILLS_API_KEY", "cf_agk_test")
+    monkeypatch.setattr(cli.urllib.request, "urlopen", lambda req, timeout=0: _Resp(json.dumps(body).encode()))
+    assert cli_main(["audit"]) == 0
+    rows = capsys.readouterr().out.splitlines()
+    assert "  29  2026-11-30 03:05:33  claude-code  VETOED" in rows[1]
+    assert "  30  2026-11-30 03:05:33  grok         VETOED" in rows[2]
+    assert "  31  2026-11-30 03:05:33  Claude       VETOED" in rows[3]
+
+
 def test_audit_invalid_chain_exits_nonzero(fake_cloud: list[Any], monkeypatch: pytest.MonkeyPatch,
                                            capsys: pytest.CaptureFixture[str]) -> None:
     monkeypatch.setitem(AUDIT, "chain_valid", False)
