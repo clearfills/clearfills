@@ -48,6 +48,10 @@ _PUBLIC_LEAK_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 ]
 
 
+# Roles used by `clearfills desk init --kit` in addition to the built-in DESK_ROLES.
+STARTER_KIT_ROLES = ("scout", "strategist", "risk_officer", "trader")
+
+
 class DeskSpecError(ValueError):
     """Raised when a desk spec (base + overlays) is invalid. `errors` lists every problem found."""
 
@@ -272,6 +276,24 @@ def _tighten_only(base: dict[str, Any], merged: dict[str, Any]) -> list[str]:
     if int(mt.get("trace_delay_hours", 24)) < int(bt.get("trace_delay_hours", 24)):
         problems.append("telemetry.trace_delay_hours: may not be shortened by an overlay")
 
+    # agents: an overlay may not drop the risk officer, take tools away from it, or grant more broker access.
+    rank = {"none": 0, "account_read": 1, "trade": 2}
+    b_agents = {a.get("role"): a for a in (b_spec.get("agents") or []) if isinstance(a, dict)}
+    m_agents = {a.get("role"): a for a in (m_spec.get("agents") or []) if isinstance(a, dict)}
+    if "risk_officer" in b_agents:
+        ro = m_agents.get("risk_officer")
+        if ro is None:
+            problems.append("agents.risk_officer: may not be removed by an overlay")
+        else:
+            missing = sorted(set(b_agents["risk_officer"].get("tools") or []) - set(ro.get("tools") or []))
+            if missing:
+                problems.append(f"agents.risk_officer.tools: may not be removed by an overlay: {missing}")
+    for role, agent in m_agents.items():
+        before = rank.get(str((b_agents.get(role) or {}).get("broker_access", "none")), 0)
+        after = rank.get(str(agent.get("broker_access", "none")), 0)
+        if after > before:
+            problems.append(f"agents.{role}.broker_access: may not be raised by an overlay")
+
     # identity and venue are the base's.
     for key in ("schema",):
         if b_spec.get(key) != m_spec.get(key):
@@ -356,10 +378,14 @@ def load_desk_spec(
     if strict and defaulted:
         errors.append(f"risk: --strict requires every RiskPolicy field to be set; defaulted: {defaulted}")
 
-    unknown_roles = [a.role for a in spec.agents if a.role not in DESK_ROLES]
+    unknown_roles = [a.role for a in spec.agents if a.role not in DESK_ROLES and a.role not in STARTER_KIT_ROLES]
     if unknown_roles:
         warnings.append(f"agents: roles not in the built-in templates (allowed, just unchecked): {unknown_roles}")
     traders = [a.role for a in spec.agents if a.broker_access == "trade"]
+    if traders and not any(a.role == "risk_officer" for a in spec.agents):
+        errors.append(
+            f"agents: {traders} can trade, so a risk_officer agent is required (its veto can't be removed)"
+        )
     if len(traders) > 1:
         warnings.append(f"agents: more than one role has broker_access=trade: {traders}")
 
