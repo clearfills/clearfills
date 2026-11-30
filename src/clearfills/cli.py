@@ -446,6 +446,11 @@ def _cmd_sync(args: argparse.Namespace, extra_args: list[str]) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
+    if any(
+        getattr(args, k, None) not in (None, [], False)
+        for k in ("returns", "trials", "trial_ledger", "forward_log", "outcomes", "min_dsr", "sr_variance")
+    ):
+        return _cmd_validate_evidence(args)
     cfg_path = _discover_config(args.config)
     if cfg_path is None or not cfg_path.exists():
         print(
@@ -457,6 +462,22 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     from clearfills_desk.cli import main as desk_main
 
     return int(desk_main(["validate", "--config", str(cfg_path)]))
+
+
+def _cmd_validate_evidence(args: argparse.Namespace) -> int:
+    from clearfills.evidence.validate import render_text, validate_evidence
+
+    report = validate_evidence(
+        returns_path=args.returns,
+        trials=args.trials,
+        trial_ledger=args.trial_ledger,
+        forward_logs=args.forward_log,
+        outcomes_path=args.outcomes,
+        min_dsr=args.min_dsr,
+        sr_variance=args.sr_variance,
+    )
+    print(report.model_dump_json(indent=2) if args.json else render_text(report))
+    return 0 if report.ok else 1
 
 
 def _redteam_local() -> int:
@@ -1360,8 +1381,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("source", choices=["ibkr", "evm", "file"], help="Snapshot source to sync.")
 
     # validate
-    p_val = sub.add_parser("validate", help="Validate .clearfills.yaml and fail-closed IBKR safety guards.")
+    p_val = sub.add_parser(
+        "validate",
+        help="Validate .clearfills.yaml and IBKR safety guards, or (with --returns/--trial-ledger/--forward-log) a track record offline.",
+    )
     p_val.add_argument("--config", type=Path, default=None, help="Path to .clearfills.yaml (auto-discovered if omitted).")
+    ev = p_val.add_argument_group("evidence (offline; see docs/EVIDENCE.md)")
+    ev.add_argument("--returns", type=Path, default=None, help="CSV of per-period returns (column 'return', or one number per line).")
+    ev.add_argument("--trials", type=int, default=None, help="Number of strategy variants tried (N for the Deflated Sharpe).")
+    ev.add_argument("--trial-ledger", type=Path, default=None, help="clearfills.trial-ledger/v1 JSONL; verified, and its count used as N.")
+    ev.add_argument("--forward-log", type=Path, action="append", default=[], help="clearfills.forward-call/v1 JSONL chain to verify. Repeatable.")
+    ev.add_argument("--outcomes", type=Path, default=None, help='JSON {"YYYY-MM-DD": {"SYM": true_if_closed_up}} to score forward calls.')
+    ev.add_argument("--min-dsr", type=float, default=None, help="Fail unless the Deflated Sharpe probability is at least this (e.g. 0.95).")
+    ev.add_argument("--sr-variance", type=float, default=None, help="Cross-trial variance of Sharpe ratios, if known.")
+    ev.add_argument("--json", action="store_true", help="Print the evidence report as JSON.")
 
     # redteam
     p_rt = sub.add_parser("redteam", help="Run a 3-step live or offline firewall & replay-protection check.")

@@ -27,6 +27,14 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
   the runtime two-key guard. `check-config` now requires a `risk_officer` agent when any role can trade and
   refuses overlays that drop it, strip its tools or raise broker access. See [docs/STARTER_KIT.md](docs/STARTER_KIT.md).
 
+- **Open evidence engines** (`clearfills.evidence`, offline):
+  - The `clearfills.trial-ledger/v1` hash-chained trial ledger, byte-compatible with pro-kit ledgers.
+  - A dependency-free Deflated Sharpe Ratio (Bailey & Lopez de Prado 2014).
+  - The `clearfills.forward-call/v1` forward-call log, which only accepts calls made before the session
+    open, records misses explicitly, and computes hit rate and Brier score.
+  - `clearfills validate --returns/--trials/--trial-ledger/--forward-log/--outcomes/--min-dsr/--json`.
+  - Plain `clearfills validate` is unchanged. See [docs/EVIDENCE.md](docs/EVIDENCE.md).
+
 ### Security
 - The attestation authority's private key file is tightened to `0600` when loaded if group/other bits are set
   (keys created by older releases or copied in with a permissive umask). Only the mode bits are inspected and
