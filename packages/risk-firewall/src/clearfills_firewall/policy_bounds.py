@@ -186,7 +186,11 @@ def is_looser(direction: Direction, base: Any, new: Any) -> Optional[str]:
             return f"turned off (was {base})"
         if base is None:
             return None
-        if _hhmm(new) > _hhmm(base):
+        try:
+            later = _hhmm(new) > _hhmm(base)
+        except (TypeError, ValueError):
+            return f"not an HH:MM time: {new!r} (was {base})"  # fail closed
+        if later:
             return f"moved later {base} -> {new} (earlier is stricter)"
         return None
     return "unknown direction"  # pragma: no cover - fail closed
@@ -216,15 +220,74 @@ def loosened_fields(
     return problems
 
 
+def sleeve_fields_stricter_than_parent(sleeve: Mapping[str, Any], parent: Mapping[str, Any]) -> list[str]:
+    """Sleeve fields that are stricter than the parent policy.
+
+    These limits would be lost if the sleeve's symbols fell back to the parent (sleeve removed, symbol
+    dropped from the sleeve, or sleeve approval expired).
+    """
+    out: list[str] = []
+    for field in sorted(_SLEEVE_INHERIT_NONE):
+        sv = sleeve.get(field)
+        if sv is None:
+            continue  # already inherits the parent
+        pv = parent.get(field)
+        direction = SLEEVE_DIRECTIONS[field]
+        if direction == Direction.OPTIONAL_LOWER and pv is not None:
+            direction = Direction.LOWER
+        why = is_looser(direction, sv, pv)  # is the parent looser than the sleeve?
+        if why:
+            out.append(f"{field} ({sv} in the sleeve; parent {why})")
+    return out
+
+
+def strip_sleeve_overrides(sleeve: Mapping[str, Any], parent: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop the overrides that make a sleeve looser than its parent; keep the ones that make it stricter.
+
+    Used when a sleeve's approval expires: the approval covered the looser overrides only, so stricter
+    sleeve limits stay in force.
+    """
+    out = dict(sleeve)
+    for field, direction in SLEEVE_DIRECTIONS.items():
+        if field == "symbols" or field not in out:
+            continue
+        sv = out[field]
+        if field in _SLEEVE_INHERIT_NONE:
+            if sv is None:
+                continue
+            pv = parent.get(field)
+            d = Direction.LOWER if (direction == Direction.OPTIONAL_LOWER and pv is not None) else direction
+            if is_looser(d, pv, sv):  # sleeve looser than parent -> inherit the parent instead
+                out[field] = None
+        elif direction == Direction.FALSE and bool(sv):  # exemptions only ever loosen
+            out[field] = False
+    return out
+
+
 def loosened_sleeves(
     base: Mapping[str, Mapping[str, Any]],
     new: Mapping[str, Mapping[str, Any]],
     *,
     parent: Optional[Mapping[str, Any]] = None,
 ) -> list[str]:
-    """Sleeves may be removed (their symbols fall back to the parent policy) or tightened, never added."""
+    """Sleeves may be tightened, never added. A sleeve may be removed (or symbols dropped from it) only if
+    the parent policy its symbols fall back to is at least as strict as the sleeve on every field."""
     problems: list[str] = []
     parent = parent or {}
+    for name, b in base.items():
+        n = new.get(name)
+        dropped = list((b or {}).get("symbols") or []) if n is None else sorted(
+            {_key(x) for x in (b.get("symbols") or [])} - {_key(x) for x in (n.get("symbols") or [])}
+        )
+        if not dropped:
+            continue
+        stricter = sleeve_fields_stricter_than_parent(b, parent)
+        if stricter:
+            what = "removed" if n is None else f"drops {dropped}"
+            problems.append(
+                f"risk.sleeves.{name}: {what}, so those symbols fall back to a looser parent policy: "
+                + "; ".join(stricter)
+            )
     for name, n in new.items():
         b = base.get(name)
         if b is None:
@@ -286,4 +349,6 @@ __all__ = [
     "is_looser",
     "loosened_fields",
     "loosened_sleeves",
+    "sleeve_fields_stricter_than_parent",
+    "strip_sleeve_overrides",
 ]

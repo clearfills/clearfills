@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timezone
 from enum import Enum
-from typing import Any, ClassVar, Optional
+from typing import Annotated, Any, ClassVar, Optional
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, SerializerFunctionWrapHandler, field_validator, model_serializer
@@ -94,7 +94,7 @@ class TradeProposal(_OmitUnsetOptionalFields):
     created_at: datetime = Field(default_factory=utc_now)
     # Opt-in inputs for desk entry rules (all None by default; only read when the matching RiskPolicy rule is on).
     signal_score: Optional[float] = Field(
-        default=None, description="Setup/signal score from an upstream analyst (RiskPolicy.min_signal_score)"
+        default=None, allow_inf_nan=False, description="Setup/signal score from an upstream analyst (RiskPolicy.min_signal_score)"
     )
     sector: Optional[str] = Field(default=None, description="Sector bucket (RiskPolicy.max_sector_positions)")
     asset_class: Optional[str] = Field(
@@ -211,20 +211,20 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
     timestamp: datetime = Field(default_factory=utc_now)
     # Opt-in trusted inputs for desk rules (supply them from the portfolio provider, not from the proposing agent).
     equity_peak_usd: Optional[float] = Field(
-        default=None, gt=0.0, description="Running peak account equity (RiskPolicy.max_drawdown_from_peak_pct)"
+        default=None, gt=0.0, allow_inf_nan=False, description="Running peak account equity (RiskPolicy.max_drawdown_from_peak_pct)"
     )
     recent_trade_wins: Optional[list[bool]] = Field(
         default=None, description="Closed-trade outcomes, oldest first, True = win (RiskPolicy.max_consecutive_losses)"
     )
-    pair_correlations: Optional[dict[str, float]] = Field(
+    pair_correlations: Optional[dict[str, Annotated[float, Field(ge=-1.0, le=1.0, allow_inf_nan=False)]]] = Field(
         default=None,
         description="Return correlations keyed 'AAA|BBB' (either order) (RiskPolicy.correlation_merge_threshold)",
     )
     measured_win_rate: Optional[float] = Field(
-        default=None, ge=0.0, le=1.0, description="Measured win rate (RiskPolicy.kelly_win_rate_source='measured')"
+        default=None, ge=0.0, le=1.0, allow_inf_nan=False, description="Measured win rate (RiskPolicy.kelly_win_rate_source='measured')"
     )
     measured_payoff_ratio: Optional[float] = Field(
-        default=None, gt=0.0, description="Measured average win / average loss (kelly_win_rate_source='measured')"
+        default=None, gt=0.0, allow_inf_nan=False, description="Measured average win / average loss (kelly_win_rate_source='measured')"
     )
 
     def correlation(self, a: str, b: str) -> Optional[float]:

@@ -12,8 +12,10 @@ services:
     restart: unless-stopped
     env_file: .env
     environment:
-      TRADING_MODE: ${TRADING_MODE:-paper}
-      READ_ONLY_API: ${READ_ONLY_API:-yes}
+      # Namespaced so a TRADING_MODE / READ_ONLY_API exported in your shell can't silently switch the
+      # gateway to live or writable. Change these only in .env, on purpose.
+      TRADING_MODE: ${CLEARFILLS_GATEWAY_TRADING_MODE:-paper}
+      READ_ONLY_API: ${CLEARFILLS_GATEWAY_READ_ONLY_API:-yes}
       TWOFA_TIMEOUT_ACTION: exit
       AUTO_RESTART_TIME: ${AUTO_RESTART_TIME:-11:59 PM}
       TIME_ZONE: ${TIME_ZONE:-America/New_York}

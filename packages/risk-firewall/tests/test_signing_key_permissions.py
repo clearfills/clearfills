@@ -46,3 +46,24 @@ def test_already_strict_key_left_alone(tmp_path: Path) -> None:
     os.chmod(pem, 0o400)
     AttestationAuthority.from_pem_file(pem)
     assert _mode(pem) == 0o400
+
+
+def test_key_that_cannot_be_tightened_still_loads_with_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A key owned by another user or on a read-only mount: chmod fails, but the service must still start."""
+    from clearfills_firewall import attestation
+
+    pem = tmp_path / "authority_ed25519.pem"
+    first = AttestationAuthority.from_pem_file(pem)
+    os.chmod(pem, 0o644)
+
+    def refuse(path: object, mode: int) -> None:
+        raise PermissionError(1, "Operation not permitted")
+
+    monkeypatch.setattr(attestation.os, "chmod", refuse)
+    with caplog.at_level("WARNING"):
+        reloaded = AttestationAuthority.from_pem_file(pem)
+    assert reloaded.key_id == first.key_id
+    assert _mode(pem) == 0o644
+    assert "could not be tightened" in caplog.text

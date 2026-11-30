@@ -571,6 +571,11 @@ def evaluate_proposal(
     # 4. Shorting check
     held_qty = portfolio.held_quantity(proposal.symbol)
     is_reducing_position = proposal.side == Side.SELL and held_qty >= proposal.quantity
+    # The opt-in desk entry rules (6d, 8b', 11b, measured Kelly) also exempt a BUY that only covers a short.
+    # The older rules keep `is_reducing_position` unchanged so default-policy verdicts don't move.
+    reduces_exposure = is_reducing_position or (
+        proposal.side == Side.BUY and held_qty < 0 and proposal.quantity <= -held_qty
+    )
     if proposal.side == Side.SELL and not eff_allow_shorting and held_qty < proposal.quantity:
         add_veto(
             "SHORTING_NOT_ALLOWED",
@@ -721,7 +726,7 @@ def evaluate_proposal(
             add_veto(blocked[0], blocked[1])
 
     # 6d. Opt-in desk entry rules (new exposure only; every rule is off unless its RiskPolicy field is set)
-    if not is_reducing_position:
+    if not reduces_exposure:
         if policy.min_signal_score is not None:
             if proposal.signal_score is None:
                 add_veto("SIGNAL_SCORE_MISSING", "New entry has no signal_score; min_signal_score requires one")
@@ -791,12 +796,16 @@ def evaluate_proposal(
                 add_veto("SECTOR_MISSING", "New entry has no sector; max_sector_positions requires one")
             else:
                 sec = proposal.sector.strip().casefold()
-                same = sum(
+                # An open position with no sector could be in this one, so it counts (fail closed).
+                unlabelled = [pos.symbol for pos in portfolio.open_positions if pos.quantity != 0 and not pos.sector]
+                same = len(unlabelled) + sum(
                     1
                     for pos in portfolio.open_positions
-                    if pos.quantity != 0 and pos.sector is not None and pos.sector.strip().casefold() == sec
+                    if pos.quantity != 0 and pos.sector and pos.sector.strip().casefold() == sec
                 )
                 metrics["sector_open_positions"] = same
+                if unlabelled:
+                    metrics["sector_unknown_counted"] = unlabelled
                 if same >= policy.max_sector_positions:
                     add_veto(
                         "SECTOR_CAP_EXCEEDED",
@@ -841,7 +850,7 @@ def evaluate_proposal(
                 )
 
         # 8b'. Opt-in net exposure cap (|long - short| after the order)
-        if policy.max_net_exposure_pct is not None and not is_reducing_position:
+        if policy.max_net_exposure_pct is not None and not reduces_exposure:
             signed_mv = sum(pos.quantity * pos.current_price for pos in portfolio.open_positions)
             signed_mv += order_notional_usd if proposal.side == Side.BUY else -order_notional_usd
             projected_net_pct = (abs(signed_mv) / portfolio.nav_usd) * 100.0
@@ -936,7 +945,7 @@ def evaluate_proposal(
                 )
 
             # 11b. Opt-in correlation merge: correlated (or unknown-correlation) open positions + this trade = ONE bet
-            if policy.correlation_merge_threshold is not None and not is_reducing_position:
+            if policy.correlation_merge_threshold is not None and not reduces_exposure:
                 correlated: list[str] = []
                 unknown_corr: list[str] = []
                 cluster_risk_usd = 0.0
@@ -977,11 +986,13 @@ def evaluate_proposal(
                     )
                 elif policy.kelly_win_rate_source == "proposal_confidence":
                     kelly_inputs = (proposal.confidence, abs(proposal.target_price - entry_price) / stop_distance, "confidence")
-            if policy.kelly_win_rate_source == "measured" and not is_reducing_position:
+            if policy.kelly_win_rate_source == "measured" and not reduces_exposure:
                 if portfolio.measured_win_rate is not None and portfolio.measured_payoff_ratio is not None:
                     kelly_inputs = (portfolio.measured_win_rate, portfolio.measured_payoff_ratio, "win rate")
                     metrics["kelly_source"] = "measured"
                 else:
+                    # Deliberate: a new desk has no closed trades yet, so it sizes at the per-trade risk cap
+                    # (which still binds). Vetoing here would stop it from ever building the stats.
                     metrics["kelly_source"] = "measured_unavailable"
             if kelly_inputs is not None:
                 raw_p, payoff_ratio, p_label = kelly_inputs  # b = payoff ratio

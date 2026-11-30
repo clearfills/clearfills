@@ -25,7 +25,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 
 from clearfills_firewall import RiskPolicy
 from clearfills_firewall.canonical import canonical_json_bytes
-from clearfills_firewall.policy_bounds import RISK_POLICY_DIRECTIONS, bound_violations, is_looser, loosened_fields, Direction
+from clearfills_firewall.policy_bounds import (
+    RISK_POLICY_DIRECTIONS,
+    Direction,
+    bound_violations,
+    is_looser,
+    loosened_fields,
+    strip_sleeve_overrides,
+)
 
 from .ibkr import LiveExecutionSafetyError, validate_ibkr_connection
 from .runtime import DESK_ROLES, DeskConfig, IBKRConnectionConfig
@@ -92,7 +99,7 @@ class GateSpec(BaseModel):
 
 
 class SleeveApproval(BaseModel):
-    """Who approved a sleeve's overrides and until when. An expired sleeve is dropped (parent limits apply)."""
+    """Who approved a sleeve's overrides and until when. When it expires the looser overrides end; stricter ones stay."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -225,12 +232,19 @@ def _tighten_only(base: dict[str, Any], merged: dict[str, Any]) -> list[str]:
     b_spec, m_spec = base, merged
 
     # risk: compare full effective policies so an overlay can't loosen by deleting a base value either.
+    # If either side isn't a valid policy the comparison can't be made, so refuse the overlay (fail closed)
+    # and keep checking the other blocks. Returning early here once let `risk.sleeves: null` skip every check.
     try:
         b_pol = RiskPolicy.model_validate(b_spec.get("risk") or {}).model_dump(mode="json")
         m_pol = RiskPolicy.model_validate(m_spec.get("risk") or {}).model_dump(mode="json")
-    except ValidationError:
-        return problems  # reported by full validation
-    problems.extend(loosened_fields(b_pol, m_pol))
+    except ValidationError as exc:
+        first = exc.errors()[0]
+        problems.append(
+            "risk: the overlaid policy is not a valid RiskPolicy, so it can't be checked as tighten-only "
+            f"({'.'.join(str(p) for p in first['loc'])}: {first['msg']})"
+        )
+    else:
+        problems.extend(loosened_fields(b_pol, m_pol))
 
     # ceilings may only go down, floors only up, and neither may be removed.
     for name, cap in (b_spec.get("ceilings") or {}).items():
@@ -302,6 +316,10 @@ def _tighten_only(base: dict[str, Any], merged: dict[str, Any]) -> list[str]:
         problems.append("desk.id: may not be changed by an overlay")
     if (b_spec.get("broker") or {}).get("venue", "ibkr") != (m_spec.get("broker") or {}).get("venue", "ibkr"):
         problems.append("broker.venue: may not be changed by an overlay")
+    if not (b_spec.get("broker") or {}).get("allow_tailnet_relay") and (m_spec.get("broker") or {}).get(
+        "allow_tailnet_relay"
+    ):
+        problems.append("broker.allow_tailnet_relay: may not be turned on by an overlay")
     return problems
 
 
@@ -353,15 +371,26 @@ def load_desk_spec(
     errors.extend(f"ceilings/floors.{n}: unknown RiskPolicy field" for n in unknown_bounds)
 
     risk_raw = dict(spec.risk)
-    # Drop expired sleeves: their overrides end and the parent limits apply (always the stricter outcome).
+    # Expired approvals end a sleeve's looser overrides (its symbols get the parent limits there), but
+    # limits where the sleeve is stricter than the parent stay: dropping the whole sleeve could loosen them.
     expired: list[str] = []
     sleeves_raw = dict(risk_raw.get("sleeves") or {})
+    try:
+        parent_eff = RiskPolicy.model_validate(
+            {k: v for k, v in risk_raw.items() if k != "sleeves"}
+        ).model_dump(mode="json")
+    except ValidationError:
+        parent_eff = {}
     for name, appr in spec.sleeve_approvals.items():
         if name not in sleeves_raw:
             errors.append(f"sleeve_approvals.{name}: no such sleeve in risk.sleeves")
         elif appr.expires_on is not None and appr.expires_on < today:
             expired.append(name)
-            sleeves_raw.pop(name)
+            kept = strip_sleeve_overrides(dict(sleeves_raw[name] or {}), parent_eff)
+            if any(v not in (None, False) for k, v in kept.items() if k != "symbols"):
+                sleeves_raw[name] = kept  # stricter-than-parent limits survive the expiry
+            else:
+                sleeves_raw.pop(name)  # nothing stricter left: the parent policy applies
     if "sleeves" in risk_raw:
         risk_raw["sleeves"] = sleeves_raw
 

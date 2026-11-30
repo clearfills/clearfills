@@ -17,7 +17,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import ConfigDict, BaseModel, Field
 
 from clearfills_firewall._locks import file_lock
 
@@ -34,6 +34,9 @@ def _canonical_hash(payload: dict[str, Any]) -> str:
 
 class TrialRecord(BaseModel):
     """Single immutable entry in the predeclared DSR TrialLedger."""
+
+    # Unknown fields would sit outside the hash, so they are refused rather than silently carried.
+    model_config = ConfigDict(extra="forbid")
 
     trial_number: int = Field(..., ge=1)
     trial_id: str
@@ -167,8 +170,10 @@ class TrialLedger:
             "verdict": verdict,
             "prev_hash": prev_hash,
         }
-        entry_hash = _canonical_hash(base_payload)
-        record = TrialRecord(**base_payload, entry_hash=entry_hash)
+        # Hash the validated record (what verify_integrity re-hashes), not the raw arguments: an int such as
+        # kurtosis=3 becomes 3.0 on validation, and hashing the raw value made the entry fail verification.
+        record = TrialRecord(**base_payload, entry_hash=GENESIS_HASH)
+        record = record.model_copy(update={"entry_hash": record.compute_hash()})
 
         with self.path.open("a", encoding="utf-8") as fh:
             fh.write(record.model_dump_json() + "\n")

@@ -273,7 +273,16 @@ def _restrict_private_key_permissions(path: Path) -> None:
     except FileNotFoundError:
         return
     if mode & 0o077:
-        os.chmod(path, 0o600)
+        try:
+            os.chmod(path, 0o600)
+        except OSError as exc:
+            # Owned by another user, read-only mount, immutable flag...: the key still loads (as it did before
+            # this check existed); fixing the mode is the operator's job, so warn instead of refusing to start.
+            logger.warning(
+                "Private key file %s is mode %o (group/other can access it) and could not be tightened to 600: %s",
+                path, mode, exc,
+            )
+            return
         logger.warning(
             "Tightened private key file permissions from %o to 600: %s", mode, path
         )

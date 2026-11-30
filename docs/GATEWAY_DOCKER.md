@@ -17,9 +17,11 @@ clearfills-desk check-config desk.yaml                     # broker: 127.0.0.1:4
 | `gateway-check` | n/a (profile `check`) | `python -m clearfills_desk.gateway_health`: a read-only handshake that masks account ids and fails when a non-paper account appears on a paper gateway |
 
 ## Safety defaults
-- **Paper by default.** Live means you set `TRADING_MODE=live` yourself, and then the desk's two-key guard
+- **Paper by default.** Live means you set `CLEARFILLS_GATEWAY_TRADING_MODE=live` in `.env` yourself, and then the desk's two-key guard
   still applies: `ibkr.allow_live: true`, `CLEARFILLS_ALLOW_LIVE=1`, a live port and a live account.
-- **API is read-only by default.** Set `READ_ONLY_API=no` only when a desk is ready to place paper orders.
+- **API is read-only by default.** Set `CLEARFILLS_GATEWAY_READ_ONLY_API=no` in `.env` only when a desk is ready
+  to place paper orders. The names are namespaced so a `TRADING_MODE` or `READ_ONLY_API` exported in your shell
+  doesn't change the gateway.
 - **Loopback only.** Nothing binds to a public interface. For remote access, put your own private network in
   front of it. This recipe doesn't include one.
 - **No secrets in the repo.** Credentials live only in `deploy/gateway/.env`, which is git-ignored.
