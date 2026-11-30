@@ -135,6 +135,8 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 
 ---
 
+Opt-in desk entry rules (signal score, sector cap, correlation merge, drawdown from peak, losing streak, stale data, DAY/RTH entries, asset-class and listing allowlists, net exposure, measured Kelly): [docs/DESK_RULES.md](docs/DESK_RULES.md).
+
 ## Per-Sleeve Default Risk Policy
 
 Every `TradeProposal` is routed to a sleeve and evaluated deterministically before a single-use 120-second Ed25519 ticket is issued:

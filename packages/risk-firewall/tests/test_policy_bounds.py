@@ -98,3 +98,17 @@ def test_bound_violations() -> None:
     assert "ceilings.require_stop_loss: not a lower-is-stricter numeric field" in joined
     assert "risk.early_close_entry_cutoff_minutes: 30 is below floor 60" in joined
     assert bound_violations(_dump(max_risk_per_trade_pct=0.5), {"max_risk_per_trade_pct": 0.5}, {}) == []
+
+
+def test_opt_in_desk_rule_directions() -> None:
+    base = _dump(min_signal_score=7.0, correlation_merge_threshold=0.7, allowed_asset_classes=["STK", "ETF"],
+                 unstopped_position_heat_pct=10.0, max_consecutive_losses=3)
+    tighter = _dump(min_signal_score=8.0, correlation_merge_threshold=0.5, allowed_asset_classes=["ETF"],
+                    unstopped_position_heat_pct=25.0, max_consecutive_losses=2)
+    assert loosened_fields(base, tighter) == []
+    looser = _dump(min_signal_score=6.0, correlation_merge_threshold=0.9, allowed_asset_classes=None,
+                   unstopped_position_heat_pct=5.0, max_consecutive_losses=None, kelly_win_rate_source="measured")
+    joined = "\n".join(loosened_fields(base, looser))
+    for f in ("min_signal_score", "correlation_merge_threshold", "allowed_asset_classes",
+              "unstopped_position_heat_pct", "max_consecutive_losses", "kelly_win_rate_source"):
+        assert f"risk.{f}:" in joined

@@ -67,6 +67,9 @@ Unknown keys are refused at every level.
 The summary includes `policy_sha256`, the SHA-256 of the compiled policy in RFC 8785 canonical JSON. Pin it in a
 review or a log to prove which exact limits were in force.
 
+The opt-in desk entry rules (signal score, sector cap, correlation merge, drawdown, losing streak, stale data, ...)
+are ordinary `RiskPolicy` fields, so they go in `risk:` like any other; see [DESK_RULES.md](DESK_RULES.md).
+
 ## Python API
 
 ```python
