@@ -2,6 +2,45 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
 
+## 0.9.3 (2026-11-30)
+
+Fixes from an independent review of 0.9.2. Verdicts under the default policy are unchanged (30,000 random
+cases compared against 0.9.2: approvals, reason codes, metrics and order hashes identical).
+
+### Security
+- **Desk overlays:** an overlay that made the merged policy invalid (for example `risk.sleeves: null`) skipped
+  every tighten-only check, so it could raise limits, allow shorting, drop the stop-loss rule and switch the gate
+  to shadow. It is now refused, and the other blocks are still checked.
+- **Sleeves:** an overlay may no longer remove a sleeve, or symbols from one, when the parent policy those
+  symbols fall back to is looser than the sleeve. When a sleeve's approval expires, only its looser overrides
+  end; limits where it is stricter than the parent stay.
+- Overlays may not turn on `broker.allow_tailnet_relay`. A malformed `no_entries_after_et` in an overlay is a
+  clear error instead of a crash.
+- **Gateway recipe:** the paper/read-only settings are now `CLEARFILLS_GATEWAY_TRADING_MODE` and
+  `CLEARFILLS_GATEWAY_READ_ONLY_API` (set in `.env`), so a `TRADING_MODE` or `READ_ONLY_API` exported in your
+  shell can't switch the gateway to live or writable. Rename them in an existing `.env`.
+
+### Fixed
+- **Opt-in desk entry rules** (all off by default):
+  - an open position with no sector now counts toward `max_sector_positions` (fail closed);
+  - NaN and infinity are rejected in `signal_score`, `pair_correlations`, `equity_peak_usd` and the measured Kelly stats;
+  - a BUY that only covers an existing short is treated as risk-reducing, so these rules no longer block it.
+- The authority key's 0600 tightening no longer stops startup when the file can't be changed (owned by another
+  user, read-only mount); it logs a warning and loads the key as before.
+- **Evidence:**
+  - trial-ledger entries recorded with integer moments (`kurtosis=3`) failed verification and blocked further
+    appends;
+  - unknown fields in a trial record are rejected;
+  - `validate` now fails when a `--trial-ledger` or `--forward-log` file doesn't exist (and no longer creates
+    directories), counts recorded misses, and treats `--trials 0` / `--min-dsr 0` as evidence flags;
+  - with an explicit `--config`, evidence mode also validates the config;
+  - forward calls must carry a timezone, and a chain with two calls for one session fails verification.
+- Documented what the evidence hash chains can't prove on their own (truncation, the writer's clock).
+
+### Not changed
+- `kelly_win_rate_source: measured` with no measured stats still sizes at the per-trade risk cap. A new desk has no
+  closed trades, so refusing would stop it from ever building the stats; the per-trade cap still binds.
+
 ## 0.9.2 (2026-11-30)
 
 ### Added

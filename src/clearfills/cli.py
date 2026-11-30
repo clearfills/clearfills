@@ -445,12 +445,26 @@ def _cmd_sync(args: argparse.Namespace, extra_args: list[str]) -> int:
     return int(desk_main(["sync", args.source, *forwarded]))
 
 
+_EVIDENCE_FLAGS = ("returns", "trials", "trial_ledger", "forward_log", "outcomes", "min_dsr", "sr_variance")
+
+
 def _cmd_validate(args: argparse.Namespace) -> int:
-    if any(
-        getattr(args, k, None) not in (None, [], False)
-        for k in ("returns", "trials", "trial_ledger", "forward_log", "outcomes", "min_dsr", "sr_variance")
-    ):
-        return _cmd_validate_evidence(args)
+    # `is not None`, not truthiness: `--trials 0` / `--min-dsr 0` are evidence flags too (0 == False).
+    evidence = any(getattr(args, k, None) not in (None, []) for k in _EVIDENCE_FLAGS)
+    if evidence:
+        rc = _cmd_validate_evidence(args)
+        if args.config is None:
+            return rc
+        # An explicit --config is still checked; evidence flags must not silently skip it.
+        cfg_rc = _cmd_validate_config(args)
+        return rc or cfg_rc
+    if args.json:
+        print("--json applies to evidence mode (--returns/--trial-ledger/--forward-log ...).", file=sys.stderr)
+        return 2
+    return _cmd_validate_config(args)
+
+
+def _cmd_validate_config(args: argparse.Namespace) -> int:
     cfg_path = _discover_config(args.config)
     if cfg_path is None or not cfg_path.exists():
         print(

@@ -82,6 +82,13 @@ class ForwardCall(BaseModel):
 
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
+    @model_validator(mode="after")
+    def _aware_timestamp(self) -> "ForwardCall":
+        # A naive time would be read in the host's local zone, which moves the 09:30 ET cutoff.
+        if self.created_at_utc.tzinfo is None:
+            raise ValueError("created_at_utc must include a timezone")
+        return self
+
     def payload(self) -> dict[str, Any]:
         return self.model_dump(mode="json", by_alias=True, exclude={"record_hash"})
 
@@ -157,6 +164,8 @@ class ForwardCallLog:
         now: Optional[datetime] = None,
     ) -> ForwardCall:
         """Append one call. Refuses calls at/after the session open and a second call for the same session."""
+        if now is not None and now.tzinfo is None:
+            raise ValueError("now must include a timezone (a naive time would be read in the host's local zone)")
         created = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
         if created >= session_open_utc(target_session):
             raise ValueError(
@@ -214,9 +223,16 @@ class ForwardCallLog:
 
 
 def verify_chain(path: str | Path) -> ChainCheck:
-    """Check seq numbering, prev_hash links, record hashes, and that every call predates its session open."""
+    """Check seq numbering, prev_hash links, record hashes, one call per session, and that every call predates
+    its session open.
+
+    Limits (inherent to a file the forecaster keeps): dropping records from the end leaves a valid shorter
+    chain, and `created_at_utc` is the writer's own clock. Anchor the head hash and record count somewhere the
+    writer can't edit (for example a notary or a public post) to make those checkable.
+    """
     p = Path(path)
     head, n, late = GENESIS_HASH, 0, []
+    seen_sessions: set[date] = set()
     if not p.exists():
         return ChainCheck(valid=True, records=0, head_hash=head)
     for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), start=1):
@@ -232,6 +248,10 @@ def verify_chain(path: str | Path) -> ChainCheck:
             return ChainCheck(valid=False, records=n, head_hash=head, error="prev_hash chain broken", bad_line=lineno)
         if call.record_hash != call.compute_hash():
             return ChainCheck(valid=False, records=n, head_hash=head, error="record_hash mismatch (tampered)", bad_line=lineno)
+        if call.target_session in seen_sessions:
+            return ChainCheck(valid=False, records=n, head_hash=head,
+                              error=f"second call for session {call.target_session}", bad_line=lineno)
+        seen_sessions.add(call.target_session)
         if call.created_at_utc.astimezone(timezone.utc) >= session_open_utc(call.target_session):
             late.append(call.seq)
         head, n = call.record_hash, n + 1

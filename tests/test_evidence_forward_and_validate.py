@@ -123,3 +123,66 @@ def test_cli_validate_config_mode_unchanged(tmp_path: Path, capsys: pytest.Captu
     monkeypatch.chdir(tmp_path)
     assert cli_main(["validate"]) == 2  # no config, no evidence flags -> original behavior
     assert "No config file found" in capsys.readouterr().err
+
+
+# --- review fixes (0.9.3) ---------------------------------------------------------------------------------
+
+
+def test_trial_ledger_accepts_int_moments_and_rejects_unknown_fields(tmp_path: Path) -> None:
+    led = TrialLedger(tmp_path / "t.jsonl")
+    led.record_trial("s", "h", observed_sr=1, sample_length=252, skewness=0, kurtosis=3)
+    assert led.verify_integrity().valid
+    led.record_trial("s2", "h2")  # appending still works after an int-valued record
+    assert led.verify_integrity().total_trials == 2
+    p = tmp_path / "t.jsonl"
+    rec = json.loads(p.read_text().splitlines()[0])
+    rec["note"] = "outside the hash"
+    p.write_text(json.dumps(rec) + "\n" + p.read_text().splitlines()[1] + "\n")
+    assert not led.verify_integrity().valid
+
+
+def test_missing_evidence_files_fail_the_gate(tmp_path: Path) -> None:
+    rep = validate_evidence(trial_ledger=tmp_path / "missing" / "t.jsonl", min_dsr=0.5)
+    assert not rep.ok and "file not found" in rep.checks[0].detail
+    assert not (tmp_path / "missing").exists()  # no directory created as a side effect
+    rep = validate_evidence(forward_logs=[tmp_path / "nope.jsonl"])
+    assert not rep.ok and "file not found" in rep.checks[0].detail
+
+
+def test_forward_log_rejects_naive_times_and_two_calls_per_session(tmp_path: Path) -> None:
+    log = ForwardCallLog(tmp_path)
+    with pytest.raises(ValueError, match="timezone"):
+        log.record("a", SESSION, {"SPY": 0.6}, now=datetime(2026, 11, 30, 8, 0))
+    log.record("a", SESSION, {"SPY": 0.6}, now=BEFORE)
+    p = log.path("a")
+    first = json.loads(p.read_text().splitlines()[0])
+    from clearfills.evidence.forward_log import ForwardCall
+
+    dup = ForwardCall.model_validate({**first, "seq": 2, "prev_hash": first["record_hash"], "record_hash": ""})
+    dup.record_hash = dup.compute_hash()
+    p.write_text(p.read_text() + json.dumps(dup.model_dump(mode="json", by_alias=True), sort_keys=True) + "\n")
+    chk = verify_chain(p)
+    assert not chk.valid and "second call" in (chk.error or "")
+
+
+def test_validate_reports_recorded_misses(tmp_path: Path) -> None:
+    log = ForwardCallLog(tmp_path)
+    log.record("a", SESSION, {"SPY": 0.6}, now=BEFORE)
+    log.record_miss("a", date(2026, 12, 1), "provider down")
+    outcomes = tmp_path / "o.json"
+    outcomes.write_text(json.dumps({"2026-11-30": {"SPY": True}}))
+    rep = validate_evidence(forward_logs=[log.path("a")], outcomes_path=outcomes)
+    assert rep.forward[0].misses == 1
+
+
+def test_cli_validate_zero_values_and_explicit_config(tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    r = _returns(tmp_path)
+    # --trials 0 is an evidence flag (and invalid), not "no flags" -> config mode.
+    assert cli_main(["validate", "--trials", "0"]) == 1
+    assert "--trials must be >= 1" in capsys.readouterr().out
+    # An explicit --config is still checked alongside evidence.
+    assert cli_main(["validate", "--returns", str(r), "--config", str(tmp_path / "nope.yaml")]) != 0
+    capsys.readouterr()
+    assert cli_main(["validate", "--json"]) == 2

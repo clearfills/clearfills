@@ -25,8 +25,9 @@ def test_gateway_image_pinned_by_digest_and_paper_read_only_by_default() -> None
     gw = _compose()["services"]["ib-gateway"]
     assert re.fullmatch(r"ghcr\.io/gnzsnz/ib-gateway@sha256:[0-9a-f]{64}", gw["image"])
     env = gw["environment"]
-    assert env["TRADING_MODE"] == "${TRADING_MODE:-paper}"
-    assert env["READ_ONLY_API"] == "${READ_ONLY_API:-yes}"
+    # Namespaced: an exported TRADING_MODE / READ_ONLY_API in the shell must not flip these.
+    assert env["TRADING_MODE"] == "${CLEARFILLS_GATEWAY_TRADING_MODE:-paper}"
+    assert env["READ_ONLY_API"] == "${CLEARFILLS_GATEWAY_READ_ONLY_API:-yes}"
     assert gw["env_file"] == ".env"
 
 

@@ -279,3 +279,59 @@ def test_overlay_tightens_opt_in_desk_rules(tmp_path: Path) -> None:
         load_desk_spec(base, [bad], env={})
     joined = "\n".join(ei.value.errors)
     assert "risk.min_signal_score" in joined and "risk.allowed_listing_countries" in joined
+
+
+# --- review fixes (0.9.3) ---------------------------------------------------------------------------------
+
+
+def _tight_sleeve_base(tmp_path: Path) -> Path:
+    spec = example_spec()
+    spec["risk"]["sleeves"] = {"spec": {"symbols": ["GME", "AMC"], "max_order_notional_usd": 1000.0,
+                                        "max_risk_per_trade_pct": 0.25}}
+    return _write(tmp_path, "desk.yaml", spec)
+
+
+def test_overlay_that_invalidates_the_policy_is_refused_not_skipped(tmp_path: Path) -> None:
+    base = _tight_sleeve_base(tmp_path)
+    ov = _write(tmp_path, "ov.yaml", {
+        "risk": {"sleeves": None, "max_order_notional_usd": 1e9, "allow_shorting": True, "require_stop_loss": False},
+        "gate": {"mode": "shadow"}, "telemetry": {"trace_delay_hours": 0},
+    })
+    with pytest.raises(DeskSpecError) as exc:
+        load_desk_spec(base, [ov], env={})
+    joined = " | ".join(exc.value.errors)
+    assert "not a valid RiskPolicy" in joined
+    # The other blocks are still checked, so every loosening is reported.
+    assert "gate.mode" in joined and "trace_delay_hours" in joined
+
+
+def test_overlay_may_not_move_symbols_out_of_a_tighter_sleeve(tmp_path: Path) -> None:
+    base = _tight_sleeve_base(tmp_path)
+    shrink = _write(tmp_path, "a.yaml", {"risk": {"sleeves": {"spec": {"symbols": ["AMC"]}}}})
+    with pytest.raises(DeskSpecError, match="fall back to a looser parent"):
+        load_desk_spec(base, [shrink], env={})
+
+
+def test_expired_tighter_sleeve_keeps_its_stricter_limits(tmp_path: Path) -> None:
+    spec = example_spec()
+    spec["risk"]["sleeves"] = {"spec": {"symbols": ["GME"], "max_order_notional_usd": 1000.0,
+                                        "max_total_heat_pct": 50.0, "exempt_session_cutoff": True}}
+    spec["sleeve_approvals"] = {"spec": {"approved_by": "r", "approved_on": "2026-01-01", "expires_on": "2026-03-31"}}
+    p = _write(tmp_path, "desk.yaml", spec)
+    gone = load_desk_spec(p, env={}, today=date(2026, 4, 1))
+    assert gone.expired_sleeves == ["spec"] and gone.active_sleeves == []
+    kept = gone.policy.sleeves["spec"]
+    assert kept.max_order_notional_usd == 1000.0  # stricter than the parent: stays
+    assert kept.max_total_heat_pct is None  # looser than the parent: back to the parent's limit
+    assert kept.exempt_session_cutoff is False  # exemptions end with the approval
+
+
+def test_overlay_may_not_turn_on_the_tailnet_relay_or_break_the_cutoff(tmp_path: Path) -> None:
+    base = _write(tmp_path, "desk.yaml", example_spec())
+    relay = _write(tmp_path, "a.yaml", {"broker": {"allow_tailnet_relay": True}})
+    with pytest.raises(DeskSpecError, match="allow_tailnet_relay"):
+        load_desk_spec(base, [relay], env={})
+    for bad in ("", "15:30:00"):
+        cut = _write(tmp_path, "b.yaml", {"risk": {"no_entries_after_et": bad}})
+        with pytest.raises(DeskSpecError):
+            load_desk_spec(base, [cut], env={})

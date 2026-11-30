@@ -305,3 +305,50 @@ def test_documented_divergences_from_the_desk_gate(ks) -> None:
     pf = _pf([_pos("SPY", 100, 500.0, 480.0)])
     low_score_exit = _sell().model_copy(update={"signal_score": 1.0})
     assert evaluate_proposal(low_score_exit, pf, _desk_policy(), ks, now=NOW).approved
+
+
+# ---------------------------------------------------------------- review fixes (0.9.3)
+
+_NEW_RULE_CODES = {
+    "SIGNAL_SCORE_MISSING", "SIGNAL_SCORE_BELOW_MIN", "SECTOR_MISSING", "SECTOR_CAP_EXCEEDED",
+    "CORRELATED_RISK_EXCEEDED", "CORRELATED_RISK_UNKNOWN", "DRAWDOWN_PEAK_UNKNOWN", "MAX_DRAWDOWN_FROM_PEAK_BREACHED",
+    "LOSING_STREAK_UNKNOWN", "LOSING_STREAK_LIMIT_REACHED", "MARKET_DATA_STALE", "TIME_IN_FORCE_NOT_DAY",
+    "OUTSIDE_RTH_ENTRY_BLOCKED", "ASSET_CLASS_MISSING", "ASSET_CLASS_NOT_ALLOWED", "LISTING_COUNTRY_MISSING",
+    "LISTING_COUNTRY_NOT_ALLOWED", "MAX_NET_EXPOSURE_EXCEEDED",
+}
+
+
+def test_open_position_without_a_sector_counts_toward_the_cap(ks) -> None:
+    pol = _desk_policy(max_sector_positions=1)
+    unlabelled = _pf([_pos("QQQ", 10, 400.0, 380.0, sector=None)], pair_correlations={"SPY|QQQ": 0.1})
+    labelled = _pf([_pos("QQQ", 10, 400.0, 380.0, sector="Equity")], pair_correlations={"SPY|QQQ": 0.1})
+    assert "SECTOR_CAP_EXCEEDED" in _codes(ks, _buy(qty=10), labelled, pol)
+    d = evaluate_proposal(_buy(qty=10), unlabelled, pol, ks, now=NOW)
+    assert "SECTOR_CAP_EXCEEDED" in d.reason_codes
+    assert d.metrics["sector_unknown_counted"] == ["QQQ"]
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_non_finite_desk_inputs_are_rejected(bad: float) -> None:
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError):
+        _buy(signal_score=bad)
+    with pytest.raises(ValidationError):
+        _pf(pair_correlations={"SPY|QQQ": bad})
+    with pytest.raises(ValidationError):
+        _pf(equity_peak_usd=bad)
+    with pytest.raises(ValidationError):
+        _pf(measured_payoff_ratio=bad)
+
+
+def test_buy_that_covers_a_short_is_not_blocked_by_the_new_rules(ks) -> None:
+    """Every new rule on and every input missing: covering an existing short is risk-reducing."""
+    short = PortfolioSnapshot(nav_usd=NAV, cash_usd=NAV, open_positions=[_pos("SPY", -100, 500.0, 520.0, sector=None)])
+    cover = TradeProposal(agent_id="t", venue="ibkr", symbol="SPY", side=Side.BUY, quantity=100.0,
+                          limit_price=500.0, stop_price=480.0, created_at=NOW)
+    assert not set(_codes(ks, cover, short)) & _NEW_RULE_CODES
+    # Buying more than the short is new long exposure, so the rules apply again.
+    flip = TradeProposal(agent_id="t", venue="ibkr", symbol="SPY", side=Side.BUY, quantity=150.0,
+                         limit_price=500.0, stop_price=480.0, created_at=NOW)
+    assert set(_codes(ks, flip, short)) & _NEW_RULE_CODES

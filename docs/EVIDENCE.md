@@ -65,5 +65,17 @@ What the command does:
   and the command prints a warning.
 - `--outcomes` is a JSON file of the form `{"YYYY-MM-DD": {"SYM": true_if_closed_up}}`. Forward calls are
   scored against it for hit rate and Brier score.
+- A `--trial-ledger` or `--forward-log` path that doesn't exist fails the check (a typo can't pass the gate).
+- Misses recorded next to a forward log (`misses.jsonl` in the same directory) are counted in its score.
 - Exit codes: 0 when every check passes, 1 otherwise.
-- `clearfills validate` with none of these flags still validates `.clearfills.yaml` as before.
+- `clearfills validate` with none of these flags still validates `.clearfills.yaml` as before. With evidence
+  flags and an explicit `--config`, both are checked and the command fails if either does.
+
+## What the hash chains do and don't prove
+Both ledgers detect an edited, reordered or inserted record. They can't detect, on their own:
+- **Truncation.** Dropping records from the end leaves a valid, shorter chain. For the trial ledger that lowers
+  N and so raises the Deflated Sharpe. Publish or notarize the head hash and record count somewhere the
+  researcher can't edit, and compare against it.
+- **The writer's clock.** `created_at_utc` and `predeclared_at` are the writer's own timestamps; the "before
+  09:30 ET" check only compares them. Timestamps must include a timezone. An external anchor (a notary or a
+  public post before the open) is what makes "made before the session" checkable by a third party.

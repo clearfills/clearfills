@@ -2,13 +2,14 @@
 
 Rules a multi-agent paper desk typically enforces on top of the core caps. Every rule is **off by default**
 (`None` / `false`), so existing policies behave exactly as before. They only look at **new exposure**: a SELL that
-reduces an existing long is never blocked by them. When a rule is on and its input is missing, it **fails closed**
-for new entries.
+reduces an existing long, or a BUY that only covers an existing short, is never blocked by them. When a rule is on
+and its input is missing, it **fails closed** for new entries. Non-finite inputs (NaN, infinity) are rejected when
+the proposal or snapshot is parsed.
 
 | `RiskPolicy` field | Input | Veto codes |
 | :--- | :--- | :--- |
 | `min_signal_score` | `TradeProposal.signal_score` | `SIGNAL_SCORE_MISSING`, `SIGNAL_SCORE_BELOW_MIN` |
-| `max_sector_positions` | `TradeProposal.sector`, `Position.sector` (case-insensitive) | `SECTOR_MISSING`, `SECTOR_CAP_EXCEEDED` |
+| `max_sector_positions` | `TradeProposal.sector`, `Position.sector` (case-insensitive; an open position with no sector counts toward every sector) | `SECTOR_MISSING`, `SECTOR_CAP_EXCEEDED` |
 | `correlation_merge_threshold` | `PortfolioSnapshot.pair_correlations` (`"AAA\|BBB"`, either order) | `CORRELATED_RISK_EXCEEDED`, `CORRELATED_RISK_UNKNOWN` |
 | `max_drawdown_from_peak_pct` | `PortfolioSnapshot.equity_peak_usd` | `DRAWDOWN_PEAK_UNKNOWN`, `MAX_DRAWDOWN_FROM_PEAK_BREACHED` |
 | `max_consecutive_losses` | `PortfolioSnapshot.recent_trade_wins` (oldest first) | `LOSING_STREAK_UNKNOWN`, `LOSING_STREAK_LIMIT_REACHED` |
@@ -33,7 +34,8 @@ Details:
 - **Net exposure** is `|long - short|` market value after the order, as % of NAV.
 - **Measured Kelly** uses quarter-Kelly style `fractional_kelly_multiplier` on the measured win rate (capped at
   `max_kelly_confidence`) and payoff ratio, independent of `target_price`; with `enforce_trusted_kelly` it never
-  exceeds `max_risk_per_trade_pct`. Without both stats only the per-trade risk cap applies.
+  exceeds `max_risk_per_trade_pct`. Without both stats (a new desk with no closed trades) only the per-trade risk cap applies, which
+  still binds; refusing instead would stop the desk from ever building the stats.
 - **Trust.** Supply portfolio inputs (peak, trade outcomes, correlations, measured stats) from your trusted portfolio
   provider, not from the proposing agent. `data_as_of` comes with the proposal: it can only make a proposal fail.
 - **Wire format.** The new proposal/portfolio fields are left out of serialized output while unset, so existing

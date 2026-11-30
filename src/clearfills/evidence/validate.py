@@ -12,7 +12,7 @@ from pydantic import BaseModel, Field
 
 from .dsr import DSRResult, compute_return_moments, deflated_sharpe_ratio
 from .forward_log import ForwardScore, score_calls, verify_chain
-from .forward_log import ForwardCall
+from .forward_log import ForwardCall, ForwardCallLog
 from .trial_ledger import TrialLedger
 
 _RETURN_COLUMNS = ("return", "returns", "ret", "daily_return", "pnl_pct")
@@ -76,7 +76,10 @@ def validate_evidence(
     checks: list[Check] = []
     n_trials: Optional[int] = None
 
-    if trial_ledger is not None:
+    if trial_ledger is not None and not Path(trial_ledger).is_file():
+        # A typo'd path must fail the gate, not verify as an empty ledger (and N=1).
+        checks.append(Check(name="trial_ledger", ok=False, detail=f"{trial_ledger}: file not found"))
+    elif trial_ledger is not None:
         res = TrialLedger(trial_ledger).verify_integrity()
         checks.append(Check(
             name="trial_ledger",
@@ -128,6 +131,9 @@ def validate_evidence(
             checks.append(Check(name="outcomes", ok=False, detail=str(exc)))
     scores: list[ForwardScore] = []
     for fpath in forward_logs:
+        if not Path(fpath).is_file():
+            checks.append(Check(name=f"forward_log:{Path(fpath).name}", ok=False, detail=f"{fpath}: file not found"))
+            continue
         chk = verify_chain(fpath)
         checks.append(Check(
             name=f"forward_log:{Path(fpath).name}",
@@ -138,7 +144,10 @@ def validate_evidence(
         ))
         if chk.valid and outcomes:
             calls = [ForwardCall.model_validate_json(l) for l in Path(fpath).read_text(encoding="utf-8").splitlines() if l.strip()]
-            scores.append(score_calls(calls, outcomes))
+            source = calls[0].source_id if calls else Path(fpath).stem
+            # Misses live next to the chains (ForwardCallLog layout: <root>/misses.jsonl).
+            misses = len(ForwardCallLog(Path(fpath).parent).load_misses(source))
+            scores.append(score_calls(calls, outcomes, misses=misses, source_id=source))
 
     if not checks:
         checks.append(Check(name="inputs", ok=False, detail="nothing to validate"))
