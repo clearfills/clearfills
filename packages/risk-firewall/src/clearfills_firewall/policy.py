@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from datetime import date, datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 from zoneinfo import ZoneInfo
@@ -123,6 +123,19 @@ class RiskPolicy(BaseModel):
         default_factory=list,
         description="Unscheduled full-day closures added to the calendar (ISO dates, exchange-local).",
     )
+    extra_early_closes: dict[date, time] = Field(
+        default_factory=dict,
+        description="Unscheduled early closes added to the calendar: {YYYY-MM-DD: 'HH:MM'} exchange-local close time.",
+    )
+    early_close_entry_cutoff_minutes: Optional[int] = Field(
+        default=None,
+        ge=0,
+        le=390,
+        description=(
+            "On early-close (half-day) sessions, block new entries this many minutes before the early close "
+            "(e.g. 60 -> no entries at/after 12:00 ET on a 13:00 close). None disables the rule."
+        ),
+    )
     no_entries_after_et: Optional[str] = Field(default=None)
     max_gross_exposure_pct: Optional[float] = Field(default=None, gt=0.0, le=500.0)
     sleeves: dict[str, SleevePolicy] = Field(default_factory=dict)
@@ -155,7 +168,11 @@ class RiskPolicy(BaseModel):
 
     def exchange_calendar(self) -> ExchangeCalendar:
         """Calendar used by session rules (built-in schedule plus `extra_market_holidays`)."""
-        return get_calendar(self.market_calendar, extra_holidays=self.extra_market_holidays)
+        return get_calendar(
+            self.market_calendar,
+            extra_holidays=self.extra_market_holidays,
+            extra_early_closes=self.extra_early_closes,
+        )
 
     def resolve_sleeve(self, symbol: str) -> tuple[str, Optional[SleevePolicy]]:
         """Return (sleeve_name, SleevePolicy) matching symbol, or ('active_trading', None)."""
@@ -459,6 +476,34 @@ def evaluate_proposal(
                         f"Policy blocks new entries on the last session of the week ({session_day.isoformat()} "
                         f"is the last {cal.name} session of its week)",
                     )
+
+        if not exempt_cutoff and policy.early_close_entry_cutoff_minutes is not None:
+            cal = policy.exchange_calendar()
+            today_et = eval_et.date()
+            try:
+                early = cal.is_early_close(today_et)
+                close_t = cal.close_time(today_et) if early else None
+            except MarketCalendarUnknownError as exc:
+                if "MARKET_CALENDAR_UNKNOWN" not in reason_codes:
+                    add_veto(
+                        "MARKET_CALENDAR_UNKNOWN",
+                        f"Cannot evaluate early_close_entry_cutoff_minutes: {exc} (fail closed)",
+                    )
+            else:
+                metrics["early_close_session"] = early
+                if early and close_t is not None:
+                    cutoff_dt = datetime.combine(today_et, close_t, tzinfo=_ET) - timedelta(
+                        minutes=policy.early_close_entry_cutoff_minutes
+                    )
+                    metrics["early_close_et"] = close_t.strftime("%H:%M")
+                    metrics["early_close_entry_cutoff_et"] = cutoff_dt.strftime("%H:%M")
+                    if eval_et >= cutoff_dt:
+                        add_veto(
+                            "EARLY_CLOSE_CUTOFF_EXCEEDED",
+                            f"Order time {eval_et.strftime('%H:%M')} ET is at or after the early-close entry cutoff "
+                            f"{cutoff_dt.strftime('%H:%M')} ET ({policy.early_close_entry_cutoff_minutes} min before the "
+                            f"{close_t.strftime('%H:%M')} ET {cal.name} close on {today_et.isoformat()})",
+                        )
 
         if not exempt_cutoff and policy.no_entries_after_et:
             try:

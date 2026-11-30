@@ -11,6 +11,10 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
   closed, Thursday is blocked. An order entered on a non-session day is judged by the session it would trade in.
   Unscheduled closures can be added with `extra_market_holidays`. New veto `MARKET_CALENDAR_UNKNOWN` fails closed
   for dates outside the covered years. New module `clearfills_firewall.market_calendar`.
+- **Early-close (half-day) entry cutoff.** `early_close_entry_cutoff_minutes` (default off) blocks new entries
+  N minutes before the exchange's early close (e.g. 60 -> nothing at/after 12:00 ET on a 13:00 half-day).
+  New veto `EARLY_CLOSE_CUTOFF_EXCEEDED`; unscheduled early closes via `extra_early_closes`. Honors sleeve
+  `exempt_session_cutoff`; risk-reducing exits are never blocked.
 
 ### Changed (behavior)
 - Policies with `block_last_session_of_week: true` now follow the NYSE calendar instead of "Friday ET". Set
