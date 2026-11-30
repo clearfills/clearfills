@@ -11,8 +11,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import secrets
+import stat
 import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
@@ -29,6 +31,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 from ._locks import file_lock
 from .canonical import canonical_json_bytes
 from .models import SignedAttestation, TradeProposal, utc_now
+
+logger = logging.getLogger(__name__)
 
 
 def _normalize_float(val: Optional[float]) -> Optional[str]:
@@ -256,6 +260,25 @@ class AttestationVerifier:
             raise
 
 
+def _restrict_private_key_permissions(path: Path) -> None:
+    """Tighten an existing private-key file to 0600 if group/other bits are set.
+
+    Keys created by older releases (or copied in with a permissive umask) could be
+    0644. Never reads the key; only inspects and changes the mode bits.
+    """
+    if os.name != "posix":
+        return
+    try:
+        mode = stat.S_IMODE(path.stat().st_mode)
+    except FileNotFoundError:
+        return
+    if mode & 0o077:
+        os.chmod(path, 0o600)
+        logger.warning(
+            "Tightened private key file permissions from %o to 600: %s", mode, path
+        )
+
+
 class AttestationAuthority:
     """Issues (and optionally verifies) single-use, TTL-enforced Ed25519 trade attestations."""
 
@@ -288,6 +311,7 @@ class AttestationAuthority:
         """Load an Ed25519 private key from a local PEM file (or generate if absent)."""
         path = Path(pem_path)
         if path.exists():
+            _restrict_private_key_permissions(path)
             key = _load_private_key(path.read_bytes())
             return cls(private_key=key, ttl_seconds=ttl_seconds, spent_nonces_path=spent_nonces_path)
 
@@ -309,6 +333,7 @@ class AttestationAuthority:
                     os.close(fd)
                 os.chmod(path, 0o600)
             else:
+                _restrict_private_key_permissions(path)
                 key = _load_private_key(path.read_bytes())
         return cls(private_key=key, ttl_seconds=ttl_seconds, spent_nonces_path=spent_nonces_path)
 
