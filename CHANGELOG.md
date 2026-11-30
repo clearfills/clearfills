@@ -2,6 +2,19 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
 
+## 0.9.1 (2026-11-30)
+
+### Added
+- **`clearfills rules`** shows the risk rules ClearFills Cloud enforces for your account (max order size, risk per
+  trade, daily loss, open positions, stop-loss and shorting requirements, kill-switch state). `--json` for scripts.
+- **`clearfills audit`** lists recent audit-log decisions (time, agent, decision, order, rules broken) and verifies
+  the SHA-256 hash chain; exits non-zero if the chain is invalid. `--last N` (default 10, max 500), `--json`.
+  Both read `CLEARFILLS_API_KEY` (or `--api-key`) and `CLEARFILLS_API_URL` (or `--api-url`).
+
+### Fixed
+- Audit-log verification accepts entries hashed before the RFC 8785 switch (ledgers with pre-2026-11-25 entries
+  no longer report "Entry hash tamper detected at seq 1").
+
 ## 0.9.0 (2026-11-29)
 
 ### Added
