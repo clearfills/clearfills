@@ -17,5 +17,11 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
   `exempt_session_cutoff`; risk-reducing exits are never blocked.
 
 ### Changed (behavior)
+- **Default limits now match clearfills.com:** `RiskPolicy.max_risk_per_trade_pct` 1.5 -> **1.0** and
+  `max_daily_loss_pct` 3.0 -> **2.0** (the console's Rules editor and `clearfills init` already used 1% / 2%).
+  Who is affected: only code that builds `RiskPolicy()` without setting these fields, e.g. `FirewallService`
+  started without a policy file, and `clearfills redteam --local`. It gets *tighter* limits. In-repo, nothing
+  relied on the old values except the test that pinned them. The `active_swing` risk profile sets 1.5% / 3.0%
+  explicitly and is unchanged. To keep the old behavior, set both fields explicitly.
 - Policies with `block_last_session_of_week: true` now follow the NYSE calendar instead of "Friday ET". Set
   `market_calendar: WEEKDAYS` to keep the old holiday-unaware behaviour (and to evaluate dates after 2028).

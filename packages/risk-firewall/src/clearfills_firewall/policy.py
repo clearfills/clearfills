@@ -85,10 +85,10 @@ class RiskPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     policy_version: str = Field(default="1.0.0")
-    max_risk_per_trade_pct: float = Field(default=1.5, gt=0.0, le=100.0)
+    max_risk_per_trade_pct: float = Field(default=1.0, gt=0.0, le=100.0)
     max_open_positions: int = Field(default=10, ge=1)
     max_total_heat_pct: float = Field(default=8.0, gt=0.0, le=100.0)
-    max_daily_loss_pct: float = Field(default=3.0, gt=0.0, le=100.0)
+    max_daily_loss_pct: float = Field(default=2.0, gt=0.0, le=100.0)
     require_stop_loss: bool = Field(default=True)
     max_order_notional_usd: float = Field(default=50_000.0, gt=0.0)
     max_position_concentration_pct: float = Field(default=20.0, gt=0.0, le=100.0)
