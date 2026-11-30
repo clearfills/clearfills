@@ -14,6 +14,13 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _ET = ZoneInfo("America/New_York")
 
+from .heartbeat import (
+    MAX_HEARTBEAT_AGE_CAP_SECONDS,
+    HeartbeatUnavailable,
+    MonitorHeartbeat,
+    heartbeat_block_reason,
+    read_heartbeat_file,
+)
 from .killswitch import KillSwitch
 from .market_calendar import ExchangeCalendar, MarketCalendarUnknownError, get_calendar
 from .models import (
@@ -137,6 +144,20 @@ class RiskPolicy(BaseModel):
         ),
     )
     no_entries_after_et: Optional[str] = Field(default=None)
+    require_monitor_heartbeat: bool = Field(
+        default=False,
+        description=(
+            "Block new entries unless an out-of-process broker/risk monitor heartbeat is fresh and OK "
+            "(see clearfills_firewall.heartbeat). Exits are never blocked by this rule."
+        ),
+    )
+    max_monitor_heartbeat_age_seconds: float = Field(
+        default=180.0, gt=0.0, le=MAX_HEARTBEAT_AGE_CAP_SECONDS
+    )
+    monitor_heartbeat_path: Optional[str] = Field(
+        default=None,
+        description="Heartbeat JSON file read by RiskFirewall/FirewallService when no heartbeat source is injected.",
+    )
     max_gross_exposure_pct: Optional[float] = Field(default=None, gt=0.0, le=500.0)
     sleeves: dict[str, SleevePolicy] = Field(default_factory=dict)
     is_us_tax_person: bool = Field(default=False)
@@ -236,6 +257,9 @@ def evaluate_proposal(
     *,
     daily_cumulative_notional_usd: float = 0.0,
     recent_order_count_1m: int = 0,
+    monitor_heartbeat: Optional[MonitorHeartbeat] = None,
+    monitor_heartbeat_error: Optional[str] = None,
+    now: Optional[datetime] = None,
 ) -> RiskDecision:
     """Deterministically evaluate a trade proposal against policy, portfolio, and kill switch.
 
@@ -516,6 +540,25 @@ def evaluate_proposal(
             except ValueError:
                 pass
 
+    # 6c. Out-of-process monitor heartbeat (broker connection / kill monitor); new exposure only
+    if policy.require_monitor_heartbeat and not is_reducing_position:
+        hb_now = now or proposal.created_at
+        if hb_now.tzinfo is None:
+            hb_now = hb_now.replace(tzinfo=timezone.utc)
+        blocked = heartbeat_block_reason(
+            monitor_heartbeat,
+            now=hb_now,
+            max_age_seconds=policy.max_monitor_heartbeat_age_seconds,
+            error=monitor_heartbeat_error,
+        )
+        if monitor_heartbeat is not None:
+            metrics["monitor_status"] = monitor_heartbeat.status
+            metrics["monitor_heartbeat_age_seconds"] = round(
+                (hb_now - monitor_heartbeat.checked_at).total_seconds(), 3
+            )
+        if blocked is not None:
+            add_veto(blocked[0], blocked[1])
+
     # 7. Reference / entry price required for deterministic sizing
     entry_price: Optional[float] = proposal.limit_price
     if entry_price is None or entry_price <= 0:
@@ -716,10 +759,12 @@ class RiskFirewall:
         max_snapshot_age_seconds: Optional[float] = None,
         enforce_server_clock: bool = False,
         clock: Callable[[], datetime] = utc_now,
+        heartbeat_source: Optional[Callable[[], MonitorHeartbeat]] = None,
     ) -> None:
         self.policy = policy
         self.kill_switch = kill_switch
         self.portfolio_provider = portfolio_provider
+        self.heartbeat_source = heartbeat_source
         self._max_snapshot_age_seconds = max_snapshot_age_seconds
         self.enforce_server_clock = enforce_server_clock
         self._clock = clock
@@ -777,6 +822,22 @@ class RiskFirewall:
                     self._daily_notional_by_day[day_key] = (
                         self._daily_notional_by_day.get(day_key, 0.0) + notional
                     )
+
+    def read_monitor_heartbeat(self) -> tuple[Optional[MonitorHeartbeat], Optional[str]]:
+        """Return (heartbeat, error). Never raises: any failure becomes an error string (fail closed)."""
+        try:
+            if self.heartbeat_source is not None:
+                hb = self.heartbeat_source()
+                if not isinstance(hb, MonitorHeartbeat):
+                    return None, f"heartbeat source returned {type(hb).__name__}, not MonitorHeartbeat"
+                return hb, None
+            if self.policy.monitor_heartbeat_path:
+                return read_heartbeat_file(self.policy.monitor_heartbeat_path), None
+            return None, "no heartbeat source or monitor_heartbeat_path configured"
+        except HeartbeatUnavailable as exc:
+            return None, str(exc)
+        except Exception as exc:  # noqa: BLE001 - fail closed on any source error
+            return None, f"heartbeat source failed: {type(exc).__name__}"
 
     def resolve_portfolio(
         self,
@@ -859,6 +920,11 @@ class RiskFirewall:
             cum_notional = self._daily_notional_by_day.get(day_key, 0.0)
             recent_count = len(self._recent_order_timestamps)
 
+        hb: Optional[MonitorHeartbeat] = None
+        hb_err: Optional[str] = None
+        if self.policy.require_monitor_heartbeat:
+            hb, hb_err = self.read_monitor_heartbeat()
+
         decision = evaluate_proposal(
             proposal=effective_proposal,
             portfolio=resolved_portfolio,
@@ -866,6 +932,9 @@ class RiskFirewall:
             kill_switch=self.kill_switch,
             daily_cumulative_notional_usd=cum_notional,
             recent_order_count_1m=recent_count,
+            monitor_heartbeat=hb,
+            monitor_heartbeat_error=hb_err,
+            now=eval_now,
         )
         decision.metrics.update(meta)
         decision.evaluated_at = eval_now

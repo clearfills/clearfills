@@ -15,6 +15,13 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
   N minutes before the exchange's early close (e.g. 60 -> nothing at/after 12:00 ET on a 13:00 half-day).
   New veto `EARLY_CLOSE_CUTOFF_EXCEEDED`; unscheduled early closes via `extra_early_closes`. Honors sleeve
   `exempt_session_cutoff`; risk-reducing exits are never blocked.
+- **Monitor heartbeat guard.** `require_monitor_heartbeat` (default off) blocks new entries unless an
+  out-of-process broker-connection / risk monitor has written a fresh `OK` heartbeat within
+  `max_monitor_heartbeat_age_seconds` (default 180 s, capped at 600 s). Missing, unreadable, future-dated,
+  stale or non-OK heartbeats fail closed (`MONITOR_HEARTBEAT_MISSING`, `MONITOR_HEARTBEAT_STALE`,
+  `MONITOR_NOT_OK`). Exits are never blocked. Heartbeats come from `monitor_heartbeat_path` or an injected
+  `heartbeat_source` (`RiskFirewall` / `FirewallService`). New module `clearfills_firewall.heartbeat` with
+  `read_heartbeat_file` / `write_heartbeat_file` for monitor processes.
 
 ### Changed (behavior)
 - **Default limits now match clearfills.com:** `RiskPolicy.max_risk_per_trade_pct` 1.5 -> **1.0** and

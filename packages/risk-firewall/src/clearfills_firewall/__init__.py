@@ -25,6 +25,13 @@ from .envelopes import (
     list_risk_profiles,
     policy_from_profile,
 )
+from .heartbeat import (
+    HeartbeatUnavailable,
+    MonitorHeartbeat,
+    heartbeat_block_reason,
+    read_heartbeat_file,
+    write_heartbeat_file,
+)
 from .killswitch import KillSwitch, KillSwitchState
 from .ledger import AuditLedger, GENESIS_HASH
 from .market_calendar import ExchangeCalendar, MarketCalendarUnknownError, get_calendar
@@ -82,10 +89,12 @@ __all__ = [
     "FirewallService",
     "GENESIS_HASH",
     "GuardViolation",
+    "HeartbeatUnavailable",
     "KillSwitch",
     "KillSwitchState",
     "LossSaleRecord",
     "MarketCalendarUnknownError",
+    "MonitorHeartbeat",
     "OrderType",
     "PortfolioProvider",
     "PortfolioSnapshot",
@@ -118,9 +127,12 @@ __all__ = [
     "from_tradingagents_decision",
     "get_calendar",
     "handle_jsonrpc_request",
+    "heartbeat_block_reason",
     "list_risk_profiles",
     "policy_from_profile",
+    "read_heartbeat_file",
     "run_policy_regression_suite",
     "run_safety_benchmark",
     "run_stdio_server",
+    "write_heartbeat_file",
 ]

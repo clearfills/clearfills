@@ -19,6 +19,7 @@ from .custom_guards import (
     GuardViolation,
     evaluate_declarative_rule,
 )
+from .heartbeat import MonitorHeartbeat
 from .killswitch import KillSwitch, KillSwitchState
 from .ledger import AuditLedger
 from .models import (
@@ -106,6 +107,7 @@ class FirewallService:
         max_snapshot_age_seconds: Optional[float] = None,
         enforce_server_clock: bool = True,
         clock: Callable[[], datetime] = utc_now,
+        heartbeat_source: Optional[Callable[[], "MonitorHeartbeat"]] = None,
     ) -> None:
         self.policy = policy
         self.kill_switch = kill_switch
@@ -118,6 +120,7 @@ class FirewallService:
             max_snapshot_age_seconds=max_snapshot_age_seconds,
             enforce_server_clock=enforce_server_clock,
             clock=clock,
+            heartbeat_source=heartbeat_source,
         )
         self._custom_guards: dict[str, CustomGuardFn] = {}
         self._declarative_rules: dict[str, DeclarativeGuardRule] = {}
@@ -177,6 +180,7 @@ class FirewallService:
         clock: Callable[[], datetime] = utc_now,
         checkpoint_callback: Optional[Callable[[dict[str, Any]], None]] = None,
         checkpoint_webhook_url: Optional[str] = None,
+        heartbeat_source: Optional[Callable[[], MonitorHeartbeat]] = None,
     ) -> "FirewallService":
         base = Path(data_dir)
         base.mkdir(parents=True, exist_ok=True)
@@ -217,6 +221,7 @@ class FirewallService:
             max_snapshot_age_seconds=max_snapshot_age_seconds,
             enforce_server_clock=enforce_server_clock,
             clock=clock,
+            heartbeat_source=heartbeat_source,
         )
 
     def propose(
