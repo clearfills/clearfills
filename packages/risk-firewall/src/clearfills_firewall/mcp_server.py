@@ -288,6 +288,9 @@ class CloudMCPClient:
         self.api_key = api_key.strip()
         self.api_base = api_base.rstrip("/")
         self._transport = transport
+        # Set from the MCP client's `initialize` (e.g. claude-code/2.1.305) and sent with every call,
+        # so ClearFills' audit log can show which client submitted an order.
+        self.client_info: Optional[dict[str, str]] = None
 
     def request(self, method: str, path: str, body: Optional[dict[str, Any]] = None) -> Any:
         if self._transport is not None:
@@ -297,6 +300,9 @@ class CloudMCPClient:
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
         }
+        client = client_header_value(self.client_info)
+        if client:
+            headers["X-ClearFills-Client"] = client
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -305,6 +311,33 @@ class CloudMCPClient:
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             raise RuntimeError(f"HTTP {exc.code}: {detail}") from exc
+
+
+def client_info_from_initialize(params: Any) -> Optional[dict[str, str]]:
+    """`clientInfo` from an MCP initialize request, reduced to printable name/version."""
+    info = params.get("clientInfo") if isinstance(params, dict) else None
+    if not isinstance(info, dict):
+        return None
+
+    def clean(value: Any, limit: int) -> str:
+        return "".join(ch for ch in str(value or "") if 32 <= ord(ch) < 127 and ch != "/").strip()[:limit]
+
+    name = clean(info.get("name"), 64)
+    if not name:
+        return None
+    out = {"name": name}
+    version = clean(info.get("version"), 32)
+    if version:
+        out["version"] = version
+    return out
+
+
+def client_header_value(client_info: Optional[dict[str, str]]) -> str:
+    """`name/version` for the X-ClearFills-Client header (empty when unknown)."""
+    if not client_info or not client_info.get("name"):
+        return ""
+    version = client_info.get("version")
+    return f"{client_info['name']}/{version}" if version else client_info["name"]
 
 
 def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
@@ -426,6 +459,8 @@ def handle_jsonrpc_request(
         return None
 
     if method == "initialize":
+        if cloud_client is not None:
+            cloud_client.client_info = client_info_from_initialize(params)
         return _jsonrpc_result(
             req_id,
             {

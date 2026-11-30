@@ -27,6 +27,7 @@ from typing import Any, Callable, Optional, TextIO
 from pydantic import ValidationError
 
 from clearfills_firewall import PortfolioSnapshot, SignedAttestation, TradeProposal
+from clearfills_firewall.mcp_server import client_header_value, client_info_from_initialize
 
 from .ibkr import IBKRExecutionAdapter, LiveExecutionSafetyError
 from .runtime import DeskConfig, DeskRuntime
@@ -186,6 +187,7 @@ class BrokerMCPServer:
         self._cloud_api_key = cloud_api_key
         self._cloud_api_url = cloud_api_url
         self._cloud_transport = cloud_transport
+        self.client_info: Optional[dict[str, str]] = None
         self._attestation_cache: OrderedDict[
             str, tuple[SignedAttestation, float, dict[str, Any], TradeProposal]
         ] = OrderedDict()
@@ -221,6 +223,9 @@ class BrokerMCPServer:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
         }
+        client = client_header_value(self.client_info)
+        if client:
+            headers["X-ClearFills-Client"] = client
         data = json.dumps(body, default=str).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         try:
@@ -279,6 +284,7 @@ class BrokerMCPServer:
         if method.startswith("notifications/"):
             return None
         if method == "initialize":
+            self.client_info = client_info_from_initialize(params)
             return _jsonrpc_result(
                 req_id,
                 {

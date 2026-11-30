@@ -35,6 +35,11 @@ from .policy import RiskFirewall, RiskPolicy, evaluate_proposal
 from .providers import PortfolioProvider
 
 
+def _principal_entry(principal: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """Ledger payload fragment for the submitting principal (omitted when the host supplies none)."""
+    return {"principal": dict(principal)} if principal else {}
+
+
 class ProposeRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -230,8 +235,14 @@ class FirewallService:
         portfolio: Optional[PortfolioSnapshot] = None,
         *,
         force_server_clock: bool = False,
+        principal: Optional[dict[str, Any]] = None,
     ) -> RiskDecision:
-        """Evaluate proposal, issue Ed25519 attestation if approved, and append to audit ledger."""
+        """Evaluate proposal, issue Ed25519 attestation if approved, and append to audit ledger.
+
+        `principal` is who submitted the proposal as established by the host (credential type, key
+        prefix, OAuth app, MCP client). It is recorded in the hash-chained entry, unlike `agent_id`,
+        which the agent writes itself.
+        """
         # Keep RiskFirewall references in sync if caller mutated service.policy / service.kill_switch
         self.firewall.policy = self.policy
         self.firewall.kill_switch = self.kill_switch
@@ -274,6 +285,7 @@ class FirewallService:
                     "reason_codes": decision.reason_codes,
                     "attestation_id": None,
                     "order_hash": canonical_order_hash(effective_proposal),
+                    **_principal_entry(principal),
                 },
             )
             return decision
@@ -354,6 +366,7 @@ class FirewallService:
                 "reason_codes": decision.reason_codes,
                 "attestation_id": decision.attestation.attestation_id if decision.attestation else None,
                 "order_hash": decision.attestation.order_hash if decision.attestation else canonical_order_hash(effective_proposal),
+                **_principal_entry(principal),
             },
         )
         return decision
@@ -362,6 +375,8 @@ class FirewallService:
         self,
         attestation: SignedAttestation,
         proposal: TradeProposal,
+        *,
+        principal: Optional[dict[str, Any]] = None,
     ) -> DispatchCheckResponse:
         """Verify and atomically consume an attestation at the execution boundary."""
         allowed, reason = self.authority.verify_and_consume(attestation=attestation, proposal=proposal)
@@ -376,6 +391,7 @@ class FirewallService:
                 "allowed": allowed,
                 "reason": reason,
                 "order_hash": computed_hash,
+                **_principal_entry(principal),
             },
         )
         return DispatchCheckResponse(

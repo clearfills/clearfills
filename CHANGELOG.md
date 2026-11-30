@@ -2,9 +2,20 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
 
-## Unreleased
+## 0.9.2 (2026-11-30)
 
 ### Added
+- **The MCP servers report which client is calling.** `clearfills-firewall-mcp --cloud` and `clearfills-desk-mcp`
+  read `clientInfo` from the MCP `initialize` request (for example `claude-code/2.1.305`) and send it to ClearFills
+  Cloud in an `X-ClearFills-Client` header. ClearFills Cloud records it in the hash-chained audit entry, next to
+  the type of credential used (agent key, owner key or OAuth app), so the log shows which tool sent an order
+  instead of only the `agent_id` the model wrote. The client name is self-reported by the client software: the
+  model cannot change it, but a program holding the key can.
+- **`clearfills audit`** shows that recorded client (Grok's `grok-shell-<server>` is shown as `grok`) and falls
+  back to the agent's `agent_id` for older entries.
+- `FirewallService.propose()` and `dispatch_check()` take an optional `principal` that is written into the ledger
+  entry.
+
 - **Desk spec `clearfills.desk/v1`** (opt-in; see [docs/DESK_SPEC.md](docs/DESK_SPEC.md)). One YAML file describes
   a paper desk (identity, broker, `RiskPolicy`, ceilings/floors, sleeve approvals with expiry, telemetry, agent
   roster). Private overlays are merged over a publishable base and may only tighten it. New commands

@@ -553,3 +553,30 @@ def test_execute_approved_order_succeeds_and_reports_receipt_when_approved(tmp_p
     assert len(exec_calls) == 1
     assert exec_calls[0][2]["attestation_id"] == att_id
     assert exec_calls[0][2]["execution_receipt"]["symbol"] == "SGOV"
+
+
+def test_cloud_requests_carry_the_mcp_client_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import io
+
+    from clearfills_desk import mcp_server as desk_mcp
+
+    seen: list[Any] = []
+
+    class _Resp(io.BytesIO):
+        def __enter__(self) -> "_Resp":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.close()
+
+    def urlopen(req: Any, timeout: float = 0) -> _Resp:
+        seen.append(req)
+        return _Resp(b"{}")
+
+    monkeypatch.setattr(desk_mcp.urllib.request, "urlopen", urlopen)
+    server, _ = _make_live_server(tmp_path)
+    cloud_server = BrokerMCPServer(server.adapter, cloud_api_key="cf_agk_test", cloud_api_url="https://example.test")
+    cloud_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                                 "params": {"clientInfo": {"name": "grok-shell-clearfills-ibkr", "version": "1.0.92"}}})
+    cloud_server._cloud_request("GET", "/api/v1/cloud/approvals")
+    assert seen[-1].get_header("X-clearfills-client") == "grok-shell-clearfills-ibkr/1.0.92"

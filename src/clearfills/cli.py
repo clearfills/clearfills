@@ -1287,6 +1287,16 @@ def _cmd_rules(args: argparse.Namespace) -> int:
     return 0
 
 
+def _audit_agent_label(entry: dict[str, Any]) -> str:
+    """Who sent the order: the MCP client or OAuth app ClearFills recorded, else the agent's own agent_id."""
+    principal = (entry.get("payload") or {}).get("principal") or {}
+    client = principal.get("client") or {}
+    name = str(client.get("name") or "").strip()
+    if name.startswith("grok-shell-"):  # Grok names its MCP client after the server it connects to
+        name = "grok"
+    return name or str(principal.get("oauth_app") or "").strip() or str(entry.get("actor", ""))
+
+
 def _cmd_audit(args: argparse.Namespace) -> int:
     data = _cloud_get(args, f"/api/v1/cloud/audit?limit={max(1, min(args.last, 500))}")
     entries = data.get("entries") or []
@@ -1305,7 +1315,8 @@ def _cmd_audit(args: argparse.Namespace) -> int:
             order += f" @ {px:g}"
         codes = p.get("reason_codes") or []
         reasons = f"{len(codes)} rule{'s' if len(codes) != 1 else ''}" if codes else "-"
-        print(f"{e.get('seq', ''):>4}  {ts:<19}  {str(e.get('actor', ''))[:12]:<12} {decision:<8} {order:<19} {reasons}")
+        agent = _audit_agent_label(e)
+        print(f"{e.get('seq', ''):>4}  {ts:<19}  {agent[:12]:<12} {decision:<8} {order:<19} {reasons}")
 
     count, head = data.get("entry_count"), str(data.get("latest_hash", ""))[:12]
     if data.get("chain_valid"):
