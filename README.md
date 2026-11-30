@@ -115,7 +115,7 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 
 ---
 
-## CLI Reference (12 Subcommands)
+## CLI Reference
 
 | Command | Purpose |
 | :--- | :--- |
@@ -130,6 +130,7 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 | `clearfills compile-policy` | Deterministically compile plain-English risk rules into a verified `RiskPolicy` YAML (`--output`, `--json`). |
 | `clearfills serve` | Start the local FastAPI HTTP firewall server on `127.0.0.1:8080` (requires `clearfills[server]`). |
 | `clearfills prove` | Generate a TLSNotary MPC-TLS fill proof (`.presentation.tlsn`) or byte-range redaction plan (`--plan-only`) for a broker fill. |
+| `clearfills desk` | Desk spec (`clearfills.desk/v1`): `desk init` writes a generic paper-desk spec + private overlay; `desk check-config` validates it fail-closed with tighten-only overlays, ceilings, `--strict` and `--public` ([docs/DESK_SPEC.md](docs/DESK_SPEC.md)). |
 | `clearfills verify-proof` | Verify a TLSNotary (`.presentation.tlsn`) or Ed25519 notary JSON fill proof against a pinned notary public key. |
 
 ---

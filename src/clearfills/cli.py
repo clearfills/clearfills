@@ -1349,6 +1349,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--api-key", default=None, help="Override CLEARFILLS_API_KEY.")
 
     # sync
+    sub.add_parser(
+        "desk",
+        add_help=False,
+        help="Desk spec commands (clearfills.desk/v1): `clearfills desk init`, `clearfills desk check-config ...`. "
+        "Same as `clearfills-desk`.",
+    )
+
     p_sync = sub.add_parser("sync", help="Sync IBKR, EVM wallet, or local snapshot to ClearFills Cloud.")
     p_sync.add_argument("source", choices=["ibkr", "evm", "file"], help="Snapshot source to sync.")
 
@@ -1425,9 +1432,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args, extra = parser.parse_known_args(argv)
 
-    if extra and args.command not in {"mcp", "sync"}:
+    if extra and args.command not in {"mcp", "sync", "desk"}:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
 
+    if args.command == "desk":
+        from clearfills_desk.cli import main as desk_main
+
+        return int(desk_main(extra or ["--help"]))
     if args.command == "init":
         return _cmd_init(args)
     if args.command == "doctor":

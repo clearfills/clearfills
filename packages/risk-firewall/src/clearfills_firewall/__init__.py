@@ -57,6 +57,12 @@ from .policy import (
     default_allocation_sleeves,
     evaluate_proposal,
 )
+from .policy_bounds import (
+    RISK_POLICY_DIRECTIONS,
+    Direction,
+    bound_violations,
+    loosened_fields,
+)
 from .policy_compiler import (
     CompiledPolicyResult,
     ExtractedRule,
@@ -80,6 +86,7 @@ __all__ = [
     "CompiledPolicyResult",
     "CustomGuardFn",
     "DecisionStatus",
+    "Direction",
     "DeclarativeGuardRule",
     "EnvelopeEvaluator",
     "EnvelopeVerdict",
@@ -97,6 +104,7 @@ __all__ = [
     "MonitorHeartbeat",
     "OrderType",
     "PortfolioProvider",
+    "RISK_POLICY_DIRECTIONS",
     "PortfolioSnapshot",
     "Position",
     "RiskDecision",
@@ -113,6 +121,7 @@ __all__ = [
     "StrategyEnvelope",
     "TradeProposal",
     "VenueType",
+    "bound_violations",
     "canonical_json",
     "canonical_json_bytes",
     "canonical_order_hash",
@@ -129,6 +138,7 @@ __all__ = [
     "handle_jsonrpc_request",
     "heartbeat_block_reason",
     "list_risk_profiles",
+    "loosened_fields",
     "policy_from_profile",
     "read_heartbeat_file",
     "run_policy_regression_suite",
