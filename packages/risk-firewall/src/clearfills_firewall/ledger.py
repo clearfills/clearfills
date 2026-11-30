@@ -57,6 +57,37 @@ def _compute_entry_hash(
     return hashlib.sha256(canonical_bytes).hexdigest()
 
 
+def _compute_legacy_entry_hash(
+    *,
+    seq: int,
+    timestamp: datetime,
+    event_type: str,
+    actor: str,
+    payload: dict[str, Any],
+    prev_hash: str,
+) -> str:
+    """Entry hash scheme used before RFC 8785 JCS (ledgers written before 2026-11-25).
+
+    Verification only: new entries are always hashed with `_compute_entry_hash`. Legacy
+    entries predate per-entry signatures, so `verify_chain` accepts this scheme only for
+    unsigned entries that precede every JCS-hashed entry.
+    """
+    legacy = json.dumps(
+        {
+            "seq": seq,
+            "timestamp": timestamp.astimezone(timezone.utc).isoformat(),
+            "event_type": event_type,
+            "actor": actor,
+            "payload": payload,
+            "prev_hash": prev_hash,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(legacy.encode("utf-8")).hexdigest()
+
+
 def _load_optional_private_key(
     key: Optional[Ed25519PrivateKey | bytes | str],
 ) -> Optional[Ed25519PrivateKey]:
@@ -286,6 +317,8 @@ class AuditLedger:
             count = 0
             checkpoint_seen_hash: Optional[str] = None
             last_hash = GENESIS_HASH
+            # Once a JCS-hashed entry is seen, legacy-hashed entries are no longer accepted.
+            seen_jcs_entry = False
 
             try:
                 lines = self._path.read_text(encoding="utf-8").splitlines()
@@ -315,28 +348,45 @@ class AuditLedger:
                         count,
                     )
 
+                hash_fields: dict[str, Any] = {
+                    "seq": entry.seq,
+                    "timestamp": entry.timestamp,
+                    "event_type": entry.event_type,
+                    "actor": entry.actor,
+                    "payload": entry.payload,
+                    "prev_hash": entry.prev_hash,
+                }
+                jcs_error: Optional[Exception] = None
                 try:
-                    recomputed = _compute_entry_hash(
-                        seq=entry.seq,
-                        timestamp=entry.timestamp,
-                        event_type=entry.event_type,
-                        actor=entry.actor,
-                        payload=entry.payload,
-                        prev_hash=entry.prev_hash,
-                    )
+                    recomputed: Optional[str] = _compute_entry_hash(**hash_fields)
                 except (ValueError, TypeError) as exc:
-                    return (
-                        False,
-                        f"Canonical hash computation failed at seq {entry.seq} (line {line_no}): {exc}",
-                        count,
-                    )
+                    recomputed = None
+                    jcs_error = exc
 
-                if entry.entry_hash != recomputed:
-                    return (
-                        False,
-                        f"Entry hash tamper detected at seq {entry.seq} (line {line_no})",
-                        count,
+                legacy_hash = _compute_legacy_entry_hash(**hash_fields)
+                if entry.entry_hash == recomputed:
+                    # Float-free payloads hash identically under both schemes; only an
+                    # unambiguous JCS match closes the legacy window.
+                    if recomputed != legacy_hash:
+                        seen_jcs_entry = True
+                else:
+                    legacy_ok = (
+                        not seen_jcs_entry
+                        and entry.entry_signature is None
+                        and entry.entry_hash == legacy_hash
                     )
+                    if not legacy_ok:
+                        if jcs_error is not None:
+                            return (
+                                False,
+                                f"Canonical hash computation failed at seq {entry.seq} (line {line_no}): {jcs_error}",
+                                count,
+                            )
+                        return (
+                            False,
+                            f"Entry hash tamper detected at seq {entry.seq} (line {line_no})",
+                            count,
+                        )
 
                 if require_signatures:
                     if not entry.entry_signature:
