@@ -27,6 +27,7 @@ from .envelopes import (
 )
 from .killswitch import KillSwitch, KillSwitchState
 from .ledger import AuditLedger, GENESIS_HASH
+from .market_calendar import ExchangeCalendar, MarketCalendarUnknownError, get_calendar
 from .mcp_server import handle_jsonrpc_request, run_stdio_server
 from .models import (
     AuditEntry,
@@ -75,6 +76,7 @@ __all__ = [
     "DeclarativeGuardRule",
     "EnvelopeEvaluator",
     "EnvelopeVerdict",
+    "ExchangeCalendar",
     "ExecutionReceipt",
     "ExtractedRule",
     "FirewallService",
@@ -83,6 +85,7 @@ __all__ = [
     "KillSwitch",
     "KillSwitchState",
     "LossSaleRecord",
+    "MarketCalendarUnknownError",
     "OrderType",
     "PortfolioProvider",
     "PortfolioSnapshot",
@@ -113,6 +116,7 @@ __all__ = [
     "evaluate_proposal",
     "from_ai_hedge_fund_signal",
     "from_tradingagents_decision",
+    "get_calendar",
     "handle_jsonrpc_request",
     "list_risk_profiles",
     "policy_from_profile",

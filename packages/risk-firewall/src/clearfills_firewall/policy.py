@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import threading
 from collections import deque
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional
 from zoneinfo import ZoneInfo
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _ET = ZoneInfo("America/New_York")
 
 from .killswitch import KillSwitch
+from .market_calendar import ExchangeCalendar, MarketCalendarUnknownError, get_calendar
 from .models import (
     DecisionStatus,
     OrderType,
@@ -107,7 +108,21 @@ class RiskPolicy(BaseModel):
     enforce_kelly_sizing: bool = Field(default=True)
     enforce_trusted_kelly: bool = Field(default=True)
     max_entries_per_session: Optional[int] = Field(default=None, ge=1)
-    block_last_session_of_week: bool = Field(default=False)
+    block_last_session_of_week: bool = Field(
+        default=False,
+        description=(
+            "Block new entries on the last session of the week per `market_calendar` (holiday-aware for NYSE: "
+            "with Thanksgiving Thursday closed, Friday is last; with Good Friday closed, Thursday is last)."
+        ),
+    )
+    market_calendar: Literal["NYSE", "WEEKDAYS"] = Field(
+        default="NYSE",
+        description="Exchange calendar for session rules. WEEKDAYS = legacy holiday-unaware Mon-Fri calendar.",
+    )
+    extra_market_holidays: list[date] = Field(
+        default_factory=list,
+        description="Unscheduled full-day closures added to the calendar (ISO dates, exchange-local).",
+    )
     no_entries_after_et: Optional[str] = Field(default=None)
     max_gross_exposure_pct: Optional[float] = Field(default=None, gt=0.0, le=500.0)
     sleeves: dict[str, SleevePolicy] = Field(default_factory=dict)
@@ -132,6 +147,15 @@ class RiskPolicy(BaseModel):
     recent_loss_sale_symbols: list[str] = Field(default_factory=list)
     wash_sale_restricted_symbols: list[str] = Field(default_factory=list)
     insider_blackout_windows: list[dict[str, str]] = Field(default_factory=list)
+
+    @field_validator("market_calendar", mode="before")
+    @classmethod
+    def _normalize_calendar(cls, v: Any) -> Any:
+        return v.strip().upper() if isinstance(v, str) else v
+
+    def exchange_calendar(self) -> ExchangeCalendar:
+        """Calendar used by session rules (built-in schedule plus `extra_market_holidays`)."""
+        return get_calendar(self.market_calendar, extra_holidays=self.extra_market_holidays)
 
     def resolve_sleeve(self, symbol: str) -> tuple[str, Optional[SleevePolicy]]:
         """Return (sleeve_name, SleevePolicy) matching symbol, or ('active_trading', None)."""
@@ -416,11 +440,25 @@ def evaluate_proposal(
             )
 
         eval_et = proposal.created_at.astimezone(_ET)
-        if not exempt_last_session and policy.block_last_session_of_week and eval_et.weekday() == 4:
-            add_veto(
-                "LAST_SESSION_OF_WEEK_BLOCKED",
-                "Policy blocks new entries on the last session of the week (Friday ET)",
-            )
+        if not exempt_last_session and policy.block_last_session_of_week:
+            cal = policy.exchange_calendar()
+            try:
+                session_day = cal.trading_session_for(eval_et.date())
+                is_last = cal.is_last_session_of_week(eval_et.date())
+            except MarketCalendarUnknownError as exc:
+                add_veto(
+                    "MARKET_CALENDAR_UNKNOWN",
+                    f"Cannot evaluate block_last_session_of_week: {exc} (fail closed)",
+                )
+            else:
+                metrics["trading_session_et"] = session_day.isoformat()
+                metrics["last_session_of_week"] = is_last
+                if is_last:
+                    add_veto(
+                        "LAST_SESSION_OF_WEEK_BLOCKED",
+                        f"Policy blocks new entries on the last session of the week ({session_day.isoformat()} "
+                        f"is the last {cal.name} session of its week)",
+                    )
 
         if not exempt_cutoff and policy.no_entries_after_et:
             try:
