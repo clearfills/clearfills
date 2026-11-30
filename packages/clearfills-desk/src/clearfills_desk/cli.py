@@ -84,6 +84,19 @@ def main(argv: list[str] | None = None) -> int:
         help="Also write a private overlay example (mode 0600), e.g. desk.private.yaml.",
     )
     p_init.add_argument("--force", action="store_true", help="Overwrite existing files.")
+    p_init.add_argument(
+        "--kit",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Scaffold a four-role starter desk (Scout/Strategist/Risk Officer/Trader prompts, spec, MCP wiring) in DIR. Paper only.",
+    )
+    p_init.add_argument("--live", action="store_true", help="With --kit: also write a live execution config (needs --accept-live-risk).")
+    p_init.add_argument(
+        "--accept-live-risk",
+        action="store_true",
+        help="Confirm you understand live orders can lose real money. Runtime still needs ibkr.allow_live and CLEARFILLS_ALLOW_LIVE=1.",
+    )
 
     p_cc = sub.add_parser(
         "check-config",
@@ -102,6 +115,25 @@ def main(argv: list[str] | None = None) -> int:
     p_cc.add_argument("--today", default=None, help="Evaluate sleeve expiry as of this ISO date (default: today).")
 
     args = parser.parse_args(argv)
+
+    if args.command == "init" and args.kit is not None:
+        from .starter_kit import DISCLAIMER, LiveOptInRequired, write_kit
+
+        try:
+            written = write_kit(args.kit, force=args.force, live=args.live, accept_live_risk=args.accept_live_risk)
+        except LiveOptInRequired as exc:
+            print(json.dumps({"error": str(exc)}))
+            return 2
+        except FileExistsError as exc:
+            print(json.dumps({"error": f"{exc} exists (use --force to overwrite)"}))
+            return 1
+        print(json.dumps({"written": [str(p) for p in written], "mode": "live-opt-in" if args.live else "paper",
+                          "disclaimer": DISCLAIMER}, indent=2))
+        return 0
+
+    if args.command == "init" and (args.live or args.accept_live_risk):
+        print(json.dumps({"error": "--live/--accept-live-risk only apply with --kit DIR"}))
+        return 2
 
     if args.command == "init":
         from .spec import write_example

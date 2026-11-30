@@ -21,6 +21,12 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
   `kelly_win_rate_source: measured`. New optional inputs on `TradeProposal`, `Position` and `PortfolioSnapshot`
   are omitted from serialized output while unset. See [docs/DESK_RULES.md](docs/DESK_RULES.md).
 
+- **`clearfills desk init --kit DIR`**: a generic four-role starter desk (Scout, Strategist, Risk Officer,
+  Trader prompt templates wired to ClearFills tools, a `clearfills.desk/v1` spec, MCP wiring, not-financial-advice
+  disclaimer). Paper only; `--live --accept-live-risk` writes a separate fail-closed live config that still needs
+  the runtime two-key guard. `check-config` now requires a `risk_officer` agent when any role can trade and
+  refuses overlays that drop it, strip its tools or raise broker access. See [docs/STARTER_KIT.md](docs/STARTER_KIT.md).
+
 No existing default, config format or evaluation result changes.
 
 ## 0.9.1 (2026-11-30)

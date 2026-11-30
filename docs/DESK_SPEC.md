@@ -70,6 +70,10 @@ review or a log to prove which exact limits were in force.
 The opt-in desk entry rules (signal score, sector cap, correlation merge, drawdown, losing streak, stale data, ...)
 are ordinary `RiskPolicy` fields, so they go in `risk:` like any other; see [DESK_RULES.md](DESK_RULES.md).
 
+Agents: if any role has `broker_access: trade`, the spec must include a `risk_officer` agent. Overlays may not
+remove the risk officer, take tools away from it, or raise any role's `broker_access`. To scaffold a full
+four-role desk, run `clearfills desk init --kit DIR` ([STARTER_KIT.md](STARTER_KIT.md)).
+
 ## Python API
 
 ```python
