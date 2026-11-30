@@ -376,7 +376,9 @@ class ApprovalWorker:
         """Monitor live mark-to-market drawdown on every poll cycle and auto-latch killswitch.json."""
         portfolio = self.adapter.build_portfolio_snapshot()
         max_daily_loss_pct = float(self.adapter.runtime.config.risk.max_daily_loss_pct)
-        if portfolio.daily_loss_pct >= max_daily_loss_pct:
+        # Worst of reported daily P&L and drawdown vs previous-session equity (when the snapshot carries it).
+        loss_pct = max(portfolio.daily_loss_pct, getattr(portfolio, "day_start_loss_pct", 0.0))
+        if loss_pct >= max_daily_loss_pct:
             ks = self._get_latchable_kill_switch()
             if not ks.is_tripped():
                 ks.trip(reason="DAILY_DRAWDOWN_BREACHED", actor=self.worker_id)
@@ -384,7 +386,7 @@ class ApprovalWorker:
                 "tripped": True,
                 "reason": "DAILY_DRAWDOWN_BREACHED",
                 "daily_pnl_usd": portfolio.daily_pnl_usd,
-                "daily_loss_pct": round(portfolio.daily_loss_pct, 4),
+                "daily_loss_pct": round(loss_pct, 4),
                 "max_daily_loss_pct": max_daily_loss_pct,
             }
         return None

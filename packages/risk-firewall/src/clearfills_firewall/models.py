@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from enum import Enum
 from typing import Any, Optional
 from uuid import uuid4
@@ -140,6 +140,15 @@ class PortfolioSnapshot(BaseModel):
     session_entries: int = Field(default=0, ge=0, description="New entry orders already executed in current session")
     open_positions: list[Position] = Field(default_factory=list)
     recent_loss_sales: list[LossSaleRecord] = Field(default_factory=list)
+    day_start_equity_usd: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        description="Account equity at the close of the previous session (the daily-loss baseline)",
+    )
+    day_start_session: Optional[date] = Field(
+        default=None,
+        description="Exchange session date whose close produced day_start_equity_usd",
+    )
     timestamp: datetime = Field(default_factory=utc_now)
 
     @property
@@ -159,6 +168,13 @@ class PortfolioSnapshot(BaseModel):
         if self.daily_pnl_usd >= 0:
             return 0.0
         return (abs(self.daily_pnl_usd) / self.nav_usd) * 100.0
+
+    @property
+    def day_start_loss_pct(self) -> float:
+        """Loss vs previous-session equity (0 when unknown or not down)."""
+        if self.day_start_equity_usd is None or self.nav_usd >= self.day_start_equity_usd:
+            return 0.0
+        return ((self.day_start_equity_usd - self.nav_usd) / self.day_start_equity_usd) * 100.0
 
     @property
     def current_heat_usd(self) -> float:

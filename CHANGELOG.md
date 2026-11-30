@@ -22,6 +22,12 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
   `MONITOR_NOT_OK`). Exits are never blocked. Heartbeats come from `monitor_heartbeat_path` or an injected
   `heartbeat_source` (`RiskFirewall` / `FirewallService`). New module `clearfills_firewall.heartbeat` with
   `read_heartbeat_file` / `write_heartbeat_file` for monitor processes.
+- **Day-start equity requirement.** `PortfolioSnapshot.day_start_equity_usd` + `day_start_session` carry the
+  previous-session close equity. When present, the daily-loss breaker uses the worse of reported `daily_pnl_usd`
+  and the drawdown vs that baseline (also in the `clearfills-desk` worker's mark-to-market kill-switch latch).
+  `require_day_start_equity` (default off) fails closed on new entries with `BLOCKED_PREV_SESSION_MISSING` when the
+  baseline is missing, unlabeled, or from an older session than the immediately previous exchange session
+  (holiday-aware). Exits are never blocked by this rule.
 
 ### Changed (behavior)
 - **Default limits now match clearfills.com:** `RiskPolicy.max_risk_per_trade_pct` 1.5 -> **1.0** and
