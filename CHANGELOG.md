@@ -2,7 +2,7 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
 
-## 0.9.2 (unreleased)
+## 0.9.2 (2026-11-30)
 
 ### Added
 - **The MCP servers report which client is calling.** `clearfills-firewall-mcp --cloud` and `clearfills-desk-mcp`
