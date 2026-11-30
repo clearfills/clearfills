@@ -188,6 +188,7 @@ python examples/ai_hedge_fund_safe_execution.py
 | **MCP & HTTP Servers** | Local stdio MCP (`clearfills mcp`) and FastAPI server (`clearfills serve`) | Hosted Remote MCP (`OAuth 2.1` + Bearer) |
 | **Separate-User Isolation Kit** | [`deploy/isolated-worker/`](deploy/isolated-worker/) (UID 10001 Docker + `clearfills_state` volume) | Remote checkpoint anchoring and isolated enclaves |
 | **Multi-Entity Portfolio Console** | Local YAML / CLI | Hosted Personal, Corporate, Trust, TFSA/RRSP console |
+| **IB Gateway hosting** | [`deploy/gateway/`](deploy/gateway/): self-hosted Docker recipe (paper, read-only API, loopback only) + read-only handshake check | Managed always-on gateway (hosted feature) |
 | **Additional Broker Adapters** | IBKR Gateway (local) | Hosted Alpaca execution and SnapTrade read-only aggregation |
 | **Out-of-Band Approval Echoes** | Local logs | Telegram and SMS confirmation echoes with short order hash |
 | **Tax, Entity & Filing Engines** | Not included | Cross-border tax, CCPC, FX, and SEC EDGAR analysis engines |
@@ -199,6 +200,7 @@ python examples/ai_hedge_fund_safe_execution.py
 - [`src/clearfills/`](src/clearfills/): Unified `clearfills` Python package and 12-command CLI.
 - [`packages/risk-firewall/`](packages/risk-firewall/): Apache-2.0 `clearfills_firewall`: deterministic policy engine, per-sleeve rules, RFC 8785 JCS canonicalization (`canonical.py`), Ed25519 attestation authority (`attestation.py`), fail-closed `KillSwitch` (`killswitch.py`), `StrategyEnvelope` (`envelopes.py`), SHA-256 + Ed25519 audit ledger (`ledger.py`), stdio MCP and FastAPI server.
 - [`packages/clearfills-desk/`](packages/clearfills-desk/): Apache-2.0 `clearfills_desk`: `SplitKeyTicketVerifier` (`runtime.py`), `py_webauthn` passkey verifier with monotonic `signCount` (`webauthn_verifier.py`), IBKR execution adapter (`ibkr.py`), `AF_UNIX` signer client (`enclave_client.py`), `clearfills watch`, and `clearfills sync`.
+- [`deploy/gateway/`](deploy/gateway/): Open IB Gateway (paper) + firewall Docker recipe, loopback only ([docs/GATEWAY_DOCKER.md](docs/GATEWAY_DOCKER.md)).
 - [`deploy/isolated-worker/`](deploy/isolated-worker/): Hardened Docker isolation kit (UID `10001`, read-only rootfs, `cap_drop: [ALL]`, `0600` named volume, passkey co-sign enabled by default).
 - [`examples/`](examples/): Runnable integration examples for `TradingAgents`, `ai-hedge-fund`, Claude, Cursor, and Codex.
 - [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) & [`SECURITY.md`](SECURITY.md): Security boundaries, same-UID host risks, known limitations (tail truncation, platform passkey screen trust), and responsible disclosure policy.

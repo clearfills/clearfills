@@ -35,6 +35,12 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
   - `clearfills validate --returns/--trials/--trial-ledger/--forward-log/--outcomes/--min-dsr/--json`.
   - Plain `clearfills validate` is unchanged. See [docs/EVIDENCE.md](docs/EVIDENCE.md).
 
+- **Open gateway Docker recipe** (`deploy/gateway/`):
+  - IB Gateway (paper, read-only API by default, image pinned by digest) plus `clearfills serve`, published
+    on `127.0.0.1` only.
+  - `python -m clearfills_desk.gateway_health`, a read-only handshake that masks account ids.
+  - Managed hosting is a ClearFills Cloud feature (documented only). See [docs/GATEWAY_DOCKER.md](docs/GATEWAY_DOCKER.md).
+
 ### Security
 - The attestation authority's private key file is tightened to `0600` when loaded if group/other bits are set
   (keys created by older releases or copied in with a permissive umask). Only the mode bits are inspected and
