@@ -16,6 +16,49 @@ All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `cl
 - `FirewallService.propose()` and `dispatch_check()` take an optional `principal` that is written into the ledger
   entry.
 
+- **Desk spec `clearfills.desk/v1`** (opt-in; see [docs/DESK_SPEC.md](docs/DESK_SPEC.md)). One YAML file describes
+  a paper desk (identity, broker, `RiskPolicy`, ceilings/floors, sleeve approvals with expiry, telemetry, agent
+  roster). Private overlays are merged over a publishable base and may only tighten it. New commands
+  `clearfills desk init` and `clearfills desk check-config [--overlay ...] [--strict] [--public]` (also
+  `clearfills-desk init|check-config`); Python API `clearfills_desk.load_desk_spec`.
+- **`clearfills_firewall.policy_bounds`**: a direction for every `RiskPolicy` and `SleevePolicy` field and helpers
+  (`loosened_fields`, `bound_violations`) to check that a change only tightens a policy.
+
+- **Opt-in desk entry rules** on `RiskPolicy` (all off by default; never block risk-reducing orders; fail closed
+  when on and the input is missing): `min_signal_score`, `max_sector_positions`, `correlation_merge_threshold`,
+  `max_drawdown_from_peak_pct`, `max_consecutive_losses`, `max_stale_bars`, `require_day_time_in_force`,
+  `require_regular_hours_entries`, `allowed_asset_classes`, `allowed_listing_countries`, `max_net_exposure_pct`,
+  configurable `unstopped_position_heat_pct` (default 10.0, the previous fixed value) and
+  `kelly_win_rate_source: measured`. New optional inputs on `TradeProposal`, `Position` and `PortfolioSnapshot`
+  are omitted from serialized output while unset. See [docs/DESK_RULES.md](docs/DESK_RULES.md).
+
+- **`clearfills desk init --kit DIR`**: a generic four-role starter desk (Scout, Strategist, Risk Officer,
+  Trader prompt templates wired to ClearFills tools, a `clearfills.desk/v1` spec, MCP wiring, not-financial-advice
+  disclaimer). Paper only; `--live --accept-live-risk` writes a separate fail-closed live config that still needs
+  the runtime two-key guard. `check-config` now requires a `risk_officer` agent when any role can trade and
+  refuses overlays that drop it, strip its tools or raise broker access. See [docs/STARTER_KIT.md](docs/STARTER_KIT.md).
+
+- **Open evidence engines** (`clearfills.evidence`, offline):
+  - The `clearfills.trial-ledger/v1` hash-chained trial ledger, byte-compatible with pro-kit ledgers.
+  - A dependency-free Deflated Sharpe Ratio (Bailey & Lopez de Prado 2014).
+  - The `clearfills.forward-call/v1` forward-call log, which only accepts calls made before the session
+    open, records misses explicitly, and computes hit rate and Brier score.
+  - `clearfills validate --returns/--trials/--trial-ledger/--forward-log/--outcomes/--min-dsr/--json`.
+  - Plain `clearfills validate` is unchanged. See [docs/EVIDENCE.md](docs/EVIDENCE.md).
+
+- **Open gateway Docker recipe** (`deploy/gateway/`):
+  - IB Gateway (paper, read-only API by default, image pinned by digest) plus `clearfills serve`, published
+    on `127.0.0.1` only.
+  - `python -m clearfills_desk.gateway_health`, a read-only handshake that masks account ids.
+  - Managed hosting is a ClearFills Cloud feature (documented only). See [docs/GATEWAY_DOCKER.md](docs/GATEWAY_DOCKER.md).
+
+### Security
+- The attestation authority's private key file is tightened to `0600` when loaded if group/other bits are set
+  (keys created by older releases or copied in with a permissive umask). Only the mode bits are inspected and
+  changed; the key is never read for this. A warning is logged when a file is tightened.
+
+No existing default, config format or evaluation result changes.
+
 ## 0.9.1 (2026-11-30)
 
 ### Added

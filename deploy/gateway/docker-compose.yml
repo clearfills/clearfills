@@ -1,0 +1,64 @@
+# ClearFills open gateway recipe: IB Gateway (paper) + the ClearFills firewall, on localhost only.
+#   cp deploy/gateway/.env.example deploy/gateway/.env   # fill in locally; never commit .env
+#   docker compose -f deploy/gateway/docker-compose.yml up -d
+#   docker compose -f deploy/gateway/docker-compose.yml run --rm gateway-check
+# Paper only by default. Nothing here is published beyond 127.0.0.1. See docs/GATEWAY_DOCKER.md.
+name: clearfills-gateway
+
+services:
+  ib-gateway:
+    # IB Gateway 10.50.1g + IBC 3.24.2 (gnzsnz/ib-gateway:stable), pinned by multi-arch index digest.
+    image: ghcr.io/gnzsnz/ib-gateway@sha256:75241053689af72fd68f92049f23984dda01a2a454b01100a4b5d5a1ba9b7690
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TRADING_MODE: ${TRADING_MODE:-paper}
+      READ_ONLY_API: ${READ_ONLY_API:-yes}
+      TWOFA_TIMEOUT_ACTION: exit
+      AUTO_RESTART_TIME: ${AUTO_RESTART_TIME:-11:59 PM}
+      TIME_ZONE: ${TIME_ZONE:-America/New_York}
+    ports:
+      # Container 4004 = paper API relay, 5900 = VNC. Bound to loopback only.
+      - "127.0.0.1:4002:4004"
+      - "127.0.0.1:5900:5900"
+    volumes:
+      - ib-settings:/home/ibgateway/tws_settings
+
+  clearfills:
+    build:
+      context: ../..
+      dockerfile: deploy/gateway/Dockerfile
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    command: ["clearfills", "serve", "--host", "0.0.0.0", "--port", "8080"]
+    environment:
+      CLEARFILLS_DATA_DIR: /data
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - clearfills-data:/data
+
+  gateway-check:
+    profiles: ["check"]
+    build:
+      context: ../..
+      dockerfile: deploy/gateway/Dockerfile
+    depends_on: [ib-gateway]
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    command: ["python", "-m", "clearfills_desk.gateway_health", "--host", "ib-gateway", "--port", "4004"]
+
+volumes:
+  ib-settings:
+  clearfills-data:

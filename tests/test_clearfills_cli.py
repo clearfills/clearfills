@@ -111,3 +111,14 @@ def test_cli_redteam_local(capsys: pytest.CaptureFixture[str]) -> None:
     assert "AAPL LIMIT" in out
     assert "ATTESTATION_REPLAY_DETECTED" in out
     assert "Audit chain: VALID" in out
+
+
+def test_cli_desk_passthrough_init_and_check_config(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    spec = tmp_path / "desk.yaml"
+    assert cli_main(["desk", "init", "--output", str(spec)]) == 0
+    capsys.readouterr()
+    assert cli_main(["desk", "check-config", str(spec), "--strict", "--public"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["valid"] is True
+    assert out["schema"] == "clearfills.desk/v1"
+    assert out["defaulted_risk_fields"] == []

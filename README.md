@@ -115,7 +115,7 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 
 ---
 
-## CLI Reference (12 Subcommands)
+## CLI Reference
 
 | Command | Purpose |
 | :--- | :--- |
@@ -124,15 +124,18 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 | `clearfills mcp` | Start the local stdio MCP server (`clearfills_firewall` by default; pass `--ibkr` to enable IBKR execution tools). |
 | `clearfills watch` | Local execution worker: claims approved orders, verifies Ed25519 ticket + optional `py_webauthn` passkey, checks 50 bps slippage guard, and routes to IBKR (`--dry-run` supported). |
 | `clearfills sync` | Sync read-only balances and positions from IBKR, EVM wallets, or a local snapshot to ClearFills Cloud. |
-| `clearfills validate` | Validate `.clearfills.yaml` and enforce fail-closed paper/live IBKR safety gates (`allow_live` + `CLEARFILLS_ALLOW_LIVE=1`). |
+| `clearfills validate` | Validate `.clearfills.yaml` and enforce fail-closed paper/live IBKR safety gates (`allow_live` + `CLEARFILLS_ALLOW_LIVE=1`). With `--returns`, `--trial-ledger` or `--forward-log`: offline Deflated Sharpe, trial-ledger and forward-call checks ([docs/EVIDENCE.md](docs/EVIDENCE.md)). |
 | `clearfills redteam` | Run a 3-step live or `--local` offline firewall test (rogue market order, missing stop-loss, attestation replay). |
 | `clearfills benchmark` | Run the 25-scenario adversarial safety benchmark against the local `FirewallService` (`--json` supported). |
 | `clearfills compile-policy` | Deterministically compile plain-English risk rules into a verified `RiskPolicy` YAML (`--output`, `--json`). |
 | `clearfills serve` | Start the local FastAPI HTTP firewall server on `127.0.0.1:8080` (requires `clearfills[server]`). |
 | `clearfills prove` | Generate a TLSNotary MPC-TLS fill proof (`.presentation.tlsn`) or byte-range redaction plan (`--plan-only`) for a broker fill. |
+| `clearfills desk` | Desk spec (`clearfills.desk/v1`): `desk init` writes a generic paper-desk spec + private overlay (`--kit DIR`: four-role starter desk with prompt templates, [docs/STARTER_KIT.md](docs/STARTER_KIT.md)); `desk check-config` validates it fail-closed with tighten-only overlays, ceilings, `--strict` and `--public` ([docs/DESK_SPEC.md](docs/DESK_SPEC.md)). |
 | `clearfills verify-proof` | Verify a TLSNotary (`.presentation.tlsn`) or Ed25519 notary JSON fill proof against a pinned notary public key. |
 
 ---
+
+Opt-in desk entry rules (signal score, sector cap, correlation merge, drawdown from peak, losing streak, stale data, DAY/RTH entries, asset-class and listing allowlists, net exposure, measured Kelly): [docs/DESK_RULES.md](docs/DESK_RULES.md).
 
 ## Per-Sleeve Default Risk Policy
 
@@ -185,6 +188,7 @@ python examples/ai_hedge_fund_safe_execution.py
 | **MCP & HTTP Servers** | Local stdio MCP (`clearfills mcp`) and FastAPI server (`clearfills serve`) | Hosted Remote MCP (`OAuth 2.1` + Bearer) |
 | **Separate-User Isolation Kit** | [`deploy/isolated-worker/`](deploy/isolated-worker/) (UID 10001 Docker + `clearfills_state` volume) | Remote checkpoint anchoring and isolated enclaves |
 | **Multi-Entity Portfolio Console** | Local YAML / CLI | Hosted Personal, Corporate, Trust, TFSA/RRSP console |
+| **IB Gateway hosting** | [`deploy/gateway/`](deploy/gateway/): self-hosted Docker recipe (paper, read-only API, loopback only) + read-only handshake check | Managed always-on gateway (hosted feature) |
 | **Additional Broker Adapters** | IBKR Gateway (local) | Hosted Alpaca execution and SnapTrade read-only aggregation |
 | **Out-of-Band Approval Echoes** | Local logs | Telegram and SMS confirmation echoes with short order hash |
 | **Tax, Entity & Filing Engines** | Not included | Cross-border tax, CCPC, FX, and SEC EDGAR analysis engines |
@@ -196,6 +200,7 @@ python examples/ai_hedge_fund_safe_execution.py
 - [`src/clearfills/`](src/clearfills/): Unified `clearfills` Python package and 12-command CLI.
 - [`packages/risk-firewall/`](packages/risk-firewall/): Apache-2.0 `clearfills_firewall`: deterministic policy engine, per-sleeve rules, RFC 8785 JCS canonicalization (`canonical.py`), Ed25519 attestation authority (`attestation.py`), fail-closed `KillSwitch` (`killswitch.py`), `StrategyEnvelope` (`envelopes.py`), SHA-256 + Ed25519 audit ledger (`ledger.py`), stdio MCP and FastAPI server.
 - [`packages/clearfills-desk/`](packages/clearfills-desk/): Apache-2.0 `clearfills_desk`: `SplitKeyTicketVerifier` (`runtime.py`), `py_webauthn` passkey verifier with monotonic `signCount` (`webauthn_verifier.py`), IBKR execution adapter (`ibkr.py`), `AF_UNIX` signer client (`enclave_client.py`), `clearfills watch`, and `clearfills sync`.
+- [`deploy/gateway/`](deploy/gateway/): Open IB Gateway (paper) + firewall Docker recipe, loopback only ([docs/GATEWAY_DOCKER.md](docs/GATEWAY_DOCKER.md)).
 - [`deploy/isolated-worker/`](deploy/isolated-worker/): Hardened Docker isolation kit (UID `10001`, read-only rootfs, `cap_drop: [ALL]`, `0600` named volume, passkey co-sign enabled by default).
 - [`examples/`](examples/): Runnable integration examples for `TradingAgents`, `ai-hedge-fund`, Claude, Cursor, and Codex.
 - [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) & [`SECURITY.md`](SECURITY.md): Security boundaries, same-UID host risks, known limitations (tail truncation, platform passkey screen trust), and responsible disclosure policy.

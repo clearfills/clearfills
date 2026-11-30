@@ -21,6 +21,13 @@ from .runtime import (
     IBKRConnectionConfig,
     SplitKeyTicketVerifier,
 )
+from .spec import (
+    SCHEMA_ID as DESK_SPEC_SCHEMA,
+    CompiledDesk,
+    DeskSpec,
+    DeskSpecError,
+    load_desk_spec,
+)
 from .telemetry import publish_arena_heartbeat, sanitize_text
 from .webauthn_verifier import (
     DEFAULT_WEBAUTHN_ORIGIN,
@@ -40,6 +47,11 @@ from .worker import (
 )
 
 __all__ = [
+    "DESK_SPEC_SCHEMA",
+    "CompiledDesk",
+    "DeskSpec",
+    "DeskSpecError",
+    "load_desk_spec",
     "ApprovalWorker",
     "BROKER_TOOL_DEFINITIONS",
     "BrokerMCPServer",
