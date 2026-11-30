@@ -2,7 +2,7 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
 
-## Unreleased
+## 0.9.0 (2026-11-29)
 
 ### Added
 - **Holiday-aware last-session-of-week block.** `block_last_session_of_week` now uses an exchange calendar
