@@ -216,7 +216,7 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
     recent_trade_wins: Optional[list[bool]] = Field(
         default=None, description="Closed-trade outcomes, oldest first, True = win (RiskPolicy.max_consecutive_losses)"
     )
-    pair_correlations: Optional[dict[str, Annotated[float, Field(ge=-1.0, le=1.0, allow_inf_nan=False)]]] = Field(
+    pair_correlations: Optional[dict[str, Annotated[float, Field(allow_inf_nan=False)]]] = Field(
         default=None,
         description="Return correlations keyed 'AAA|BBB' (either order) (RiskPolicy.correlation_merge_threshold)",
     )

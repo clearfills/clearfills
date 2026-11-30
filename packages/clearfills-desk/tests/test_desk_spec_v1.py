@@ -319,7 +319,7 @@ def test_expired_tighter_sleeve_keeps_its_stricter_limits(tmp_path: Path) -> Non
     spec["sleeve_approvals"] = {"spec": {"approved_by": "r", "approved_on": "2026-01-01", "expires_on": "2026-03-31"}}
     p = _write(tmp_path, "desk.yaml", spec)
     gone = load_desk_spec(p, env={}, today=date(2026, 4, 1))
-    assert gone.expired_sleeves == ["spec"]
+    assert gone.expired_sleeves == ["spec"] and gone.active_sleeves == []
     kept = gone.policy.sleeves["spec"]
     assert kept.max_order_notional_usd == 1000.0  # stricter than the parent: stays
     assert kept.max_total_heat_pct is None  # looser than the parent: back to the parent's limit

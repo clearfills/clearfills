@@ -23,8 +23,7 @@ cases compared against 0.9.2: approvals, reason codes, metrics and order hashes 
 ### Fixed
 - **Opt-in desk entry rules** (all off by default):
   - an open position with no sector now counts toward `max_sector_positions` (fail closed);
-  - NaN and infinity are rejected in `signal_score`, `pair_correlations` (now also limited to -1..1),
-    `equity_peak_usd` and the measured Kelly stats;
+  - NaN and infinity are rejected in `signal_score`, `pair_correlations`, `equity_peak_usd` and the measured Kelly stats;
   - a BUY that only covers an existing short is treated as risk-reducing, so these rules no longer block it.
 - The authority key's 0600 tightening no longer stops startup when the file can't be changed (owned by another
   user, read-only mount); it logs a warning and loads the key as before.

@@ -49,16 +49,20 @@ Unknown keys are refused at every level.
     only go down, `require_*`/`block_*` may only turn on, `allow_*` may only turn off, allowlists may only shrink,
     blocklists may only grow, time cutoffs may only move earlier, optional rules may not be turned off;
   - calendar fields (`market_calendar`, `extra_market_holidays`, `extra_early_closes`) are fixed: only the base sets them;
-  - sleeves may be removed (their symbols fall back to the parent policy) or tightened, never added or loosened;
+  - sleeves may be tightened, never added or loosened. A sleeve (or a symbol in it) may be removed only if the
+    parent policy its symbols fall back to is at least as strict as the sleeve on every field;
   - ceilings may only go down and floors only up, and neither may be removed;
   - a sleeve approval may be shortened, not extended, added or removed;
   - `gate.mode` may not go from `enforce` to `shadow`, and `second_checks` may only be added;
   - `telemetry.trace_delay_hours` may not be shortened;
-  - `schema`, `desk.id` and `broker.venue` belong to the base.
+  - `schema`, `desk.id` and `broker.venue` belong to the base, and `broker.allow_tailnet_relay` may not be turned on;
+  - an overlay that makes the merged `risk` block invalid is refused (it can't be checked as tighten-only).
   A test asserts that every `RiskPolicy` field is classified, so a new field cannot become loosenable by accident;
   unclassified fields are treated as fixed.
-- **Expired sleeves** (`sleeve_approvals.<name>.expires_on` before today) are dropped from the compiled policy, so
-  the parent limits apply again. The summary lists them under `expired_sleeves`.
+- **Expired sleeves** (`sleeve_approvals.<name>.expires_on` before today) lose the overrides the approval covered:
+  every field where the sleeve was looser than the parent goes back to the parent's value, and exemptions end.
+  Fields where the sleeve is stricter than the parent stay in force; a sleeve with nothing stricter left is dropped.
+  The summary lists them under `expired_sleeves`, not `active_sleeves`.
 - `--strict`: every `RiskPolicy` field must be set explicitly, so no ClearFills default applies silently.
 - `--public`: the base may not contain account ids, masked account suffixes, API keys, GitHub/Slack/Tailscale
   tokens, private keys, tailnet hostnames or bearer tokens, and `broker.account` must be an env reference such as

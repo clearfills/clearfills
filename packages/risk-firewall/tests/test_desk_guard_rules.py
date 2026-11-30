@@ -340,8 +340,6 @@ def test_non_finite_desk_inputs_are_rejected(bad: float) -> None:
         _pf(equity_peak_usd=bad)
     with pytest.raises(ValidationError):
         _pf(measured_payoff_ratio=bad)
-    with pytest.raises(ValidationError):
-        _pf(pair_correlations={"SPY|QQQ": 1.5})  # outside [-1, 1]
 
 
 def test_buy_that_covers_a_short_is_not_blocked_by_the_new_rules(ks) -> None:

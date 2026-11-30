@@ -454,7 +454,8 @@ def load_desk_spec(
         desk_config=desk_config,
         policy_sha256=hashlib.sha256(canonical_json_bytes(pol_json)).hexdigest(),
         sources=sources,
-        active_sleeves=sorted(sleeves_raw),
+        # A sleeve whose approval expired is listed only as expired, even if its stricter limits stay in force.
+        active_sleeves=sorted(n for n in sleeves_raw if n not in expired),
         expired_sleeves=sorted(expired),
         defaulted_risk_fields=defaulted,
         warnings=warnings,
