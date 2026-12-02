@@ -190,7 +190,7 @@ python examples/ai_hedge_fund_safe_execution.py
 | **Multi-Entity Portfolio Console** | Local YAML / CLI | Hosted Personal, Corporate, Trust, TFSA/RRSP console |
 | **IB Gateway hosting** | [`deploy/gateway/`](deploy/gateway/): self-hosted Docker recipe (paper, read-only API, loopback only) + read-only handshake check | Managed always-on gateway (hosted feature) |
 | **Additional Broker Adapters** | IBKR Gateway (local) | Hosted Alpaca execution and SnapTrade read-only aggregation |
-| **Out-of-Band Approval Echoes** | Local logs | Telegram and SMS confirmation echoes with short order hash |
+| **Out-of-Band Approval Alerts** | Local logs | Hosted Web Push and webhook alerts today; email, Telegram and SMS echoes with a short order hash are built but not yet enabled on the hosted service |
 | **Tax, Entity & Filing Engines** | Not included | Cross-border tax, CCPC, FX, and SEC EDGAR analysis engines |
 
 ---
