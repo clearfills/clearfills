@@ -25,6 +25,7 @@ class Direction(str, Enum):
     SUBSET = "subset"                  # list allowlist; removing items is stricter
     SUPERSET = "superset"              # list blocklist; adding items is stricter
     OPTIONAL_SUBSET = "optional_subset"  # list allowlist; None = everything allowed (loosest); shrinking is stricter
+    ALLOWLIST_SUBSET = "allowlist_subset"  # list allowlist; empty = everything allowed (loosest); shrinking is stricter
     OPTIONAL_EARLIER_HHMM = "optional_earlier_hhmm"  # "HH:MM" cutoff; None = off; earlier is stricter
     NEUTRAL = "neutral"                # no risk meaning (labels, paths); any change allowed
     FIXED = "fixed"                    # no safe direction; may not be changed by an overlay
@@ -43,6 +44,7 @@ RISK_POLICY_DIRECTIONS: dict[str, Direction] = {
     "max_orders_per_minute": Direction.LOWER,
     "max_snapshot_age_seconds": Direction.LOWER,
     "allowed_venues": Direction.SUBSET,
+    "allowed_symbols": Direction.ALLOWLIST_SUBSET,
     "blocked_symbols": Direction.SUPERSET,
     "allow_shorting": Direction.FALSE,
     "allow_market_orders": Direction.FALSE,
@@ -177,6 +179,15 @@ def is_looser(direction: Direction, base: Any, new: Any) -> Optional[str]:
         if base is None:
             return None
         added = {_key(x) for x in new} - {_key(x) for x in base}
+        return f"adds {sorted(added)} to an allowlist" if added else None
+    if direction == Direction.ALLOWLIST_SUBSET:
+        base_set = {_key(x) for x in (base or [])}
+        new_set = {_key(x) for x in (new or [])}
+        if not base_set:
+            return None
+        if not new_set:
+            return f"allowlist cleared (was {base}): everything allowed"
+        added = new_set - base_set
         return f"adds {sorted(added)} to an allowlist" if added else None
     if direction == Direction.SUPERSET:
         removed = {_key(x) for x in (base or [])} - {_key(x) for x in (new or [])}

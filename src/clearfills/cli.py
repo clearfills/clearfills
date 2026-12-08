@@ -369,6 +369,9 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def _cmd_mcp(args: argparse.Namespace, extra_args: list[str]) -> int:
+    if args.ibkr and args.cloud:
+        print("Error: --ibkr cannot be combined with --cloud.", file=sys.stderr)
+        return 2
     if args.ibkr:
         if not os.environ.get("CLEARFILLS_DESK_CONFIG", "").strip():
             discovered = _discover_config()
@@ -381,9 +384,13 @@ def _cmd_mcp(args: argparse.Namespace, extra_args: list[str]) -> int:
 
     from clearfills_firewall.mcp_server import main as firewall_mcp_main
 
+    forwarded = list(extra_args)
+    if args.cloud and "--cloud" not in forwarded:
+        forwarded.append("--cloud")
+
     prev_argv = sys.argv
     try:
-        sys.argv = ["clearfills-mcp", *extra_args]
+        sys.argv = ["clearfills-mcp", *forwarded]
         firewall_mcp_main()
     finally:
         sys.argv = prev_argv
@@ -1846,7 +1853,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_audit.add_argument("--api-key", default=None, help="Override CLEARFILLS_API_KEY.")
 
     # mcp
-    p_mcp = sub.add_parser("mcp", help="Run the ClearFills stdio MCP server (firewall by default, or --ibkr).")
+    p_mcp = sub.add_parser("mcp", help="Run the ClearFills stdio MCP server (local firewall by default, or --cloud / --ibkr).")
+    p_mcp.add_argument(
+        "--cloud",
+        action="store_true",
+        help="Run in ClearFills Cloud Trading OS MCP mode (17 tools; requires CLEARFILLS_API_KEY).",
+    )
     p_mcp.add_argument("--ibkr", action="store_true", help="Run the IBKR broker execution MCP server (clearfills-desk).")
 
     # proxy
@@ -2020,8 +2032,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_cp = sub.add_parser(
         "compile-policy",
         help="Deterministically compile plain-English risk rules into a verified RiskPolicy YAML.",
+        description=(
+            "Deterministically compile plain-English risk rules into a verified RiskPolicy YAML.\n\n"
+            "Shell quoting tip: always wrap rules in SINGLE QUOTES so your shell does not expand\n"
+            "$25k / $2,500 as empty environment variables (e.g. 'max $25k notional' -> 'max 5k notional'):\n"
+            "  clearfills compile-policy 'limit orders only, require stop-loss on active equities, max $25k notional, -2% daily drawdown kill-switch'"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p_cp.add_argument("rules", help="Plain-English trading and risk constraints to compile.")
+    p_cp.add_argument(
+        "rules",
+        help="Plain-English trading and risk constraints to compile (wrap in single quotes to protect $ amounts).",
+    )
     p_cp.add_argument(
         "--pack",
         choices=["default", "ca-holdco"],

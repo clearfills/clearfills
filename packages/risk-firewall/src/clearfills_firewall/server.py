@@ -237,6 +237,7 @@ class FirewallService:
         force_server_clock: bool = False,
         principal: Optional[dict[str, Any]] = None,
         audit_metadata: Optional[dict[str, Any]] = None,
+        record_approval: bool = True,
     ) -> RiskDecision:
         """Evaluate proposal, issue Ed25519 attestation if approved, and append to audit ledger.
 
@@ -342,13 +343,14 @@ class FirewallService:
                 decision.reasons.append(f"[{v.guard_name}] {v.reason}")
 
         if decision.approved:
-            held_qty = resolved_portfolio.held_quantity(effective_proposal.symbol)
-            is_reducing = effective_proposal.side == Side.SELL and held_qty >= effective_proposal.quantity
-            self.firewall.record_approved_order(
-                effective_proposal,
-                is_reducing_position=is_reducing,
-                now=eval_now,
-            )
+            if record_approval:
+                held_qty = resolved_portfolio.held_quantity(effective_proposal.symbol)
+                is_reducing = effective_proposal.side == Side.SELL and held_qty >= effective_proposal.quantity
+                self.firewall.record_approved_order(
+                    effective_proposal,
+                    is_reducing_position=is_reducing,
+                    now=eval_now,
+                )
             decision.attestation = self.authority.issue(effective_proposal, now=eval_now)
 
         self.ledger.append(

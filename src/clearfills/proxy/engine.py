@@ -77,6 +77,7 @@ class ProxyPolicyConfig:
     human_confirm_above_usd: Optional[float] = None
     source_format: str = "default"
     operator_passkey_spki_b64: tuple[str, ...] = ()
+    trusted_credential_ids: tuple[str, ...] = ()
     webauthn_rp_id: Optional[str] = None
     webauthn_origin: Optional[str] = None
 
@@ -110,6 +111,7 @@ def load_proxy_policy(
 
     file_confirm: Optional[float] = None
     passkey_spkis: tuple[str, ...] = ()
+    trusted_cred_ids: tuple[str, ...] = ()
     rp_id: Optional[str] = None
     origin: Optional[str] = None
 
@@ -120,6 +122,7 @@ def load_proxy_policy(
         policy = compiled.policy
         file_confirm = compiled.desk_config.human_confirm_above_usd
         passkey_spkis = tuple(compiled.desk_config.operator_passkey_spki_b64)
+        trusted_cred_ids = tuple(compiled.desk_config.trusted_credential_ids)
         rp_id = compiled.desk_config.webauthn_rp_id
         origin = compiled.desk_config.webauthn_origin
         source_fmt = "desk_spec_v1"
@@ -132,6 +135,13 @@ def load_proxy_policy(
             passkey_spkis = tuple(str(k).strip() for k in raw_spkis if isinstance(k, str) and k.strip())
         elif isinstance(raw_spkis, str) and raw_spkis.strip():
             passkey_spkis = (raw_spkis.strip(),)
+        raw_creds = raw.get("trusted_credential_ids")
+        if isinstance(raw_creds, list):
+            trusted_cred_ids = tuple(
+                dict.fromkeys(str(c).strip() for c in raw_creds if isinstance(c, str) and c.strip())
+            )
+        elif isinstance(raw_creds, str) and raw_creds.strip():
+            trusted_cred_ids = (raw_creds.strip(),)
         if isinstance(raw.get("webauthn_rp_id"), str) and raw["webauthn_rp_id"].strip():
             rp_id = raw["webauthn_rp_id"].strip()
         if isinstance(raw.get("webauthn_origin"), str) and raw["webauthn_origin"].strip():
@@ -155,6 +165,7 @@ def load_proxy_policy(
         human_confirm_above_usd=effective_confirm,
         source_format=source_fmt,
         operator_passkey_spki_b64=passkey_spkis,
+        trusted_credential_ids=trusted_cred_ids,
         webauthn_rp_id=rp_id,
         webauthn_origin=origin,
     )
@@ -322,6 +333,7 @@ class MCPProxyEngine:
         cloud_poll_interval_seconds: float = 2.0,
         cloud_transport: Optional[Callable[[str, str, Optional[dict[str, Any]]], Any]] = None,
         trusted_passkey_spki_b64: Optional[list[str]] = None,
+        trusted_credential_ids: Optional[list[str]] = None,
         allow_unpinned_cloud: bool = False,
         webauthn_rp_id: str = DEFAULT_WEBAUTHN_RP_ID,
         webauthn_origin: str = DEFAULT_WEBAUTHN_ORIGIN,
@@ -339,6 +351,9 @@ class MCPProxyEngine:
         resolved_spkis = [
             k.strip() for k in (trusted_passkey_spki_b64 or []) if isinstance(k, str) and k.strip()
         ]
+        resolved_cred_ids = list(
+            dict.fromkeys(c.strip() for c in (trusted_credential_ids or []) if isinstance(c, str) and c.strip())
+        )
         if cloud and not resolved_spkis and not allow_unpinned_cloud:
             raise ValueError(
                 "CLOUD_PASSKEY_NOT_PINNED: run clearfills link-desk --verify-cloud or pass --passkey-spki "
@@ -363,6 +378,7 @@ class MCPProxyEngine:
         self.cloud_poll_interval_seconds = max(0.01, float(cloud_poll_interval_seconds))
         self._cloud_transport = cloud_transport
         self.trusted_passkey_spki_b64: list[str] = resolved_spkis
+        self.trusted_credential_ids: list[str] = resolved_cred_ids
         self.allow_unpinned_cloud = bool(allow_unpinned_cloud)
         self.webauthn_rp_id = (webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID).strip()
         self.webauthn_origin = (webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN).strip()
@@ -452,6 +468,53 @@ class MCPProxyEngine:
                     for pos in positions:
                         if pos.current_price > 0:
                             self._last_seen_prices[pos.symbol] = pos.current_price
+
+    def _evaluate_propose_no_record(
+        self,
+        *,
+        proposal: TradeProposal,
+        principal: Optional[dict[str, Any]],
+        audit_metadata: Optional[dict[str, Any]] = None,
+    ) -> RiskDecision:
+        propose_fn = self.service.propose
+        try:
+            sig = inspect.signature(propose_fn)
+            supports_record = (
+                "record_approval" in sig.parameters
+                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            )
+        except (TypeError, ValueError):
+            supports_record = False
+        kwargs: dict[str, Any] = {
+            "proposal": proposal,
+            "portfolio": None,
+            "force_server_clock": True,
+            "principal": principal,
+        }
+        if audit_metadata is not None:
+            kwargs["audit_metadata"] = audit_metadata
+        if supports_record:
+            kwargs["record_approval"] = False
+        return propose_fn(**kwargs)
+
+    def _record_dispatched_quota(
+        self,
+        *,
+        proposal: TradeProposal,
+        snapshot_before_dispatch: Optional[PortfolioSnapshot],
+        decision: RiskDecision,
+    ) -> None:
+        held_qty = (
+            snapshot_before_dispatch.held_quantity(proposal.symbol)
+            if snapshot_before_dispatch is not None
+            else 0.0
+        )
+        is_reducing = proposal.side.value == "SELL" and held_qty >= proposal.quantity
+        self.service.firewall.record_approved_order(
+            proposal,
+            is_reducing_position=is_reducing,
+            now=decision.evaluated_at,
+        )
 
     def _normalize_order_with_policy(
         self,
@@ -853,20 +916,35 @@ class MCPProxyEngine:
         )
         ap_sym = str(record.get("symbol") or nested.get("symbol") or "").strip().upper()
         ap_side = str(record.get("side") or nested.get("side") or "").strip().upper()
-        ap_qty = self._opt_pos_float(record.get("quantity") if record.get("quantity") is not None else nested.get("quantity"))
+        raw_qty = record.get("quantity")
+        if raw_qty is None or raw_qty == "":
+            raw_qty = nested.get("quantity")
+        ap_qty = self._opt_pos_float(raw_qty)
 
-        if ap_sym and ap_sym != proposal.symbol.upper():
+        if not ap_sym:
+            return False, f"Cloud approval missing required non-empty symbol (expected {proposal.symbol})."
+        if ap_sym != proposal.symbol.upper():
             return False, f"Cloud approval symbol mismatch: expected {proposal.symbol}, got {ap_sym}"
-        if ap_side and ap_side != proposal.side.value.upper():
+        if not ap_side:
+            return False, f"Cloud approval missing required non-empty side (expected {proposal.side.value})."
+        if ap_side != proposal.side.value.upper():
             return False, f"Cloud approval side mismatch: expected {proposal.side.value}, got {ap_side}"
-        if ap_qty is not None and abs(ap_qty - float(proposal.quantity)) > 1e-6:
+        if ap_qty is None:
+            return False, f"Cloud approval missing required positive quantity (expected {proposal.quantity})."
+        if abs(ap_qty - float(proposal.quantity)) > 1e-6:
             return False, f"Cloud approval quantity mismatch: expected {proposal.quantity}, got {ap_qty}"
 
-        ap_lmt = self._opt_pos_float(
-            record.get("limit_price") if record.get("limit_price") is not None else nested.get("limit_price")
-        )
-        if ap_lmt is not None and proposal.limit_price is not None and abs(ap_lmt - proposal.limit_price) > 1e-6:
-            return False, f"Cloud approval limit_price mismatch: expected {proposal.limit_price}, got {ap_lmt}"
+        raw_lmt = record.get("limit_price")
+        if raw_lmt is None or raw_lmt == "":
+            raw_lmt = nested.get("limit_price")
+        ap_lmt = self._opt_pos_float(raw_lmt)
+        if proposal.limit_price is not None:
+            if ap_lmt is None:
+                return False, f"Cloud approval missing required positive limit_price (expected {proposal.limit_price})."
+            if abs(ap_lmt - proposal.limit_price) > 1e-6:
+                return False, f"Cloud approval limit_price mismatch: expected {proposal.limit_price}, got {ap_lmt}"
+        elif ap_lmt is not None:
+            return False, f"Cloud approval specifies unexpected limit_price {ap_lmt} for order without limit_price."
 
         ap_hash = str(record.get("order_hash") or nested.get("order_hash") or "").strip()
         if ap_hash and not hmac.compare_digest(ap_hash, held.order_hash):
@@ -917,6 +995,7 @@ class MCPProxyEngine:
                         self.trusted_passkey_spki_b64,
                         expected_rp_id=self.webauthn_rp_id,
                         expected_origin=self.webauthn_origin,
+                        trusted_credential_ids=self.trusted_credential_ids or None,
                         current_sign_count=fallback_sc,
                         current_sign_counts=sign_counts,
                     )
@@ -1375,10 +1454,9 @@ class MCPProxyEngine:
             )
 
         est_proposal_usd = self._estimate_exposure_usd(tool_name, arguments, proposal=proposal)
-        decision = self.service.propose(
+        snap_before_dispatch = self.portfolio_provider.current_snapshot()
+        decision = self._evaluate_propose_no_record(
             proposal=proposal,
-            portfolio=None,
-            force_server_clock=True,
             principal=self._principal,
             audit_metadata=(
                 {"estimated_exposure_usd": round(est_proposal_usd, 2)}
@@ -1435,7 +1513,7 @@ class MCPProxyEngine:
                 )
             multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
             notional_usd = proposal.quantity * proposal.limit_price * multiplier
-            if self.confirm_above_usd == 0.0 or notional_usd > self.confirm_above_usd:
+            if self.confirm_above_usd == 0.0 or notional_usd >= self.confirm_above_usd:
                 args_copy = dict(arguments)
                 held = HeldOrder(
                     created_at=self.service.now(),
@@ -1527,6 +1605,11 @@ class MCPProxyEngine:
             )
 
         upstream_resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+        self._record_dispatched_quota(
+            proposal=proposal,
+            snapshot_before_dispatch=snap_before_dispatch,
+            decision=decision,
+        )
         self.portfolio_provider.mark_dirty()
 
         upstream_err = "error" in upstream_resp or bool((upstream_resp.get("result") or {}).get("isError"))
@@ -1603,10 +1686,9 @@ class MCPProxyEngine:
             ):
                 self._hydrate_unhydrated_fallback()
 
-            decision = self.service.propose(
+            snap_before_dispatch = self.portfolio_provider.current_snapshot()
+            decision = self._evaluate_propose_no_record(
                 proposal=proposal,
-                portfolio=None,
-                force_server_clock=True,
                 principal=held.principal,
             )
             if not decision.approved or decision.attestation is None:
@@ -1643,6 +1725,11 @@ class MCPProxyEngine:
                 "params": {"name": held.tool_name, "arguments": held.arguments},
             },
             on_notification=self._on_upstream_notification,
+        )
+        self._record_dispatched_quota(
+            proposal=proposal,
+            snapshot_before_dispatch=snap_before_dispatch,
+            decision=decision,
         )
         self.portfolio_provider.mark_dirty()
 
@@ -1733,8 +1820,13 @@ class MCPProxyEngine:
             lookup_tool = self.adapter.preferred_order_lookup_tool(self._available_tools)
             list_tool = self.adapter.preferred_orders_list_tool(self._available_tools)
             if lookup_tool:
+                lookup_arg = (
+                    self.adapter.order_lookup_id_arg(lookup_tool)
+                    if hasattr(self.adapter, "order_lookup_id_arg")
+                    else "order_id"
+                ) or "order_id"
                 try:
-                    lookup_resp = self._call_upstream_tool(lookup_tool, {"order_id": order_id})
+                    lookup_resp = self._call_upstream_tool(lookup_tool, {lookup_arg: order_id})
                 except Exception as exc:
                     blocked_reason = ("ORDER_NOT_CANCELLABLE", f"Failed to inspect order {order_id!r} before cancel: {exc}")
                 else:
@@ -1764,6 +1856,14 @@ class MCPProxyEngine:
                         ok, code, detail = self.adapter.inspect_order_for_cancel(order_id, res_obj)
                         if not ok:
                             blocked_reason = (code, detail)
+            else:
+                blocked_reason = (
+                    "CANCEL_INSPECTION_UNAVAILABLE",
+                    (
+                        f"Cannot cancel order {order_id!r}: upstream exposes no order_lookup or orders list tool "
+                        "to verify whether it is an unfilled non-protective-stop order (fail closed)."
+                    ),
+                )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         if blocked_reason is not None:
@@ -2153,6 +2253,7 @@ def run_stdio_proxy(
     cloud_timeout_seconds: float = 300.0,
     cloud_poll_interval_seconds: float = 2.0,
     trusted_passkey_spki_b64: Optional[list[str]] = None,
+    trusted_credential_ids: Optional[list[str]] = None,
     allow_unpinned_cloud: bool = False,
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
@@ -2178,6 +2279,14 @@ def run_stdio_proxy(
             [
                 *policy_cfg.operator_passkey_spki_b64,
                 *(trusted_passkey_spki_b64 or []),
+            ]
+        )
+    )
+    combined_cred_ids = list(
+        dict.fromkeys(
+            [
+                *policy_cfg.trusted_credential_ids,
+                *(trusted_credential_ids or []),
             ]
         )
     )
@@ -2220,6 +2329,7 @@ def run_stdio_proxy(
         cloud_timeout_seconds=cloud_timeout_seconds,
         cloud_poll_interval_seconds=cloud_poll_interval_seconds,
         trusted_passkey_spki_b64=combined_spkis,
+        trusted_credential_ids=combined_cred_ids,
         allow_unpinned_cloud=allow_unpinned_cloud,
         webauthn_rp_id=policy_cfg.webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID,
         webauthn_origin=policy_cfg.webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN,

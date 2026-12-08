@@ -45,10 +45,10 @@ Attach `clearfills-desk-mcp` to Claude Code, Codex, or Cursor:
 | `get_portfolio` | Live NAV, settled USD/CAD cash, `accrued_interest_usd`, buying power, positions, open orders (masked account IDs). |
 | `get_quote` | Bid/ask/last/close/VWAP with `market_data_type`, `is_delayed`, and stale-close warnings. |
 | `preview_order` | Runs `clearfills-firewall` + IBKR `whatIfOrder` margin preview + Ed25519 attestation; auto-queues orders >= `human_confirm_above_usd` into ClearFills Cloud `Inbox`. |
-| `execute_attested_order` | Submits an attested limit/bracket order (blocks above `human_confirm_above_usd` without explicit confirmation). |
-| `execute_approved_order` | Verifies Cloud `status == "approved"` and matches symbol/side/qty before executing and posting the broker receipt back. |
+| `execute_attested_order` | Submits an attested limit/bracket order (blocks at or above `human_confirm_above_usd` without explicit confirmation). |
+| `execute_approved_order` | Verifies Cloud `status == "approved"`, matches symbol/side/qty, and enforces pinned WebAuthn passkeys in live mode before executing and posting the broker receipt back. |
 | `list_open_orders` | Lists active orders with protective stop-loss flags. |
-| `cancel_order` | Cancels an order while refusing to cancel protective stops unless `force_cancel_stop=true`. |
+| `cancel_order` | Cancels an open order while strictly refusing to cancel protective stop-loss orders. |
 
 ## Safety Invariants
 

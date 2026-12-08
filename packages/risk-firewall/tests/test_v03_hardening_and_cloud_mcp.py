@@ -99,9 +99,11 @@ def test_cloud_mcp_approvals_mandates_and_track_record_tools() -> None:
         "submit_for_approval",
         "list_approvals",
         "list_mandates",
+        "create_mandate",
         "evaluate_mandates",
         "get_track_record",
     }.issubset(names)
+    assert len(names) == 17
 
     def _call(tool_name: str, arguments: dict | None = None) -> dict:
         resp = handle_jsonrpc_request(
@@ -123,6 +125,9 @@ def test_cloud_mcp_approvals_mandates_and_track_record_tools() -> None:
     _call("list_mandates")
     _call("evaluate_mandates", {"entity": "personal", "portfolio": {"nav_usd": 500000.0}})
     _call("get_track_record", {"agent_id": "swing-bot", "limit": 50})
+    _call("create_mandate", {"name": "Cash Sweep", "entity": "personal", "mandate_type": "cash_sweep", "target_symbol": "SGOV"})
+    _call("evaluate_mandates", {"entity": "personal", "queue_approvals": True, "portfolio": {"nav_usd": 500000.0}})
+    _call("propose_trade", {"symbol": "NVDA", "side": "BUY", "quantity": 50, "order_type": "LIMIT", "limit_price": 135.0, "stop_price": 130.0})
 
     assert calls[0] == (
         "POST",
@@ -133,7 +138,80 @@ def test_cloud_mcp_approvals_mandates_and_track_record_tools() -> None:
     assert calls[2] == ("GET", "/api/v1/cloud/mandates", None)
     assert calls[3] == (
         "POST",
-        "/api/v1/cloud/mandates/evaluate",
-        {"entity": "personal", "portfolio": {"nav_usd": 500000.0}},
+        "/api/v1/cloud/mandates/evaluate?entity=personal",
+        {"portfolio": {"nav_usd": 500000.0}},
     )
     assert calls[4] == ("GET", "/api/v1/cloud/track-record?agent_id=swing-bot&limit=50", None)
+    assert calls[5] == (
+        "POST",
+        "/api/v1/cloud/mandates",
+        {"name": "Cash Sweep", "entity": "personal", "mandate_type": "cash_sweep", "target_symbol": "SGOV"},
+    )
+    assert calls[6] == (
+        "POST",
+        "/api/v1/cloud/mandates/evaluate?entity=personal&queue_approvals=true",
+        {"portfolio": {"nav_usd": 500000.0}},
+    )
+    assert calls[7][0] == "POST" and calls[7][1] == "/api/v1/cloud/propose"
+    assert calls[7][2]["proposal"]["symbol"] == "NVDA"
+    assert calls[7][2]["proposal"]["side"] == "BUY"
+    assert calls[7][2]["proposal"]["quantity"] == 50
+
+
+def test_local_mcp_flat_propose_trade_and_explicit_cloud_flag_required(
+    tmp_path: Path,
+    monkeypatch,
+) -> None:
+    from clearfills_firewall import FirewallService, PortfolioSnapshot
+    from clearfills_firewall.mcp_server import main as mcp_main
+    from clearfills_firewall.providers import StaticTrustedPortfolioProvider
+    import clearfills_firewall.mcp_server as fw_mcp
+
+    # 1. Local propose_trade accepts flat arguments cleanly (and enforces policy)
+    svc = FirewallService.from_data_dir(
+        tmp_path / "local_flat",
+        initialize_armed=True,
+        portfolio_provider=StaticTrustedPortfolioProvider(
+            PortfolioSnapshot(account_id="ACC", nav_usd=500_000.0, cash_usd=500_000.0)
+        ),
+    )
+    resp_ok = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "propose_trade",
+                "arguments": {
+                    "symbol": "AAPL",
+                    "side": "BUY",
+                    "quantity": 10,
+                    "order_type": "LIMIT",
+                    "limit_price": 200.0,
+                    "stop_price": 190.0,
+                },
+            },
+        },
+        svc,
+    )
+    assert resp_ok is not None and not resp_ok["result"]["isError"]
+    dec_ok = json.loads(resp_ok["result"]["content"][0]["text"])
+    assert dec_ok["approved"] is True
+
+    # 2. Setting CLEARFILLS_API_KEY in env WITHOUT --cloud MUST stay in local mode
+    seen: list[tuple[str, bool]] = []
+
+    def _fake_run_stdio(service, **kwargs):
+        seen.append(("local" if kwargs.get("cloud_client") is None else "cloud", kwargs.get("cloud_client") is not None))
+
+    monkeypatch.setattr(fw_mcp, "run_stdio_server", _fake_run_stdio)
+    monkeypatch.setenv("CLEARFILLS_API_KEY", "cf_sk_env_should_not_auto_flip")
+    monkeypatch.setenv("CLEARFILLS_DATA_DIR", str(tmp_path / "env_local"))
+
+    monkeypatch.setattr("sys.argv", ["clearfills-mcp"])
+    mcp_main()
+    assert seen[-1] == ("local", False)
+
+    monkeypatch.setattr("sys.argv", ["clearfills-mcp", "--cloud"])
+    mcp_main()
+    assert seen[-1] == ("cloud", True)

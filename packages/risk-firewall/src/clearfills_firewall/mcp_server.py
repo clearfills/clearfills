@@ -5,12 +5,14 @@ Local mode (default, zero network calls):
 - `get_kill_switch_status`
 - `verify_audit_chain`
 
-Cloud Trading OS mode (when `CLEARFILLS_API_KEY=cf_sk_...` is set):
+Cloud Trading OS mode (when `--cloud` is passed and `CLEARFILLS_API_KEY=cf_sk_...` is set):
 - All 3 firewall tools routed to `https://clearfills-api.fly.dev/api/v1/cloud/*`
 - `manage_watchlist` (list / upsert / delete per-tenant tickers)
 - `save_research_note` & `list_research_notes`
 - `log_trade_journal` & `list_trade_journal`
 - `run_backtest` (deterministic cost-adjusted CAGR / Sharpe / Deflated Sharpe Ratio receipt)
+- `get_net_worth`, `sync_account_snapshot`, `submit_for_approval`, `list_approvals`
+- `list_mandates`, `create_mandate`, `evaluate_mandates`, `get_track_record`
 """
 
 from __future__ import annotations
@@ -36,8 +38,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "propose_trade",
         "description": (
             "Submit a pre-trade proposal and current portfolio snapshot to the ClearFills "
-            "deterministic risk firewall. Returns APPROVED with a single-use Ed25519 "
-            "attestation or VETOED with exact policy reason codes."
+            "deterministic risk firewall. Accepts either nested {'proposal': {...}, 'portfolio': {...}} "
+            "or flat trade proposal fields (symbol, side, quantity, order_type, limit_price, stop_price, ...). "
+            "Returns APPROVED with a single-use Ed25519 attestation or VETOED with exact policy reason codes."
         ),
         "inputSchema": {
             "type": "object",
@@ -50,8 +53,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "object",
                     "description": "PortfolioSnapshot object (account_id, nav_usd, cash_usd, daily_pnl_usd, session_entries, open_positions). Ignored when server has a trusted PortfolioProvider configured.",
                 },
+                "agent_id": {"type": "string"},
+                "venue": {"type": "string"},
+                "symbol": {"type": "string"},
+                "side": {"type": "string", "enum": ["BUY", "SELL"]},
+                "order_type": {"type": "string", "enum": ["LIMIT", "MARKET", "STOP", "STOP_LIMIT"]},
+                "quantity": {"type": "number"},
+                "limit_price": {"type": "number"},
+                "stop_price": {"type": "number"},
+                "target_price": {"type": "number"},
+                "confidence": {"type": "number"},
+                "reasoning_trace": {"type": "string"},
             },
-            "required": ["proposal"],
+            "additionalProperties": True,
         },
     },
     {
@@ -250,6 +264,25 @@ CLOUD_TOOL_DEFINITIONS: list[dict[str, Any]] = TOOL_DEFINITIONS + [
         },
     },
     {
+        "name": "create_mandate",
+        "description": "Create a standing portfolio allocation or cash-sweep mandate in ClearFills Cloud.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Mandate name."},
+                "entity": {"type": "string", "enum": ["all", "personal", "corporate", "holdco", "joint", "trust"]},
+                "mandate_type": {"type": "string", "description": "Mandate type (e.g. cash_sweep, rebalance, allocation, risk_limit)."},
+                "target_symbol": {"type": "string"},
+                "min_cash_usd": {"type": "number"},
+                "target_pct": {"type": "number"},
+                "rules": {"type": "object"},
+                "enabled": {"type": "boolean", "default": True},
+            },
+            "required": ["name"],
+            "additionalProperties": True,
+        },
+    },
+    {
         "name": "evaluate_mandates",
         "description": "Evaluate a portfolio snapshot or trade proposal against your ClearFills Cloud mandates.",
         "inputSchema": {
@@ -258,6 +291,7 @@ CLOUD_TOOL_DEFINITIONS: list[dict[str, Any]] = TOOL_DEFINITIONS + [
                 "portfolio": {"type": "object"},
                 "proposal": {"type": "object"},
                 "entity": {"type": "string", "enum": ["all", "personal", "corporate", "holdco", "joint", "trust"]},
+                "queue_approvals": {"type": "boolean", "default": False, "description": "Queue recommended trade proposals for human approval."},
             },
         },
     },
@@ -292,7 +326,17 @@ class CloudMCPClient:
         # so ClearFills' audit log can show which client submitted an order.
         self.client_info: Optional[dict[str, str]] = None
 
-    def request(self, method: str, path: str, body: Optional[dict[str, Any]] = None) -> Any:
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[dict[str, Any]] = None,
+        *,
+        params: Optional[dict[str, Any]] = None,
+    ) -> Any:
+        if params:
+            sep = "&" if "?" in path else "?"
+            path = f"{path}{sep}{urllib.parse.urlencode(params)}"
         if self._transport is not None:
             return self._transport(method, path, body)
         url = f"{self.api_base}{path}"
@@ -363,6 +407,23 @@ def _tool_result(payload: Any, is_error: bool = False) -> dict[str, Any]:
     }
 
 
+def _extract_propose_trade_payload(arguments: dict[str, Any]) -> tuple[Any, Any]:
+    """Extract `(raw_proposal, raw_portfolio)` supporting both nested `{'proposal': ...}` and flat arguments."""
+    if not isinstance(arguments, dict):
+        return None, None
+    raw_portfolio = arguments.get("portfolio")
+    if "proposal" in arguments and arguments["proposal"] is not None:
+        return arguments["proposal"], raw_portfolio
+    flat = {k: v for k, v in arguments.items() if k not in {"proposal", "portfolio"}}
+    if not flat:
+        return None, raw_portfolio
+    if not str(flat.get("agent_id") or "").strip():
+        flat["agent_id"] = "mcp-agent"
+    if not str(flat.get("venue") or "").strip():
+        flat["venue"] = "ibkr"
+    return flat, raw_portfolio
+
+
 def _handle_cloud_tool_call(
     tool_name: str,
     arguments: dict[str, Any],
@@ -370,10 +431,14 @@ def _handle_cloud_tool_call(
 ) -> dict[str, Any]:
     try:
         if tool_name == "propose_trade":
+            raw_proposal, raw_portfolio = _extract_propose_trade_payload(arguments)
+            body: dict[str, Any] = {"proposal": raw_proposal}
+            if raw_portfolio is not None:
+                body["portfolio"] = raw_portfolio
             res = cloud.request(
                 "POST",
                 "/api/v1/cloud/propose",
-                {"proposal": arguments.get("proposal"), "portfolio": arguments.get("portfolio")},
+                body,
             )
             return _tool_result(res)
         if tool_name == "get_kill_switch_status":
@@ -424,8 +489,25 @@ def _handle_cloud_tool_call(
             return _tool_result(cloud.request("GET", path))
         if tool_name == "list_mandates":
             return _tool_result(cloud.request("GET", "/api/v1/cloud/mandates"))
+        if tool_name == "create_mandate":
+            return _tool_result(cloud.request("POST", "/api/v1/cloud/mandates", arguments))
         if tool_name == "evaluate_mandates":
-            return _tool_result(cloud.request("POST", "/api/v1/cloud/mandates/evaluate", arguments))
+            query_params: dict[str, str] = {}
+            if arguments.get("entity") is not None:
+                ent = str(arguments["entity"]).strip().lower()
+                if ent:
+                    query_params["entity"] = ent
+            if arguments.get("queue_approvals") is not None:
+                query_params["queue_approvals"] = "true" if bool(arguments["queue_approvals"]) else "false"
+            body = {k: v for k, v in arguments.items() if k not in {"entity", "queue_approvals"}}
+            return _tool_result(
+                cloud.request(
+                    "POST",
+                    "/api/v1/cloud/mandates/evaluate",
+                    body,
+                    params=query_params or None,
+                )
+            )
         if tool_name == "get_track_record":
             params_list = []
             if arguments.get("agent_id"):
@@ -492,8 +574,8 @@ def handle_jsonrpc_request(
         assert service is not None
         if tool_name == "propose_trade":
             try:
-                proposal = TradeProposal.model_validate(arguments.get("proposal"))
-                raw_portfolio = arguments.get("portfolio")
+                raw_proposal, raw_portfolio = _extract_propose_trade_payload(arguments)
+                proposal = TradeProposal.model_validate(raw_proposal)
                 if service.portfolio_provider is not None:
                     # Authoritative server-side provider configured: ignore caller-supplied portfolio
                     portfolio = None
@@ -563,8 +645,8 @@ def run_stdio_server(
 
 
 def main() -> None:
-    api_key = os.environ.get("CLEARFILLS_API_KEY", "").strip()
-    if api_key or "--cloud" in sys.argv[1:]:
+    if "--cloud" in sys.argv[1:]:
+        api_key = os.environ.get("CLEARFILLS_API_KEY", "").strip()
         if not api_key:
             sys.stderr.write("CLEARFILLS_API_KEY is required for --cloud mode.\n")
             sys.exit(2)

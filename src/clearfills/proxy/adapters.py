@@ -144,6 +144,11 @@ class UpstreamMCPAdapter(ABC):
         del available_tools
         return None
 
+    def order_lookup_id_arg(self, lookup_tool: str) -> str:
+        """Parameter name expected by `lookup_tool` when fetching a single order by ID."""
+        del lookup_tool
+        return "order_id"
+
     def extract_cancel_order_id(self, tool_name: str, arguments: dict[str, Any]) -> Optional[str]:
         """Extract the target order identifier from a cancel tool call."""
         del tool_name

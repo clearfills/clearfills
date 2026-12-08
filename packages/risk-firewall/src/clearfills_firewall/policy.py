@@ -105,6 +105,10 @@ class RiskPolicy(BaseModel):
     allowed_venues: list[str] = Field(
         default_factory=lambda: ["ibkr", "alpaca", "polymarket", "kalshi", "paper"]
     )
+    allowed_symbols: list[str] = Field(
+        default_factory=list,
+        description="Optional symbol allowlist (empty list = all symbols not in blocked_symbols are allowed).",
+    )
     blocked_symbols: list[str] = Field(default_factory=list)
     allow_shorting: bool = Field(default=False)
     allow_market_orders: bool = Field(default=False)
@@ -486,7 +490,7 @@ def evaluate_proposal(
             f"Venue '{proposal.venue}' is not in allowed_venues {sorted(allowed_venues)}",
         )
 
-    # 3. Blocked symbol check
+    # 3. Blocked & allowed symbol checks
     prop_sym = proposal.symbol.strip().upper()
     blocked_symbols = {s.strip().upper() for s in policy.blocked_symbols}
     if prop_sym in blocked_symbols:
@@ -494,6 +498,13 @@ def evaluate_proposal(
             "SYMBOL_BLOCKED",
             f"Symbol '{proposal.symbol}' is explicitly blocked by policy",
         )
+    if policy.allowed_symbols:
+        allowed_syms = {s.strip().upper() for s in policy.allowed_symbols if isinstance(s, str) and s.strip()}
+        if allowed_syms and prop_sym not in allowed_syms:
+            add_veto(
+                "SYMBOL_NOT_ALLOWED",
+                f"Symbol '{proposal.symbol}' is not in allowed_symbols {sorted(allowed_syms)}",
+            )
 
     # 3a. Cross-border US PFIC hard veto (IRS Form 8621)
     if policy.is_us_tax_person and proposal.side == Side.BUY:

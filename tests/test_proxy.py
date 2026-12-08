@@ -2117,8 +2117,28 @@ TOOLS = [
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
+        "name": "get_buying_power",
+        "description": "Account buying power",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_margin",
+        "description": "Account margin info",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
         "name": "get_positions",
         "description": "Open positions",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_order",
+        "description": "Get single order by id",
+        "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}},
+    },
+    {
+        "name": "get_orders",
+        "description": "List open orders",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -2180,8 +2200,20 @@ for raw in sys.stdin:
         args = params.get("arguments") or {}
         if name == "get_balance":
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"nav_usd": 200000.0, "cash_usd": 100000.0})}]}}
+        elif name == "get_buying_power":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"buying_power": 100000.0})}]}}
+        elif name == "get_margin":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"margin_used": 0.0})}]}}
         elif name == "get_positions":
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "[]"}]}}
+        elif name == "get_order":
+            oid = args.get("id")
+            if oid == "cust_ord_1":
+                resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"id": "cust_ord_1", "type": "limit", "status": "new"})}]}}
+            else:
+                resp = {"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [{"type": "text", "text": "not found"}]}}
+        elif name == "get_orders":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps([{"id": "cust_ord_1", "type": "limit", "status": "new"}])}]}}
         elif name == "get_quote":
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"symbol": args.get("ticker"), "price": 50.0})}]}}
         elif name == "place_order":
@@ -2220,6 +2252,13 @@ def test_proxy_config_adapter_and_cli_inspect(tmp_path: Path, capsys: pytest.Cap
     }
     assert parsed_cfg["read_tools"]["account"] == "get_balance"
     assert parsed_cfg["read_tools"]["positions"] == "get_positions"
+    assert parsed_cfg["read_tools"]["order_lookup"] == "get_order"
+    assert parsed_cfg["read_tools"]["order_id_arg"] == "id"
+    assert parsed_cfg["read_tools"]["orders"] == "get_orders"
+    assert "get_order" not in parsed_cfg["read_tools"]["passthrough"]
+    assert "get_orders" not in parsed_cfg["read_tools"]["passthrough"]
+    assert "get_buying_power" in parsed_cfg["read_tools"]["passthrough"]
+    assert "get_margin" in parsed_cfg["read_tools"]["passthrough"]
     assert "get_quote" in parsed_cfg["read_tools"]["passthrough"]
     assert "cancel_order" in parsed_cfg["cancel_tools"]
 
@@ -2236,6 +2275,8 @@ def test_proxy_config_adapter_and_cli_inspect(tmp_path: Path, capsys: pytest.Cap
     assert cfg_adapter.classify_tool("place_order") == "order"
     assert cfg_adapter.classify_tool("get_balance") == "account_read"
     assert cfg_adapter.classify_tool("get_positions") == "positions_read"
+    assert cfg_adapter.classify_tool("get_buying_power") == "passthrough"
+    assert cfg_adapter.classify_tool("get_margin") == "passthrough"
     assert cfg_adapter.classify_tool("get_quote") == "passthrough"
     assert cfg_adapter.classify_tool("cancel_order") == "cancel"
     assert cfg_adapter.classify_tool("withdraw_funds") == "unknown"
@@ -2339,3 +2380,549 @@ def test_proxy_config_adapter_and_cli_inspect(tmp_path: Path, capsys: pytest.Cap
         assert proc.wait(timeout=5) == 0
 
     assert FirewallService.from_data_dir(state_dir).verify_audit().valid is True
+
+
+# ---------------------------------------------------------------------------
+# v0.9.6 Security & Adapter Audit Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cancel_order_fails_closed_without_inspection_and_supports_custom_order_id_arg(
+    tmp_path: Path,
+) -> None:
+    import yaml
+    from clearfills.proxy.config_adapter import ConfigMCPAdapter, generate_starter_adapter_yaml
+
+    # 1. Upstream WITHOUT get_order_by_id / get_orders -> fail closed with CANCEL_INSPECTION_UNAVAILABLE
+    class _NoLookupCancelUpstream(InMemoryUpstreamMock):
+        def __init__(self) -> None:
+            super().__init__(equity="1000000", cash="500000")
+            self.cancelled_ids: list[str] = []
+
+        def send_request(self, request: dict[str, Any], *, on_notification: Any = None) -> dict[str, Any]:
+            if request.get("method") == "tools/list":
+                base = super().send_request(request, on_notification=on_notification)
+                base["result"]["tools"].append({"name": "cancel_order"})
+                return base
+            if request.get("method") == "tools/call" and (request.get("params") or {}).get("name") == "cancel_order":
+                oid = str(((request.get("params") or {}).get("arguments") or {}).get("order_id") or "")
+                self.cancelled_ids.append(oid)
+                return {"jsonrpc": "2.0", "id": request.get("id"), "result": {"content": [{"type": "text", "text": json.dumps({"id": oid})}]}}
+            return super().send_request(request, on_notification=on_notification)
+
+    no_inspect_up = _NoLookupCancelUpstream()
+    no_inspect_eng, no_inspect_svc = _build_engine(tmp_path / "no_inspect", no_inspect_up)
+    r_blocked = no_inspect_eng.handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "cancel_order", "arguments": {"order_id": "ord_uninspected"}}}
+    )
+    assert r_blocked is not None and r_blocked["result"]["isError"] is True
+    assert "CANCEL_INSPECTION_UNAVAILABLE" in _tool_json(r_blocked)["reason_codes"]
+    assert no_inspect_up.cancelled_ids == []
+    assert no_inspect_svc.verify_audit().valid is True
+
+    # 2. Configurable `order_id_arg` in ConfigMCPAdapter (`lookup_ord` expects `{"orderId": ...}`)
+    cfg_adapter = ConfigMCPAdapter(
+        {
+            "venue": "custom",
+            "tools": {
+                "submit": {
+                    "symbol": "symbol",
+                    "side": "side",
+                    "qty": "qty",
+                    "limit_price": "limit_price",
+                    "stop_price": "stop_price",
+                }
+            },
+            "read_tools": {
+                "account": "get_acct",
+                "positions": "get_pos",
+                "order_lookup": {"tool": "lookup_ord", "order_id_arg": "orderId"},
+                "orders": "list_orders",
+            },
+            "cancel_tools": {"cancel_ord": {"order_id": "orderId"}},
+        }
+    )
+    assert cfg_adapter.order_lookup_id_arg("lookup_ord") == "orderId"
+
+    class _CustomArgCancelUpstream:
+        def __init__(self) -> None:
+            self.seen_lookup_args: list[dict[str, Any]] = []
+            self.cancelled_ids: list[str] = []
+
+        def send_notification(self, notification: dict[str, Any]) -> None:
+            del notification
+
+        def send_request(self, request: dict[str, Any], *, on_notification: Any = None) -> dict[str, Any]:
+            del on_notification
+            method = request.get("method")
+            params = request.get("params") or {}
+            req_id = request.get("id")
+            if method == "tools/list":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "tools": [
+                            {"name": "get_acct"},
+                            {"name": "get_pos"},
+                            {"name": "lookup_ord"},
+                            {"name": "cancel_ord"},
+                        ]
+                    },
+                }
+            if method == "tools/call":
+                name = params.get("name")
+                args = params.get("arguments") or {}
+                if name == "lookup_ord":
+                    self.seen_lookup_args.append(dict(args))
+                    oid = args.get("orderId")
+                    if oid == "ord_open_1":
+                        return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"order": {"orderId": "ord_open_1", "order_type": "limit", "status": "new"}})}]}}
+                    return {"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [{"type": "text", "text": "missing orderId"}]}}
+                if name == "cancel_ord":
+                    self.cancelled_ids.append(str(args.get("orderId")))
+                    return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"ok": True})}]}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    custom_up = _CustomArgCancelUpstream()
+    custom_svc = FirewallService.from_data_dir(tmp_path / "custom_cancel", initialize_armed=True)
+    custom_eng = MCPProxyEngine(service=custom_svc, adapter=cfg_adapter, upstream=custom_up)
+    r_ok = custom_eng.handle_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "cancel_ord", "arguments": {"orderId": "ord_open_1"}}}
+    )
+    assert r_ok is not None and not r_ok["result"].get("isError")
+    assert custom_up.seen_lookup_args == [{"orderId": "ord_open_1"}]
+    assert custom_up.cancelled_ids == ["ord_open_1"]
+
+    # 3. generate_starter_adapter_yaml classifies get_order_by_id / list_orders / get_buying_power / get_margin cleanly
+    starter = generate_starter_adapter_yaml(
+        [
+            {"name": "get_account_info"},
+            {"name": "get_buying_power"},
+            {"name": "get_margin"},
+            {"name": "get_all_positions"},
+            {"name": "get_order_by_id", "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}}}},
+            {"name": "list_orders"},
+            {"name": "get_calendar"},
+            {"name": "place_stock_order", "inputSchema": {"type": "object", "properties": {"symbol": {"type": "string"}, "side": {"type": "string"}, "qty": {"type": "number"}, "limit_price": {"type": "number"}}}},
+            {"name": "cancel_order"},
+        ]
+    )
+    doc = yaml.safe_load(starter)
+    assert doc["read_tools"]["account"] == "get_account_info"
+    assert doc["read_tools"]["positions"] == "get_all_positions"
+    assert doc["read_tools"]["order_lookup"] == "get_order_by_id"
+    assert doc["read_tools"]["orders"] == "list_orders"
+    assert "get_order_by_id" not in doc["read_tools"]["passthrough"]
+    assert "list_orders" not in doc["read_tools"]["passthrough"]
+    assert set(doc["read_tools"]["passthrough"]) == {"get_buying_power", "get_margin", "get_calendar"}
+
+
+def test_adapter_bypasses_ambiguous_size_omitted_order_type_and_zero_stop_falsiness(
+    tmp_path: Path,
+) -> None:
+    from clearfills import OrderType
+    from clearfills.proxy.config_adapter import ConfigMCPAdapter
+
+    alpaca = AlpacaMCPAdapter()
+    cfg_omitted_type = ConfigMCPAdapter(
+        {
+            "venue": "custom",
+            "tools": {
+                "place_order": {
+                    "symbol": "symbol",
+                    "side": "side",
+                    "qty": "qty",
+                    "limit_price": "limit_price",
+                    "stop_price": "stop_price",
+                    "target_price": "target_price",
+                    "notional": "notional",
+                    # Note: order_type intentionally OMITTED + defaults tries limit
+                    "defaults": {"order_type": "limit"},
+                }
+            },
+            "read_tools": {"account": "get_account", "positions": "get_positions"},
+        }
+    )
+
+    # 1. Ambiguous qty/quantity + notional rejected in BOTH Alpaca and Config adapters
+    for adapter_inst in (alpaca, cfg_omitted_type):
+        with pytest.raises(OrderNormalizationError) as exc_q:
+            adapter_inst.normalize_order(
+                "place_order",
+                {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 10,
+                    "notional": 1000,
+                    "limit_price": 135.0,
+                    "stop_price": 130.0,
+                    "type": "limit",
+                },
+                agent_id="mcp:test",
+            )
+        assert exc_q.value.code == "AMBIGUOUS_ORDER_SIZE"
+
+        with pytest.raises(OrderNormalizationError) as exc_quantity:
+            adapter_inst.normalize_order(
+                "place_order",
+                {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "quantity": 10,
+                    "notional": 0,
+                    "limit_price": 135.0,
+                    "stop_price": 130.0,
+                    "type": "limit",
+                },
+                agent_id="mcp:test",
+            )
+        assert exc_quantity.value.code == "AMBIGUOUS_ORDER_SIZE"
+
+    # Also catch raw "notional" when YAML spec omits "notional"
+    cfg_no_notional_spec = ConfigMCPAdapter(
+        {
+            "venue": "custom",
+            "tools": {"place_order": {"symbol": "ticker", "side": "side", "qty": "count", "limit_price": "price"}},
+        }
+    )
+    with pytest.raises(OrderNormalizationError) as exc_raw_ambig:
+        cfg_no_notional_spec.normalize_order(
+            "place_order",
+            {"ticker": "AAPL", "side": "buy", "count": 5, "notional": 500, "price": 200.0},
+            agent_id="mcp:test",
+        )
+    assert exc_raw_ambig.value.code == "AMBIGUOUS_ORDER_SIZE"
+
+    # 2. ConfigMCPAdapter with omitted order_type NEVER silently normalizes {"type": "market", ...} as LIMIT
+    with pytest.raises(OrderNormalizationError) as exc_mkt_lmt:
+        cfg_omitted_type.normalize_order(
+            "place_order",
+            {"symbol": "NVDA", "side": "buy", "qty": 10, "limit_price": 135.0, "type": "market"},
+            agent_id="mcp:test",
+        )
+    assert exc_mkt_lmt.value.code == "MARKET_ORDER_FORBIDDEN"
+
+    with pytest.raises(OrderNormalizationError) as exc_camel_mkt:
+        cfg_omitted_type.normalize_order(
+            "place_order",
+            {"symbol": "NVDA", "side": "buy", "qty": 10, "limit_price": 135.0, "orderType": "market"},
+            agent_id="mcp:test",
+        )
+    assert exc_camel_mkt.value.code == "MARKET_ORDER_FORBIDDEN"
+
+    p_mkt = cfg_omitted_type.normalize_order(
+        "place_order",
+        {"symbol": "NVDA", "side": "buy", "qty": 10, "type": "market"},
+        agent_id="mcp:test",
+    )
+    assert p_mkt.order_type == OrderType.MARKET
+
+    # Engine rejects {"type": "market", "limit_price": ...} as MARKET_ORDER_FORBIDDEN
+    upstream = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    svc = FirewallService.from_data_dir(tmp_path / "cfg_mkt", initialize_armed=True)
+    eng = MCPProxyEngine(
+        service=svc,
+        adapter=cfg_omitted_type,
+        upstream=upstream,
+        auto_hydrate=False,
+        allow_unhydrated=True,
+    )
+    r_mkt = eng.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "place_order", "arguments": {"symbol": "NVDA", "side": "buy", "qty": 10, "type": "market", "limit_price": 135.0, "stop_price": 130.0}},
+        }
+    )
+    assert r_mkt is not None and r_mkt["result"]["isError"] is True
+    assert "MARKET_ORDER_FORBIDDEN" in _tool_json(r_mkt)["reason_codes"]
+
+    # 3. stop_price: 0 and target_price: 0 falsiness bugs fixed (explicit is not None checks)
+    with pytest.raises(OrderNormalizationError) as exc_zero_stop:
+        cfg_omitted_type.normalize_order(
+            "place_order",
+            {
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 10,
+                "limit_price": 200.0,
+                "stop_price": {"stop_price": 0, "limit_price": 195.0},
+            },
+            agent_id="mcp:test",
+        )
+    assert exc_zero_stop.value.code == "INVALID_STOP_LOSS_DIRECTION"
+
+    with pytest.raises(OrderNormalizationError) as exc_zero_target:
+        cfg_omitted_type.normalize_order(
+            "place_order",
+            {
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": 10,
+                "limit_price": 200.0,
+                "stop_price": 195.0,
+                "target_price": {"limit_price": 0, "price": 220.0},
+            },
+            agent_id="mcp:test",
+        )
+    assert exc_zero_target.value.code == "INVALID_TARGET_DIRECTION"
+
+
+def test_proxy_held_order_no_quota_double_count_and_exact_threshold_ge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Held $6,750 order under max_daily_cumulative_notional_usd=10_000 does NOT self-veto on confirm
+    policy = RiskPolicy(
+        max_order_notional_usd=10_000.0,
+        max_daily_cumulative_notional_usd=10_000.0,
+        max_orders_per_minute=2,
+        require_stop_loss=True,
+    )
+    upstream = InMemoryUpstreamMock(equity="1000000.00", cash="500000.00")
+    engine, service = _build_engine(tmp_path / "quota", upstream, policy=policy, confirm_above_usd=5_000.0)
+
+    order_args = {
+        "symbol": "NVDA",
+        "side": "buy",
+        "qty": 50,
+        "type": "limit",
+        "limit_price": 135.0,  # $6,750
+        "order_class": "bracket",
+        "stop_loss": {"stop_price": 130.0},
+    }
+    hold_resp = engine.handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "place_stock_order", "arguments": order_args}}
+    )
+    assert hold_resp is not None and not hold_resp["result"].get("isError")
+    hold_body = _tool_json(hold_resp)
+    assert hold_body["clearfills_status"] == "HELD_FOR_CONFIRMATION"
+    assert upstream.forwarded_orders == []
+    # Critical: quota MUST NOT be mutated while order is held!
+    assert service.firewall.daily_cumulative_notional_usd() == pytest.approx(0.0)
+    assert service.firewall.recent_order_count_1m() == 0
+
+    # Confirming the held order MUST succeed cleanly without self-vetoing ($6,750 <= $10,000)
+    conf_res = engine.confirm_held_order(hold_body["hold_id"])
+    assert conf_res["confirmed"] is True
+    assert len(upstream.forwarded_orders) == 1
+    assert service.firewall.daily_cumulative_notional_usd() == pytest.approx(6_750.0)
+    assert service.firewall.recent_order_count_1m() == 1
+
+    # Submitting a second $6,750 order MUST now veto cleanly ($6,750 + $6,750 = $13,500 > $10,000)
+    veto_resp = engine.handle_message(
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "place_stock_order", "arguments": order_args}}
+    )
+    assert veto_resp is not None and veto_resp["result"]["isError"] is True
+    assert "MAX_DAILY_CUMULATIVE_NOTIONAL_EXCEEDED" in _tool_json(veto_resp)["reason_codes"]
+    assert len(upstream.forwarded_orders) == 1
+
+    # 2. Rejecting a held order leaves quota at $0.0
+    up_rej = InMemoryUpstreamMock(equity="1000000.00", cash="500000.00")
+    eng_rej, svc_rej = _build_engine(tmp_path / "quota_rej", up_rej, policy=policy, confirm_above_usd=5_000.0)
+    hold_rej = eng_rej.handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "place_stock_order", "arguments": order_args}}
+    )
+    assert hold_rej is not None
+    hold_id_rej = _tool_json(hold_rej)["hold_id"]
+    eng_rej.reject_held_order(hold_id_rej)
+    assert svc_rej.firewall.daily_cumulative_notional_usd() == pytest.approx(0.0)
+    assert svc_rej.firewall.recent_order_count_1m() == 0
+
+    # 3. Exact boundary notional == confirm_above_usd holds (>=, consistent with clearfills-desk)
+    up_eq = InMemoryUpstreamMock(equity="1000000.00", cash="500000.00")
+    eng_eq, svc_eq = _build_engine(tmp_path / "exact_eq", up_eq, confirm_above_usd=5_000.0)
+    eq_resp = eng_eq.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {
+                    "symbol": "AAPL",
+                    "side": "buy",
+                    "qty": 25,
+                    "type": "limit",
+                    "limit_price": 200.0,  # exactly $5,000 == threshold
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 195.0},
+                },
+            },
+        }
+    )
+    assert eq_resp is not None and _tool_json(eq_resp)["clearfills_status"] == "HELD_FOR_CONFIRMATION"
+    assert up_eq.forwarded_orders == []
+    assert svc_eq.firewall.daily_cumulative_notional_usd() == pytest.approx(0.0)
+
+    # 4. --cloud approval under $10k daily limit confirms cleanly & records $6,750 exactly once
+    priv = ec.generate_private_key(ec.SECP256R1())
+    spki_b64 = _b64u_bytes(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> "_FakeResp":
+            return self
+        def __exit__(self, *exc: object) -> None:
+            self.close()
+
+    def _fake_cloud_http(req: Any, timeout: float = 0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "POST" and req.full_url.endswith("/api/v1/cloud/approvals"):
+            return _FakeResp(json.dumps({"approval_id": "apr_q1", "status": "pending"}).encode())
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/cloud/approvals/apr_q1"):
+            rec = {
+                "approval_id": "apr_q1",
+                "status": "approved",
+                "venue": "alpaca",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "quantity": 50,
+                "limit_price": 135.0,
+                "stop_price": 130.0,
+                "webauthn_verified": True,
+            }
+            rec["webauthn_proof"] = _sign_cloud_webauthn(priv, rec, nonce="cloud_quota_n1")
+            return _FakeResp(json.dumps(rec).encode())
+        return _FakeResp(json.dumps({"ok": True}).encode())
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_cloud_http)
+    up_cloud = InMemoryUpstreamMock(equity="1000000.00", cash="500000.00")
+    prov_cloud = PassivePortfolioProvider()
+    svc_cloud = FirewallService.from_data_dir(tmp_path / "cloud_q", policy=policy, initialize_armed=True, portfolio_provider=prov_cloud)
+    eng_cloud = MCPProxyEngine(
+        service=svc_cloud,
+        adapter=AlpacaMCPAdapter(),
+        upstream=up_cloud,
+        portfolio_provider=prov_cloud,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_test",
+        cloud_timeout_seconds=2.0,
+        cloud_poll_interval_seconds=0.01,
+        trusted_passkey_spki_b64=[spki_b64],
+        stderr=io.StringIO(),
+    )
+    r_cloud = eng_cloud.handle_message(
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "place_stock_order", "arguments": order_args}}
+    )
+    assert r_cloud is not None and not r_cloud["result"].get("isError")
+    assert r_cloud["result"]["_meta"]["clearfills"]["status"] == "CLOUD_APPROVED_AND_FORWARDED"
+    assert svc_cloud.firewall.daily_cumulative_notional_usd() == pytest.approx(6_750.0)
+
+
+def test_cloud_trusted_credential_ids_and_non_empty_approval_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    spki_b64 = _b64u_bytes(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+    # 1. load_proxy_policy reads trusted_credential_ids from .clearfills.yaml
+    cfg_path = tmp_path / ".clearfills.yaml"
+    assert cli_main(
+        [
+            "link-desk",
+            "--config",
+            str(cfg_path),
+            "--passkey-spki",
+            spki_b64,
+            "--credential-id",
+            "cred_pinned_yubikey",
+        ]
+    ) == 0
+    loaded = load_proxy_policy(cfg_path)
+    assert loaded.trusted_credential_ids == ("cred_pinned_yubikey",)
+    assert loaded.operator_passkey_spki_b64 == (spki_b64,)
+
+    # 2. _verify_cloud_approval_record rejects mismatched credential_id AND empty/missing required order fields
+    upstream = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    prov = PassivePortfolioProvider()
+    svc = FirewallService.from_data_dir(tmp_path / "cred", policy=RiskPolicy(), initialize_armed=True, portfolio_provider=prov)
+    eng = MCPProxyEngine(
+        service=svc,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream,
+        portfolio_provider=prov,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_test",
+        cloud_timeout_seconds=1.0,
+        cloud_poll_interval_seconds=0.01,
+        trusted_passkey_spki_b64=list(loaded.operator_passkey_spki_b64),
+        trusted_credential_ids=list(loaded.trusted_credential_ids),
+        stderr=io.StringIO(),
+    )
+    from clearfills.proxy.store import HeldOrder
+    from clearfills import TradeProposal, Side, canonical_order_hash
+
+    prop = TradeProposal(
+        agent_id="mcp:test",
+        venue="alpaca",
+        symbol="NVDA",
+        side=Side.BUY,
+        quantity=100,
+        limit_price=135.0,
+        stop_price=130.0,
+    )
+    held = HeldOrder(
+        created_at=svc.now(),
+        tool_name="place_stock_order",
+        arguments={},
+        arguments_hash="h",
+        proposal=prop.model_dump(mode="json"),
+        order_hash=canonical_order_hash(prop),
+        attestation_id="att_1",
+        order_notional_usd=13500.0,
+        confirm_above_usd=5000.0,
+    )
+
+    base_rec: dict[str, Any] = {
+        "approval_id": "apr_1",
+        "status": "approved",
+        "venue": "alpaca",
+        "symbol": "NVDA",
+        "side": "BUY",
+        "order_type": "LIMIT",
+        "quantity": 100,
+        "limit_price": 135.0,
+        "stop_price": 130.0,
+        "order_hash": held.order_hash,
+        "webauthn_verified": True,
+    }
+    proof_wrong_cred = _sign_cloud_webauthn(priv, base_rec, nonce="cred_n1")
+    assert proof_wrong_cred["credential_id"] == "cred_cloud_touchid"
+    ok_bad_cred, msg_bad_cred = eng._verify_cloud_approval_record(
+        {**base_rec, "webauthn_proof": proof_wrong_cred}, prop, held
+    )
+    assert ok_bad_cred is False
+    assert "trusted_credential_ids" in msg_bad_cred
+
+    # Reject missing/empty symbol, side, quantity, or limit_price fail-closed!
+    proof_good_cred = _sign_cloud_webauthn(priv, base_rec, nonce="cred_n2")
+    proof_good_cred["credential_id"] = "cred_pinned_yubikey"
+    ok_full, _ = eng._verify_cloud_approval_record(
+        {**base_rec, "webauthn_proof": proof_good_cred}, prop, held
+    )
+    assert ok_full is True
+
+    for missing_field in ("symbol", "side", "quantity", "limit_price"):
+        tampered_empty = {**base_rec, missing_field: "", "webauthn_proof": _sign_cloud_webauthn(priv, base_rec, nonce=f"n_e_{missing_field}")}
+        tampered_missing = {k: v for k, v in base_rec.items() if k != missing_field}
+        tampered_missing["webauthn_proof"] = _sign_cloud_webauthn(priv, base_rec, nonce=f"n_m_{missing_field}")
+        ok_e, msg_e = eng._verify_cloud_approval_record(tampered_empty, prop, held)
+        ok_m, msg_m = eng._verify_cloud_approval_record(tampered_missing, prop, held)
+        assert ok_e is False and missing_field in msg_e
+        assert ok_m is False and missing_field in msg_m

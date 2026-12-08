@@ -407,9 +407,14 @@ def test_active_swing_under_threshold_executes_without_human_gate(tmp_path: Path
 
 
 def test_cancel_order_protects_stop_loss_by_default(tmp_path: Path) -> None:
+    from clearfills_desk.mcp_server import BROKER_TOOL_DEFINITIONS
+
+    cancel_def = next(t for t in BROKER_TOOL_DEFINITIONS if t["name"] == "cancel_order")
+    assert "force_cancel_stop" not in cancel_def["inputSchema"]["properties"]
+
     server, fake_ib = _make_live_server(tmp_path)
 
-    # Refuses to cancel protective stop 502 without force_cancel_stop=True
+    # Refuses to cancel protective stop 502
     blocked, b_err = _call_tool(server, "cancel_order", {"order_id": 502})
     assert b_err is True
     assert blocked["error"] == "SAFETY_GUARD_BLOCKED"
@@ -421,11 +426,11 @@ def test_cancel_order_protects_stop_loss_by_default(tmp_path: Path) -> None:
     assert ok["cancelled"] is True
     assert 501 in fake_ib.cancelled
 
-    # Allows cancelling stop 502 when explicitly forced
+    # LLM supplying force_cancel_stop=True MUST STILL BE BLOCKED (bypass closed)
     forced, f_err = _call_tool(server, "cancel_order", {"order_id": 502, "force_cancel_stop": True})
-    assert not f_err
-    assert forced["cancelled"] is True
-    assert forced["was_protective_stop"] is True
+    assert f_err is True
+    assert forced["error"] == "SAFETY_GUARD_BLOCKED"
+    assert 502 not in fake_ib.cancelled
 
 
 def test_tailnet_relay_validation_paper_and_live() -> None:
@@ -625,6 +630,54 @@ def test_execute_approved_order_fails_closed_when_not_approved_or_mismatched(tmp
 
 
 def test_execute_approved_order_succeeds_and_reports_receipt_when_approved(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from clearfills_desk.webauthn_verifier import canonical_order_digest
+
+    def _b64u(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    # 1. Fail closed in live mode when operator_passkey_spki_b64 is empty
+    def unpinned_transport(method: str, path: str, body: Any) -> Any:
+        if method == "POST" and path == "/api/v1/cloud/approvals":
+            return {"approval_id": "apr_unpinned", "status": "pending"}
+        if method == "GET" and path == "/api/v1/cloud/approvals":
+            return [{"approval_id": "apr_unpinned", "status": "approved", "symbol": "SGOV", "side": "BUY", "quantity": 1000}]
+        raise AssertionError(f"Unexpected cloud call: {method} {path}")
+
+    unpinned_server, unpinned_ib = _make_live_server_with_cloud(tmp_path / "unpinned_live", unpinned_transport)
+    proposal = {
+        "agent_id": "allocator-agent",
+        "venue": "ibkr",
+        "symbol": "SGOV",
+        "side": "BUY",
+        "order_type": "LIMIT",
+        "quantity": 1000,
+        "limit_price": 100.25,
+        "created_at": _FRIDAY_ET,
+    }
+    unpinned_preview, up_err = _call_tool(unpinned_server, "preview_order", {"proposal": proposal})
+    assert not up_err
+    unpinned_res, unpinned_err = _call_tool(
+        unpinned_server,
+        "execute_approved_order",
+        {"approval_id": "apr_unpinned", "attestation_id": unpinned_preview["attestation_id"]},
+    )
+    assert unpinned_err is True
+    assert unpinned_res["error"] == "APPROVAL_NOT_GRANTED"
+    assert unpinned_res["reason_code"] == "LIVE_PASSKEY_PIN_REQUIRED"
+    assert len(unpinned_ib.placed) == 0
+
+    # 2. Pinned live server + valid signed WebAuthn proof succeeds and reports receipt
+    priv = ec.generate_private_key(ec.SECP256R1())
+    spki_b64 = _b64u(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
     calls: list[tuple[str, str, Any]] = []
 
     def fake_transport(method: str, path: str, body: Any) -> Any:
@@ -636,32 +689,71 @@ def test_execute_approved_order_succeeds_and_reports_receipt_when_approved(tmp_p
                 "approval_url": "https://clearfills.com/approvals/apr_ok_42",
             }
         if method == "GET" and path == "/api/v1/cloud/approvals":
-            return {
-                "approvals": [
-                    {
-                        "approval_id": "apr_ok_42",
-                        "status": "approved",
-                        "symbol": "SGOV",
-                        "side": "BUY",
-                        "quantity": 1000,
-                    }
-                ]
+            rec: dict[str, Any] = {
+                "approval_id": "apr_ok_42",
+                "status": "approved",
+                "venue": "ibkr",
+                "symbol": "SGOV",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "quantity": 1000,
+                "limit_price": 100.25,
+                "webauthn_verified": True,
             }
+            order_hash = canonical_order_digest(rec)
+            nonce = "live_exec_nonce_001"
+            challenge = _b64u(hashlib.sha256(f"{nonce}:{order_hash}".encode("utf-8")).digest())
+            auth_data = hashlib.sha256(b"clearfills.com").digest() + bytes([0x05]) + (1).to_bytes(4, "big")
+            client_data = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": "https://clearfills.com"}).encode("utf-8")
+            sig = priv.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+            rec["webauthn_proof"] = {
+                "credential_id": "cred_live_1",
+                "challenge": challenge,
+                "challenge_nonce": nonce,
+                "approval_hash": order_hash,
+                "authenticator_data": _b64u(auth_data),
+                "client_data_json": _b64u(client_data),
+                "signature": _b64u(sig),
+            }
+            return {"approvals": [rec]}
         if method == "POST" and path == "/api/v1/cloud/approvals/apr_ok_42/executed":
             return {"approval_id": "apr_ok_42", "status": "executed"}
         raise AssertionError(f"Unexpected cloud call: {method} {path}")
 
-    server, fake_ib = _make_live_server_with_cloud(tmp_path, fake_transport)
-    proposal = {
-        "agent_id": "allocator-agent",
-        "venue": "ibkr",
-        "symbol": "SGOV",
-        "side": "BUY",
-        "order_type": "LIMIT",
-        "quantity": 1000,
-        "limit_price": 100.25,
-        "created_at": _FRIDAY_ET,
-    }
+    pinned_cfg = DeskConfig(
+        desk_id="live-desk-pinned",
+        desk_name="ClearFills Live Desk Pinned",
+        execution_mode="live",
+        human_confirm_above_usd=25_000.0,
+        operator_passkey_spki_b64=[spki_b64],
+        ibkr=IBKRConnectionConfig(
+            host="clearfills-ib-live.example.ts.net",
+            port=4001,
+            account_id="U0000001",
+            allow_live=True,
+            allow_tailnet_relay=True,
+        ),
+        risk=RiskPolicy(
+            max_risk_per_trade_pct=1.0,
+            max_total_heat_pct=12.0,
+            max_daily_loss_pct=2.0,
+            max_order_notional_usd=50_000.0,
+            require_stop_loss=True,
+            max_entries_per_session=4,
+            block_last_session_of_week=True,
+            sleeves=default_allocation_sleeves(),
+        ),
+    )
+    pinned_rt = DeskRuntime(pinned_cfg, state_dir=tmp_path / "pinned_desk")
+    fake_ib = _FakeIB(accounts=["U0000001"])
+    pinned_adapter = IBKRExecutionAdapter(pinned_rt, ib_client=fake_ib, env={"CLEARFILLS_ALLOW_LIVE": "1"})
+    server = BrokerMCPServer(
+        pinned_adapter,
+        cloud_api_key="cf_sk_test_cloud",
+        cloud_api_url="https://clearfills-api.fly.dev",
+        cloud_transport=fake_transport,
+    )
+
     preview, p_err = _call_tool(server, "preview_order", {"proposal": proposal})
     assert not p_err
     att_id = preview["attestation_id"]
@@ -686,6 +778,28 @@ def test_execute_approved_order_succeeds_and_reports_receipt_when_approved(tmp_p
     assert len(exec_calls) == 1
     assert exec_calls[0][2]["attestation_id"] == att_id
     assert exec_calls[0][2]["execution_receipt"]["symbol"] == "SGOV"
+
+    # 3. Exact boundary notional == human_confirm_above_usd ($25,000) holds (>=)
+    exact_prop = {
+        "agent_id": "allocator-agent",
+        "venue": "ibkr",
+        "symbol": "SGOV",
+        "side": "BUY",
+        "order_type": "LIMIT",
+        "quantity": 250,
+        "limit_price": 100.0,  # exactly $25,000 == threshold
+        "created_at": _FRIDAY_ET,
+    }
+    exact_prev, ep_err = _call_tool(server, "preview_order", {"proposal": exact_prop})
+    assert not ep_err
+    assert exact_prev["requires_human_confirmation"] is True
+    exact_exec, ee_err = _call_tool(
+        server,
+        "execute_attested_order",
+        {"proposal": exact_prop, "attestation_id": exact_prev["attestation_id"]},
+    )
+    assert ee_err is True
+    assert exact_exec["error"] == "HOLD_FOR_HUMAN_APPROVAL"
 
 
 def test_cloud_requests_carry_the_mcp_client_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

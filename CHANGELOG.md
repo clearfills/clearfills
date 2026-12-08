@@ -2,6 +2,31 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.6 (2026-12-08)
+
+### Security
+- **Fail-closed `cancel_order` inspection & `--inspect` classification (`clearfills.proxy`):**
+  - `MCPProxyEngine._handle_cancel_tool` now fails closed (`CANCEL_INSPECTION_UNAVAILABLE`) when the upstream server provides neither an `order_lookup` nor an `orders` list tool, preventing uninspected order cancellations.
+  - Added configurable `order_id_arg` resolution in `UpstreamMCPAdapter.order_lookup_id_arg` / `ConfigMCPAdapter` (supporting custom schemas such as `id` or `orderId`).
+  - `generate_starter_adapter_yaml` (`clearfills proxy --inspect`) now classifies `get_order` / `get_order_by_id` into `read_tools.order_lookup` (auto-detecting `order_id_arg`) and `get_orders` / `list_orders` into `read_tools.orders` (never `passthrough`), and places `get_buying_power` / `get_margin` / extra read tools into `read_tools.passthrough` instead of `read_tools.account` or leaving them unmapped.
+- **Closed three adapter & MCP tool bypasses:**
+  - Rejected payloads specifying both `qty`/`quantity` and `notional` (`AMBIGUOUS_ORDER_SIZE`) in both `AlpacaMCPAdapter` and `ConfigMCPAdapter`.
+  - Fixed `ConfigMCPAdapter` so raw `arguments` (`type`, `order_type`, `orderType`, `ord_type`) are always inspected even when `order_type` is omitted from YAML `spec`, rejecting `{"type": "market", ...}` as `MARKET_ORDER_FORBIDDEN` instead of silently normalizing to `LIMIT`.
+  - Fixed numeric `0` falsiness bugs on nested `stop_price` / `target_price` (and account/position numeric fields) in `ConfigMCPAdapter` with explicit `is None` checks.
+  - Removed the LLM-controlled `force_cancel_stop` boolean from `clearfills_desk.mcp_server`'s `cancel_order` tool schema and handler so protective stop-losses can never be cancelled by an agent flag; failed closed in `execute_approved_order` when `execution_mode == "live"` without pinned `operator_passkey_spki_b64` (`LIVE_PASSKEY_PIN_REQUIRED`); aligned threshold checks to `>=` consistently across `clearfills_desk` and `clearfills.proxy`.
+- **Fixed `proxy --cloud` quota accounting, credential IDs, and approval verification:**
+  - `MCPProxyEngine` now evaluates proposals without mutating daily cumulative notional or 60-second order rate counters (`record_approval=False`) while holding an order, recording quota only when the order is actually dispatched upstream (eliminating self-vetoes and rejected/timed-out quota pollution).
+  - `load_proxy_policy` now reads `trusted_credential_ids` from `.clearfills.yaml` / `clearfills.desk/v1` and passes it into `verify_webauthn_assertion`.
+  - `_verify_cloud_approval_record` now requires non-empty `symbol`, `side`, `quantity`, and matching `limit_price` fail-closed.
+
+### Fixed
+- **`compile-policy` (`clearfills_firewall.policy_compiler`, `policy.py`, `policy_bounds.py`):**
+  - Replaced the `$0.01` allowlist workaround with first-class `RiskPolicy.allowed_symbols` (`SYMBOL_NOT_ALLOWED`), preventing sub-cent orders on unlisted symbols from bypassing allowlists.
+  - Added parsing for `max $25k notional` and negative drawdown syntax such as `-2% daily drawdown` / `-2% daily loss`.
+  - Added shell-expansion warnings (e.g., `at ,500`, `at k`) and documented single quotes in `clearfills compile-policy --help`.
+- **`clearfills mcp --cloud` (`clearfills_firewall.mcp_server`, `clearfills.cli`):**
+  - Added `create_mandate` (all 17 Cloud tools exposed cleanly), sent `evaluate_mandates` `entity` / `queue_approvals` as URL query params, accepted both flat and nested `propose_trade` arguments, and required an explicit `--cloud` flag (no silent env-var mode flip when `CLEARFILLS_API_KEY` is set).
+
 ## 0.9.5 (2026-12-08)
 
 ### Security

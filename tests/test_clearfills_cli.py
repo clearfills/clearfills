@@ -17,7 +17,7 @@ from clearfills.cli import main as cli_main
 
 
 def test_top_level_exports_and_version() -> None:
-    assert clearfills.__version__ == "0.9.5"
+    assert clearfills.__version__ == "0.9.6"
     assert FirewallService is not None
     assert TradeProposal is not None
     assert PortfolioSnapshot is not None
@@ -29,7 +29,7 @@ def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:
         cli_main(["--version"])
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
-    assert "clearfills 0.9.5" in captured.out
+    assert "clearfills 0.9.6" in captured.out
 
 
 def test_cli_init_paper_and_live_and_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -89,7 +89,7 @@ def test_cli_doctor_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
     rc = cli_main(["doctor", "--config", str(cfg), "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["version"] == "0.9.5"
+    assert payload["version"] == "0.9.6"
     assert payload["ok"] is True
     names = [c["name"] for c in payload["checks"]]
     assert names == [
@@ -356,3 +356,45 @@ def test_cli_link_desk_verify_cloud_pins_passkey_spkis_and_fallback(
     out2 = json.loads(capsys.readouterr().out)
     assert out2["passkey_count"] == 1
     assert DeskConfig.from_yaml(cfg_2).operator_passkey_spki_b64 == [spki_fallback]
+
+
+def test_cli_compile_policy_help_and_mcp_cloud_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import clearfills_firewall.mcp_server as fw_mcp
+
+    # 1. compile-policy --help documents single quotes
+    with pytest.raises(SystemExit) as exc_help:
+        cli_main(["compile-policy", "--help"])
+    assert exc_help.value.code == 0
+    help_out = capsys.readouterr().out
+    assert "SINGLE QUOTES" in help_out
+    assert "clearfills compile-policy '" in help_out
+
+    # 2. clearfills compile-policy prints shell-expansion warning when missing digits
+    rc_warn = cli_main(["compile-policy", "cap orders at ,500, limit orders only"])
+    assert rc_warn == 0
+    warn_out = capsys.readouterr().out
+    assert "Warnings:" in warn_out
+    assert "single quotes" in warn_out
+
+    # 3. clearfills mcp stays local when CLEARFILLS_API_KEY is set without --cloud; forwards --cloud only when passed
+    seen: list[tuple[list[str], bool]] = []
+
+    def _fake_run_stdio(service, **kwargs):
+        seen.append((list(__import__("sys").argv), kwargs.get("cloud_client") is not None))
+
+    monkeypatch.setattr(fw_mcp, "run_stdio_server", _fake_run_stdio)
+    monkeypatch.setenv("CLEARFILLS_API_KEY", "cf_sk_env_local_stay")
+    monkeypatch.setenv("CLEARFILLS_DATA_DIR", str(tmp_path / "mcp_data"))
+
+    assert cli_main(["mcp"]) == 0
+    assert seen[-1][1] is False
+
+    assert cli_main(["mcp", "--cloud"]) == 0
+    assert seen[-1][1] is True
+    assert "--cloud" in seen[-1][0]
+
+    assert cli_main(["mcp", "--ibkr", "--cloud"]) == 2

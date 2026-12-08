@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
@@ -96,6 +97,57 @@ def _as_tool_list(raw: Any) -> list[str]:
     return []
 
 
+def _parse_order_lookup_spec(raw: Any) -> tuple[list[str], dict[str, str]]:
+    """Parse `read_tools.order_lookup` in string, list, or dict form into (tools, {tool: id_arg})."""
+    tools: list[str] = []
+    id_args: dict[str, str] = {}
+
+    def _add_tool(tool_name: Any, arg_name: Any = None) -> None:
+        if not isinstance(tool_name, str) or not tool_name.strip():
+            return
+        cleaned = tool_name.strip().lower()
+        if cleaned not in tools:
+            tools.append(cleaned)
+        if isinstance(arg_name, str) and arg_name.strip():
+            id_args[cleaned] = arg_name.strip()
+
+    if isinstance(raw, str):
+        _add_tool(raw)
+    elif isinstance(raw, list):
+        for item in raw:
+            if isinstance(item, str):
+                _add_tool(item)
+            elif isinstance(item, dict):
+                if isinstance(item.get("tool") or item.get("name"), str):
+                    _add_tool(
+                        item.get("tool") or item.get("name"),
+                        item.get("order_id_arg") or item.get("id_arg") or item.get("arg"),
+                    )
+                else:
+                    for k, v in item.items():
+                        if isinstance(v, dict):
+                            _add_tool(k, v.get("order_id_arg") or v.get("id_arg") or v.get("arg"))
+                        elif isinstance(v, str):
+                            _add_tool(k, v)
+                        else:
+                            _add_tool(k)
+    elif isinstance(raw, dict):
+        if isinstance(raw.get("tool") or raw.get("name"), str):
+            _add_tool(
+                raw.get("tool") or raw.get("name"),
+                raw.get("order_id_arg") or raw.get("id_arg") or raw.get("arg"),
+            )
+        else:
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    _add_tool(k, v.get("order_id_arg") or v.get("id_arg") or v.get("arg"))
+                elif isinstance(v, str):
+                    _add_tool(k, v)
+                else:
+                    _add_tool(k)
+    return tools, id_args
+
+
 class ConfigMCPAdapter(UpstreamMCPAdapter):
     """Declarative YAML adapter mapping arbitrary upstream broker MCP tools to ClearFills models."""
 
@@ -162,13 +214,32 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         self._blocked_tools: set[str] = {
             t.lower() for t in _as_tool_list(config.get("blocked_tools"))
         }
-        self._order_lookup_tools: list[str] = [
-            t.lower()
-            for t in _as_tool_list(
-                (raw_reads.get("order_lookup") if isinstance(raw_reads, dict) else None)
-                or config.get("order_lookup_tool")
-            )
-        ]
+        raw_lookup = (
+            raw_reads.get("order_lookup") if isinstance(raw_reads, dict) else None
+        )
+        if raw_lookup is None:
+            raw_lookup = config.get("order_lookup_tool")
+        lookup_tools, lookup_id_args = _parse_order_lookup_spec(raw_lookup)
+        self._order_lookup_tools: list[str] = lookup_tools
+        self._order_lookup_id_args: dict[str, str] = lookup_id_args
+        self._default_lookup_id_arg: Optional[str] = None
+
+        for source_mapping in (config, raw_reads if isinstance(raw_reads, dict) else {}):
+            for key in ("order_lookup_id_arg", "order_id_arg"):
+                val = source_mapping.get(key)
+                if isinstance(val, str) and val.strip():
+                    self._default_lookup_id_arg = val.strip()
+                elif isinstance(val, dict):
+                    for t_k, arg_v in val.items():
+                        if isinstance(t_k, str) and t_k.strip() and isinstance(arg_v, str) and arg_v.strip():
+                            self._order_lookup_id_args[t_k.strip().lower()] = arg_v.strip()
+
+        for cfg in self._cancel_tools.values():
+            if isinstance(cfg, dict):
+                l_arg = cfg.get("lookup_order_id_arg")
+                if isinstance(l_arg, str) and l_arg.strip() and self._default_lookup_id_arg is None:
+                    self._default_lookup_id_arg = l_arg.strip()
+
         self._orders_list_tools: list[str] = [
             t.lower()
             for t in _as_tool_list(
@@ -238,6 +309,14 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 return by_lower[candidate]
         return None
 
+    def order_lookup_id_arg(self, lookup_tool: str) -> str:
+        cleaned = (lookup_tool or "").strip().lower()
+        if cleaned in self._order_lookup_id_args:
+            return self._order_lookup_id_args[cleaned]
+        if self._default_lookup_id_arg:
+            return self._default_lookup_id_arg
+        return "order_id"
+
     def extract_cancel_order_id(self, tool_name: str, arguments: dict[str, Any]) -> Optional[str]:
         cfg = self._cancel_tools.get((tool_name or "").strip().lower(), {})
         if isinstance(cfg, dict) and cfg.get("order_id"):
@@ -254,19 +333,36 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         payload = extract_mcp_payload(lookup_result)
         target: Optional[dict[str, Any]] = None
         items_seen = False
+
+        def _item_matches(item: dict[str, Any]) -> bool:
+            for key in ("id", "order_id", "orderId", "client_order_id"):
+                val = item.get(key)
+                if val is not None and str(val).strip() == order_id:
+                    return True
+            return False
+
         if isinstance(payload, dict):
+            if isinstance(payload.get("order"), dict):
+                payload = payload["order"]
             if isinstance(payload.get("orders"), list):
                 items_seen = True
                 for item in payload["orders"]:
-                    if isinstance(item, dict) and str(item.get("id") or item.get("order_id") or "") == order_id:
+                    if isinstance(item, dict) and _item_matches(item):
                         target = item
                         break
-            elif "id" in payload or "order_id" in payload or "status" in payload or "type" in payload or "order_type" in payload:
+            elif (
+                "id" in payload
+                or "order_id" in payload
+                or "orderId" in payload
+                or "status" in payload
+                or "type" in payload
+                or "order_type" in payload
+            ):
                 target = payload
         elif isinstance(payload, list):
             items_seen = True
             for item in payload:
-                if isinstance(item, dict) and str(item.get("id") or item.get("order_id") or "") == order_id:
+                if isinstance(item, dict) and _item_matches(item):
                     target = item
                     break
 
@@ -314,16 +410,25 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
 
         defaults = spec.get("defaults") if isinstance(spec.get("defaults"), dict) else {}
 
-        def _arg(canonical: str, *aliases: str) -> Any:
+        def _arg_mapped(canonical: str, *aliases: str) -> Any:
             for name in (canonical, *aliases):
                 if name in spec and spec[name] is not None:
                     val = _lookup_field(arguments, spec[name])
                     if val is not None and val != "":
                         return val
+            return None
+
+        def _arg_default(canonical: str, *aliases: str) -> Any:
             for name in (canonical, *aliases):
                 if name in defaults and defaults[name] is not None and defaults[name] != "":
                     return defaults[name]
             return None
+
+        def _arg(canonical: str, *aliases: str) -> Any:
+            val = _arg_mapped(canonical, *aliases)
+            if val is not None and val != "":
+                return val
+            return _arg_default(canonical, *aliases)
 
         raw_symbol = _arg("symbol")
         if not isinstance(raw_symbol, str) or not raw_symbol.strip():
@@ -365,31 +470,65 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                     side=side.value,
                 )
 
-        raw_type = _arg("order_type", "type")
-        if raw_type is None or str(raw_type).strip() == "":
-            order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
-        else:
-            type_map_cfg = spec.get("order_type_map") if isinstance(spec.get("order_type_map"), dict) else {}
-            custom_types = {str(k).strip().lower(): str(v).strip().lower() for k, v in type_map_cfg.items()}
-            type_norm = custom_types.get(str(raw_type).strip().lower(), str(raw_type).strip().lower())
-            type_map = {
-                "market": OrderType.MARKET,
-                "mkt": OrderType.MARKET,
-                "limit": OrderType.LIMIT,
-                "lmt": OrderType.LIMIT,
-                "stop": OrderType.STOP,
-                "stp": OrderType.STOP,
-                "stop_limit": OrderType.STOP_LIMIT,
-                "stp_lmt": OrderType.STOP_LIMIT,
-            }
+        type_map_cfg = spec.get("order_type_map") if isinstance(spec.get("order_type_map"), dict) else {}
+        custom_types = {str(k).strip().lower(): str(v).strip().lower() for k, v in type_map_cfg.items()}
+        type_map = {
+            "market": OrderType.MARKET,
+            "mkt": OrderType.MARKET,
+            "limit": OrderType.LIMIT,
+            "lmt": OrderType.LIMIT,
+            "stop": OrderType.STOP,
+            "stp": OrderType.STOP,
+            "stop_limit": OrderType.STOP_LIMIT,
+            "stp_lmt": OrderType.STOP_LIMIT,
+        }
+
+        def _parse_order_type_val(raw_val: Any) -> OrderType:
+            type_norm = custom_types.get(str(raw_val).strip().lower(), str(raw_val).strip().lower())
             if type_norm not in type_map:
                 raise OrderNormalizationError(
                     "UNSUPPORTED_ORDER_TYPE",
-                    f"Unsupported or unbounded order type {raw_type!r}.",
+                    f"Unsupported or unbounded order type {raw_val!r}.",
                     symbol=symbol,
                     side=side.value,
                 )
-            order_type = type_map[type_norm]
+            return type_map[type_norm]
+
+        mapped_raw_type = _arg_mapped("order_type", "type")
+        raw_arg_types: list[tuple[str, Any]] = []
+        for raw_key in ("order_type", "type", "orderType", "ord_type"):
+            candidate_val = arguments.get(raw_key)
+            if candidate_val is not None and str(candidate_val).strip() != "":
+                raw_arg_types.append((raw_key, candidate_val))
+
+        parsed_types: list[OrderType] = []
+        if mapped_raw_type is not None and str(mapped_raw_type).strip() != "":
+            parsed_types.append(_parse_order_type_val(mapped_raw_type))
+        for _rk, rv in raw_arg_types:
+            parsed_types.append(_parse_order_type_val(rv))
+
+        if parsed_types:
+            if len(set(parsed_types)) > 1:
+                if any(t in (OrderType.MARKET, OrderType.STOP) for t in parsed_types):
+                    raise OrderNormalizationError(
+                        "MARKET_ORDER_FORBIDDEN",
+                        "Conflicting order_type fields attempt to smuggle a MARKET/STOP order.",
+                        symbol=symbol,
+                        side=side.value,
+                    )
+                raise OrderNormalizationError(
+                    "UNSUPPORTED_ORDER_TYPE",
+                    "Conflicting order_type fields in order payload.",
+                    symbol=symbol,
+                    side=side.value,
+                )
+            order_type = parsed_types[0]
+        else:
+            default_raw_type = _arg_default("order_type", "type")
+            if default_raw_type is not None and str(default_raw_type).strip() != "":
+                order_type = _parse_order_type_val(default_raw_type)
+            else:
+                order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
 
         # Reject fake limit_price on MARKET / STOP orders
         if order_type in (OrderType.MARKET, OrderType.STOP) and limit_price is not None:
@@ -404,7 +543,10 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         stop_price: Optional[float] = None
         if raw_stop is not None:
             if isinstance(raw_stop, dict):
-                raw_stop = raw_stop.get("stop_price") or raw_stop.get("limit_price")
+                stop_val = raw_stop.get("stop_price")
+                if stop_val is None or stop_val == "":
+                    stop_val = raw_stop.get("limit_price")
+                raw_stop = stop_val
             if raw_stop is not None and raw_stop != "":
                 stop_price = _parse_finite_float(raw_stop, field_name="stop_price", symbol=symbol, side=side.value) * price_scale
                 if stop_price <= 0:
@@ -419,7 +561,10 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         target_price: Optional[float] = None
         if raw_target is not None:
             if isinstance(raw_target, dict):
-                raw_target = raw_target.get("limit_price") or raw_target.get("price")
+                target_val = raw_target.get("limit_price")
+                if target_val is None or target_val == "":
+                    target_val = raw_target.get("price")
+                raw_target = target_val
             if raw_target is not None and raw_target != "":
                 target_price = _parse_finite_float(raw_target, field_name="target_price", symbol=symbol, side=side.value) * price_scale
                 if target_price <= 0:
@@ -430,9 +575,29 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                         side=side.value,
                     )
 
+        mapped_qty = _arg_mapped("qty", "quantity")
+        mapped_notional = _arg_mapped("notional")
+        raw_qty_alias = arguments.get("qty")
+        if raw_qty_alias is None or raw_qty_alias == "":
+            raw_qty_alias = arguments.get("quantity")
+        raw_notional_alias = arguments.get("notional")
+        has_explicit_qty = (mapped_qty is not None and mapped_qty != "") or (
+            raw_qty_alias is not None and raw_qty_alias != ""
+        )
+        has_explicit_notional = (mapped_notional is not None and mapped_notional != "") or (
+            raw_notional_alias is not None and raw_notional_alias != ""
+        )
+        if has_explicit_qty and has_explicit_notional:
+            raise OrderNormalizationError(
+                "AMBIGUOUS_ORDER_SIZE",
+                "Order tool arguments specify both quantity ('qty'/'quantity') and 'notional'; specify only one.",
+                symbol=symbol,
+                side=side.value,
+            )
+
         raw_qty = _arg("qty", "quantity")
         raw_notional = _arg("notional")
-        if raw_qty is not None:
+        if raw_qty is not None and raw_qty != "":
             quantity = _parse_finite_float(raw_qty, field_name="quantity", symbol=symbol, side=side.value)
             if quantity <= 0:
                 raise OrderNormalizationError(
@@ -567,7 +732,10 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         cash_usd = max(0.0, raw_cash)
 
         last_equity = _optional_float(payload.get("last_equity"))
-        daily_pnl_usd = _optional_float(payload.get("daily_pnl_usd") or payload.get("daily_pnl"))
+        raw_daily_pnl = payload.get("daily_pnl_usd")
+        if raw_daily_pnl is None:
+            raw_daily_pnl = payload.get("daily_pnl")
+        daily_pnl_usd = _optional_float(raw_daily_pnl)
         day_start_equity_usd: Optional[float] = None
         day_start_session = None
         if last_equity is not None and last_equity > 0:
@@ -656,7 +824,14 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 avg_px = cur_px
             if cur_px is None or avg_px is None or cur_px <= 0 or avg_px <= 0:
                 continue
-            unrealized = _optional_float(item.get("unrealized_pl") or item.get("unrealized_pnl") or item.get("unrealized_pnl_usd")) or 0.0
+            raw_unrealized = item.get("unrealized_pl")
+            if raw_unrealized is None:
+                raw_unrealized = item.get("unrealized_pnl")
+            if raw_unrealized is None:
+                raw_unrealized = item.get("unrealized_pnl_usd")
+            unrealized = _optional_float(raw_unrealized)
+            if unrealized is None:
+                unrealized = 0.0
             stop_px = _optional_float(item.get("stop_price"))
             vtype = _coerce_venue_type(item.get("asset_class"), self.default_venue_type) if item.get("asset_class") else self.default_venue_type
             positions.append(
@@ -683,9 +858,67 @@ def generate_starter_adapter_yaml(
     order_mappings: dict[str, dict[str, str]] = {}
     account_reads: list[str] = []
     positions_reads: list[str] = []
+    order_lookup_reads: list[str] = []
+    orders_list_reads: list[str] = []
     passthrough_reads: list[str] = []
     cancel_tools: list[str] = []
     unmapped_tools: list[str] = []
+    lookup_prop_maps: dict[str, dict[str, str]] = {}
+
+    _orders_list_names = frozenset(
+        {
+            "get_orders",
+            "list_orders",
+            "fetch_orders",
+            "read_orders",
+            "show_orders",
+            "get_open_orders",
+            "list_open_orders",
+        }
+    )
+    _order_lookup_names = frozenset(
+        {
+            "get_order",
+            "get_order_by_id",
+            "fetch_order",
+            "fetch_order_by_id",
+            "lookup_order",
+            "read_order",
+            "show_order",
+            "describe_order",
+            "get_order_status",
+        }
+    )
+    _non_snapshot_account_tokens = (
+        "buying_power",
+        "margin",
+        "funds",
+        "history",
+        "activit",
+        "config",
+        "preference",
+        "statement",
+        "announcement",
+        "fee",
+        "dividend",
+        "orderbook",
+        "order_book",
+    )
+    _mutation_tokens = (
+        "place_",
+        "submit_",
+        "create_",
+        "modify_",
+        "replace_",
+        "cancel",
+        "withdraw",
+        "transfer",
+        "deposit",
+        "delete",
+        "close_",
+        "exercise_",
+        "execute_",
+    )
 
     for tool in tools:
         if not isinstance(tool, dict):
@@ -706,11 +939,32 @@ def generate_starter_adapter_yaml(
             cancel_tools.append(name)
             continue
 
-        is_read_prefix = low.startswith(("get_", "list_", "fetch_", "read_", "show_", "search_", "lookup_", "describe_"))
+        is_read_prefix = low.startswith(
+            ("get_", "list_", "fetch_", "read_", "show_", "search_", "lookup_", "describe_", "query_")
+        ) and not any(mtok in low for mtok in _mutation_tokens)
         if is_read_prefix:
-            if any(tok in low for tok in ("position", "holding")):
+            if (
+                low in _orders_list_names
+                or (("_orders" in low or low.endswith("orders")) and not any(x in low for x in ("orderbook", "order_book", "history")))
+            ):
+                orders_list_reads.append(name)
+            elif (
+                low in _order_lookup_names
+                or (
+                    re.search(r"(?:^|_)order(?:$|_by_id$|_status$)", low) is not None
+                    and "orderbook" not in low
+                    and "order_book" not in low
+                    and "history" not in low
+                )
+            ):
+                order_lookup_reads.append(name)
+                lookup_prop_maps[name] = prop_names
+            elif any(tok in low for tok in ("position", "holding")) and "history" not in low:
                 positions_reads.append(name)
-            elif any(tok in low for tok in ("account", "balance", "portfolio", "cash", "buying_power", "margin", "funds")):
+            elif (
+                not any(tok in low for tok in _non_snapshot_account_tokens)
+                and any(tok in low for tok in ("account", "balance", "portfolio", "cash"))
+            ):
                 account_reads.append(name)
             else:
                 passthrough_reads.append(name)
@@ -762,6 +1016,24 @@ def generate_starter_adapter_yaml(
                 venue_guess = known
                 break
 
+    account_reads.sort(
+        key=lambda n: 0 if ("account" in n.lower() or "balance" in n.lower()) else 1
+    )
+    order_lookup_reads.sort(
+        key=lambda n: 0 if n.lower() in {"get_order_by_id", "get_order"} else 1
+    )
+    orders_list_reads.sort(
+        key=lambda n: 0 if n.lower() in {"get_orders", "list_orders"} else 1
+    )
+
+    detected_order_id_arg: Optional[str] = None
+    if order_lookup_reads:
+        first_lookup_props = lookup_prop_maps.get(order_lookup_reads[0], {})
+        for cand in ("order_id", "id", "orderid", "client_order_id"):
+            if cand in first_lookup_props:
+                detected_order_id_arg = first_lookup_props[cand]
+                break
+
     doc: dict[str, Any] = {
         "venue": venue_guess,
         "tools": order_mappings,
@@ -771,11 +1043,19 @@ def generate_starter_adapter_yaml(
         read_section["account"] = account_reads[0] if len(account_reads) == 1 else account_reads
     if positions_reads:
         read_section["positions"] = positions_reads[0] if len(positions_reads) == 1 else positions_reads
-    extra_reads = [*account_reads[1:], *positions_reads[1:], *passthrough_reads] if len(account_reads) > 1 or len(positions_reads) > 1 else passthrough_reads
-    if passthrough_reads and not (len(account_reads) > 1 or len(positions_reads) > 1):
-        read_section["passthrough"] = passthrough_reads
-    elif extra_reads:
-        read_section["passthrough"] = list(dict.fromkeys([*passthrough_reads]))
+    if order_lookup_reads:
+        read_section["order_lookup"] = order_lookup_reads[0] if len(order_lookup_reads) == 1 else order_lookup_reads
+        if detected_order_id_arg and detected_order_id_arg != "order_id":
+            read_section["order_id_arg"] = detected_order_id_arg
+    if orders_list_reads:
+        read_section["orders"] = orders_list_reads[0] if len(orders_list_reads) == 1 else orders_list_reads
+
+    reserved_classified = set(account_reads) | set(positions_reads) | set(order_lookup_reads) | set(orders_list_reads)
+    clean_passthrough = [
+        t for t in dict.fromkeys(passthrough_reads) if t not in reserved_classified
+    ]
+    if clean_passthrough:
+        read_section["passthrough"] = clean_passthrough
     if read_section:
         doc["read_tools"] = read_section
     if cancel_tools:

@@ -57,6 +57,13 @@ def test_booleans_lists_and_cutoffs() -> None:
         assert f"risk.{field}:" in probs
 
 
+def test_allowed_symbols_subset_tighten_only() -> None:
+    assert loosened_fields(_dump(allowed_symbols=[]), _dump(allowed_symbols=["AAPL", "MSFT"])) == []
+    assert loosened_fields(_dump(allowed_symbols=["AAPL", "MSFT"]), _dump(allowed_symbols=["AAPL"])) == []
+    assert loosened_fields(_dump(allowed_symbols=["AAPL"]), _dump(allowed_symbols=["AAPL", "MSFT"]))
+    assert loosened_fields(_dump(allowed_symbols=["AAPL"]), _dump(allowed_symbols=[]))
+
+
 def test_fixed_and_neutral_fields() -> None:
     assert loosened_fields(_dump(market_calendar="NYSE"), _dump(market_calendar="WEEKDAYS"))
     assert loosened_fields(_dump(policy_version="a"), _dump(policy_version="b")) == []

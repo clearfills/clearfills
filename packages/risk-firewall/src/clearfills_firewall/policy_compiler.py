@@ -519,7 +519,7 @@ def _run_compiled_policy_self_test(
                 )
             )
 
-        # 8. Allowlist enforcement test
+        # 8. Allowlist enforcement test (including sub-$0.01 tiny order anti-bypass check)
         if "allowed_symbols" in extracted_fields and allowed_symbols:
             unlisted_sym = "ZZZZ"
             prop_unlisted = TradeProposal(
@@ -533,14 +533,28 @@ def _run_compiled_policy_self_test(
                 stop_price=48.0,
             )
             dec_unlisted = svc.propose(prop_unlisted, base_portfolio)
-            ok_unlisted = (not dec_unlisted.approved) and (
-                "MAX_ORDER_NOTIONAL_EXCEEDED" in dec_unlisted.reason_codes
+            prop_tiny = TradeProposal(
+                agent_id="policy-selftest",
+                venue="ibkr",
+                symbol=unlisted_sym,
+                side=Side.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=0.05,
+                limit_price=0.10,
+                stop_price=0.05,
+            )
+            dec_tiny = svc.propose(prop_tiny, base_portfolio)
+            ok_unlisted = (
+                (not dec_unlisted.approved)
+                and ("SYMBOL_NOT_ALLOWED" in dec_unlisted.reason_codes)
+                and (not dec_tiny.approved)
+                and ("SYMBOL_NOT_ALLOWED" in dec_tiny.reason_codes)
             )
             checks.append(
                 SelfTestCheck(
                     rule="allowed_symbols",
                     passed=ok_unlisted,
-                    expected="VETO(MAX_ORDER_NOTIONAL_EXCEEDED)",
+                    expected="VETO(SYMBOL_NOT_ALLOWED)",
                     actual=f"{dec_unlisted.status.value}({','.join(dec_unlisted.reason_codes)})",
                     reason_codes=dec_unlisted.reason_codes,
                 )
@@ -692,6 +706,21 @@ def compile_natural_language_policy(
     allowed_symbols: list[str] = []
     blocked_symbols: list[str] = []
 
+    if (
+        re.search(r"(?:^|\s),[0-9]{3}\b", source)
+        or re.search(r"\b(?:at|of|over|above|exceeding|under|below|to|is|max(?:imum)?)\s+[kmbKMB]\b", source)
+        or re.search(r"\b(?:at|of|over|above|exceeding|under|below|to|is|max(?:imum)?)\s+0(?:\d+[kmbKMB]?|[kmbKMB])\b", source)
+        or re.search(
+            r"\b(?:capped\s+at|cap\s+orders?\s+at|touch\s*id\s+(?:above|over)|notional\s+(?:of|at)|orders?\s+over)\s*(?:[,;.]|$)",
+            source,
+            flags=re.IGNORECASE,
+        )
+    ):
+        warnings.append(
+            "Input appears to have been shell-expanded (e.g. missing digits in 'at ,500' or 'at k' because double quotes expanded $25k / $2,500). "
+            "Wrap your rules in single quotes: clearfills compile-policy '...'"
+        )
+
     # Optional reference NAV for percentage-of-portfolio order caps
     reference_nav_usd = 100_000.0
     nav_match = re.search(
@@ -705,17 +734,18 @@ def compile_natural_language_policy(
             reference_nav_usd = parsed_nav
 
     # 1. Max order size in USD
-    order_usd_match = re.search(
-        r"(?:cap\s+orders?\s+at|max(?:imum)?\s+order(?:\s+size|\s+notional)?(?:\s+of|\s+at)?|no\s+order\s+(?:over|above|exceeding)|orders?\s+capped\s+at|max(?:imum)?\s+notional(?:\s+of|\s+at)?|limit\s+orders?\s+to)\s*\$(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])?",
-        source,
-        flags=re.IGNORECASE,
-    )
-    if not order_usd_match:
-        order_usd_match = re.search(
-            r"(?:cap\s+orders?\s+at|max(?:imum)?\s+order(?:\s+size|\s+notional)?(?:\s+of|\s+at)?|no\s+order\s+(?:over|above|exceeding)|orders?\s+capped\s+at)\s*(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])\b",
-            source,
-            flags=re.IGNORECASE,
-        )
+    order_usd_match = None
+    for pat in (
+        r"(?:cap\s+orders?\s+at|max(?:imum)?\s+(?:single[- ]?)?order(?:\s+size|\s+notional)?(?:\s+(?:of|at))?|no\s+order\s+(?:over|above|exceeding)|orders?\s+capped\s+at|max(?:imum)?\s+notional(?:\s+(?:of|at))?|limit\s+orders?\s+to)\s*\$(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])?",
+        r"max(?:imum)?\s+\$(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])?\s+(?:single[- ]?)?(?:order(?:\s+size|\s+notional)?|notional|per\s+order)",
+        r"(?:cap\s+orders?\s+at|max(?:imum)?\s+(?:single[- ]?)?order(?:\s+size|\s+notional)?(?:\s+(?:of|at))?|no\s+order\s+(?:over|above|exceeding)|orders?\s+capped\s+at|max(?:imum)?\s+notional(?:\s+(?:of|at))?)\s*(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])\b",
+        r"max(?:imum)?\s+(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])\s+(?:single[- ]?)?(?:order(?:\s+size|\s+notional)?|notional|per\s+order)\b",
+        r"\$(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])?\s+max(?:imum)?\s+(?:order(?:\s+size|\s+notional)?|notional|per\s+order)",
+        r"max(?:imum)?\s+\$(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])?(?!\s*(?:portfolio|account|nav|equity|heat|exposure|drawdown|loss|risk))",
+    ):
+        order_usd_match = re.search(pat, source, flags=re.IGNORECASE)
+        if order_usd_match:
+            break
     if order_usd_match:
         cap_usd = _parse_usd_amount(order_usd_match.group(1), order_usd_match.group(2))
         if cap_usd > 0:
@@ -777,12 +807,18 @@ def compile_natural_language_policy(
 
     # 3. Daily loss shutoff (%)
     daily_loss_match = re.search(
-        r"(?:stop\s+trading\s+if\s+down|halt(?:\s+trading)?\s+if\s+(?:down|daily\s+loss\s+(?:hits|exceeds))|shut\s*off\s+if\s+down|daily\s+(?:drawdown|loss(?:\s+limit|\s+cap)?)(?:\s+of|\s+at)?|max(?:imum)?\s+daily\s+(?:loss|drawdown)(?:\s+of|\s+at)?)\s*(\d+(?:\.\d+)?)\s*%(?:\s+(?:today|on\s+the\s+day|daily))?",
+        r"(?:stop\s+trading\s+if\s+down|halt(?:\s+trading)?\s+if\s+(?:down|daily\s+loss\s+(?:hits|exceeds))|shut\s*off\s+if\s+down|daily\s+(?:drawdown|loss(?:\s+limit|\s+cap|\s+kill[- ]?switch)?)(?:\s+(?:of|at))?|max(?:imum)?\s+daily\s+(?:loss|drawdown)(?:\s+(?:limit|cap|kill[- ]?switch))?(?:\s+(?:of|at))?)\s*[-−]?\s*(\d+(?:\.\d+)?)\s*%(?:\s+(?:today|on\s+the\s+day|daily))?",
         source,
         flags=re.IGNORECASE,
     )
+    if not daily_loss_match:
+        daily_loss_match = re.search(
+            r"[-−]?\s*(\d+(?:\.\d+)?)\s*%\s+(?:max(?:imum)?\s+)?daily\s+(?:drawdown|loss)(?:\s+(?:limit|cap|kill[- ]?switch))?",
+            source,
+            flags=re.IGNORECASE,
+        )
     if daily_loss_match:
-        pct = float(daily_loss_match.group(1))
+        pct = abs(float(daily_loss_match.group(1)))
         if 0.0 < pct <= 100.0:
             policy_kwargs["max_daily_loss_pct"] = pct
             extracted_fields.add("max_daily_loss_pct")
@@ -1083,7 +1119,7 @@ def compile_natural_language_policy(
     # Effective single-order cap before allowlist sleeve encoding
     effective_order_cap_usd = float(policy_kwargs.get("max_order_notional_usd", 50_000.0))
 
-    # Encode symbol allowlist into RiskPolicy sleeves + default floor so evaluate_proposal enforces it
+    # Enforce symbol allowlist explicitly via RiskPolicy.allowed_symbols (no $0.01 floor hack)
     if allowed_symbols:
         all_stop_exempt = all(s in _STOP_EXEMPT_ETFS for s in allowed_symbols)
         explicit_stop_rule = "require_stop_loss" in extracted_fields
@@ -1092,6 +1128,7 @@ def compile_natural_language_policy(
             if explicit_stop_rule
             else (False if all_stop_exempt else None)
         )
+        policy_kwargs["allowed_symbols"] = list(allowed_symbols)
         policy_kwargs["sleeves"] = {
             "allowlist": SleevePolicy(
                 symbols=list(allowed_symbols),
@@ -1099,11 +1136,6 @@ def compile_natural_language_policy(
                 require_stop_loss=sleeve_require_stop,
             )
         }
-        # Default sleeve notional floor blocks any ticker outside the allowlist
-        policy_kwargs["max_order_notional_usd"] = 0.01
-        warnings.append(
-            f"Allowlist enforced via 'allowlist' sleeve ({', '.join(allowed_symbols)}) with ${effective_order_cap_usd:,.2f} cap and $0.01 default notional floor for unlisted symbols."
-        )
 
     if not extracted:
         warnings.append(

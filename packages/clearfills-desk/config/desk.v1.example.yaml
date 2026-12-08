@@ -28,6 +28,7 @@ risk:
   max_snapshot_age_seconds: 30.0
   allowed_venues:
   - ibkr
+  allowed_symbols: []
   blocked_symbols: []
   allow_shorting: false
   allow_market_orders: false

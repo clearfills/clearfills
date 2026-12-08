@@ -149,12 +149,11 @@ BROKER_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "cancel_order",
-        "description": "Cancel an open IBKR order by order_id. Refuses to cancel protective stop-loss orders unless force_cancel_stop=true.",
+        "description": "Cancel an open IBKR order by order_id. Never cancels protective stop-loss orders.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "order_id": {"type": "integer"},
-                "force_cancel_stop": {"type": "boolean", "default": False},
             },
             "required": ["order_id"],
         },
@@ -667,14 +666,17 @@ class BrokerMCPServer:
                         is_error=True,
                     )
 
-                if notional_usd >= threshold:
+                multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
+                proposal_notional = proposal.limit_price * proposal.quantity * multiplier
+                effective_notional = max(float(notional_usd), proposal_notional)
+                if effective_notional >= threshold:
                     assertion = extract_webauthn_assertion(arguments)
                     if assertion is None:
                         return _tool_result(
                             {
                                 "error": "HOLD_FOR_HUMAN_APPROVAL",
                                 "detail": (
-                                    f"Order notional ${notional_usd:,.2f} meets/exceeds human_confirm_above_usd "
+                                    f"Order notional ${effective_notional:,.2f} meets/exceeds human_confirm_above_usd "
                                     f"(${threshold:,.2f}). LLM-supplied human_confirmed booleans are rejected; "
                                     "complete out-of-band Touch ID approval via ApprovalWorker (`clearfills watch`) "
                                     "or `execute_approved_order` (or supply a verified passkey assertion)."
@@ -857,7 +859,25 @@ class BrokerMCPServer:
                         is_error=True,
                     )
 
-                if getattr(self.runtime.config, "operator_passkey_spki_b64", []):
+                pinned_spkis = list(getattr(self.runtime.config, "operator_passkey_spki_b64", []) or [])
+                is_live_mode = (
+                    self._execution_mode == "live"
+                    or str(getattr(self.runtime.config, "execution_mode", "")).strip().lower() == "live"
+                )
+                if is_live_mode and not pinned_spkis:
+                    return _tool_result(
+                        {
+                            "error": "APPROVAL_NOT_GRANTED",
+                            "reason_code": "LIVE_PASSKEY_PIN_REQUIRED",
+                            "detail": (
+                                "Live execution requires locally pinned operator_passkey_spki_b64; "
+                                "run `clearfills link-desk --verify-cloud` to pin passkey public keys."
+                            ),
+                            "approval_id": approval_id,
+                        },
+                        is_error=True,
+                    )
+                if pinned_spkis:
                     verified_ok, verify_detail = self._verify_webauthn_record(approval_record)
                     if not verified_ok:
                         return _tool_result(
@@ -902,12 +922,7 @@ class BrokerMCPServer:
                 order_id = arguments.get("order_id")
                 if order_id is None:
                     return _tool_result({"error": "VALIDATION_ERROR", "detail": "order_id is required"}, is_error=True)
-                return _tool_result(
-                    self._require_adapter().cancel_order(
-                        int(order_id),
-                        force_cancel_stop=bool(arguments.get("force_cancel_stop", False)),
-                    )
-                )
+                return _tool_result(self._require_adapter().cancel_order(int(order_id)))
 
             if tool_name == "get_kill_switch_status":
                 return _tool_result(self.runtime.firewall.kill_switch.status().model_dump(mode="json"))

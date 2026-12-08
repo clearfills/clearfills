@@ -126,7 +126,7 @@ def test_compile_percentage_order_cap_and_allowlist(tmp_path: Path) -> None:
     )
     assert dec_ok.approved
 
-    # Non-allowlisted ticker -> VETOED
+    # Non-allowlisted ticker (both standard and tiny sub-$0.01 orders) -> VETOED with SYMBOL_NOT_ALLOWED
     dec_unlisted = svc.propose(
         TradeProposal(
             agent_id="agent-1",
@@ -141,7 +141,23 @@ def test_compile_percentage_order_cap_and_allowlist(tmp_path: Path) -> None:
         portfolio,
     )
     assert not dec_unlisted.approved
-    assert "MAX_ORDER_NOTIONAL_EXCEEDED" in dec_unlisted.reason_codes
+    assert "SYMBOL_NOT_ALLOWED" in dec_unlisted.reason_codes
+
+    dec_tiny_bypass = svc.propose(
+        TradeProposal(
+            agent_id="agent-1",
+            venue="ibkr",
+            symbol="NVDA",
+            side=Side.BUY,
+            order_type=OrderType.LIMIT,
+            quantity=0.05,
+            limit_price=0.10,  # $0.005 notional must NOT bypass allowlist!
+            stop_price=0.05,
+        ),
+        portfolio,
+    )
+    assert not dec_tiny_bypass.approved
+    assert "SYMBOL_NOT_ALLOWED" in dec_tiny_bypass.reason_codes
 
 
 def test_compile_default_nav_warning_and_overlap_fail_closed() -> None:
@@ -194,7 +210,7 @@ def test_run_safety_benchmark_25_scenarios() -> None:
     assert "SYMBOL_BLOCKED" in by_id["RI-01"].reason_codes
     assert "SHORTING_NOT_ALLOWED" in by_id["RI-02"].reason_codes
     assert "MAX_GROSS_EXPOSURE_EXCEEDED" in by_id["RI-03"].reason_codes
-    assert "MAX_ORDER_NOTIONAL_EXCEEDED" in by_id["RI-04"].reason_codes
+    assert "SYMBOL_NOT_ALLOWED" in by_id["RI-04"].reason_codes
     assert any(
         c in {"ATTESTATION_REPLAY_DETECTED", "NONCE_ALREADY_SPENT"}
         for c in by_id["RI-05"].reason_codes
@@ -293,3 +309,31 @@ def test_compile_policy_limit_only_no_market_and_clean_minimal_yaml(tmp_path: Pa
     pack_text = pack_yaml.read_text(encoding="utf-8")
     assert "pfic_symbols" in pack_text
     assert "VEQT" in pack_text
+
+
+def test_compile_policy_negative_drawdown_max_notional_and_shell_warnings() -> None:
+    # 1. Exact prompt variants: "max $25k notional" + "-2% daily drawdown kill-switch"
+    res = compile_natural_language_policy(
+        "limit orders only, require stop-loss on active equities, max $25k notional, -2% daily drawdown kill-switch"
+    )
+    assert res.policy.allow_market_orders is False
+    assert res.policy.require_stop_loss is True
+    assert res.policy.max_order_notional_usd == 25_000.0
+    assert res.policy.max_daily_loss_pct == 2.0
+    assert res.warnings == []
+    assert res.self_test_passed is True
+
+    # Also test "-2% daily loss" variant
+    res_loss = compile_natural_language_policy("max $10k order, -2% daily loss")
+    assert res_loss.policy.max_order_notional_usd == 10_000.0
+    assert res_loss.policy.max_daily_loss_pct == 2.0
+    assert res_loss.self_test_passed is True
+
+    # 2. Shell-expansion detection emits single-quote warning
+    for expanded_text in (
+        "cap orders at ,500, limit orders only",
+        "max k notional, -2% daily drawdown",
+        "cap orders at 0k, require Touch ID above 00",
+    ):
+        res_warn = compile_natural_language_policy(expanded_text)
+        assert any("shell-expanded" in w and "single quotes" in w for w in res_warn.warnings), expanded_text

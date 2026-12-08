@@ -519,6 +519,14 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
             raw_qty = first_leg.get("quantity") if first_leg.get("quantity") is not None else first_leg.get("qty")
         raw_notional = arguments.get("notional")
 
+        if (raw_qty is not None and raw_qty != "") and (raw_notional is not None and raw_notional != ""):
+            raise OrderNormalizationError(
+                "AMBIGUOUS_ORDER_SIZE",
+                "Order tool arguments specify both quantity ('qty'/'quantity') and 'notional'; specify only one.",
+                symbol=symbol,
+                side=side.value,
+            )
+
         if raw_qty is not None and raw_qty != "":
             quantity = _parse_finite_float(raw_qty, field_name="quantity", symbol=symbol, side=side.value)
             if quantity <= 0:
