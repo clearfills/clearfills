@@ -2,7 +2,7 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "com.clearfills/clearfills",
   "title": "ClearFills",
-  "description": "Deterministic pre-trade risk firewall and portfolio MCP server for AI agents (IBKR, Alpaca).",
+  "description": "Deterministic pre-trade risk firewall and passkey clearing MCP server for AI trading agents (IBKR, Alpaca).",
   "version": "0.9.3",
   "websiteUrl": "https://clearfills.com",
   "repository": {

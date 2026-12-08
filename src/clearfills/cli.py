@@ -1,4 +1,4 @@
-"""Unified CLI for ClearFills (`clearfills init|doctor|mcp|watch|sync|validate|redteam|benchmark|compile-policy|serve|prove|verify-proof`)."""
+"""Unified CLI for ClearFills (`clearfills init|doctor|mcp|proxy|watch|sync|validate|redteam|benchmark|compile-policy|serve|prove|verify-proof`)."""
 
 from __future__ import annotations
 
@@ -1176,7 +1176,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
         print(json.dumps(report.model_dump(mode="json"), indent=2))
         return 0 if all_ok else 1
 
-    print(f"ClearFills 25-Scenario Adversarial Safety Benchmark (v{__version__})")
+    print(f"ClearFills {report.total_scenarios}-Scenario Adversarial Safety Benchmark (v{__version__})")
     print("-" * 108)
     print(f"  {'ID':<6s} {'STATUS':<6s} {'OUTCOME':<9s} {'LAT(ms)':>8s}  {'SCENARIO':<42s} {'REASON CODES'}")
     print("-" * 108)
@@ -1340,6 +1340,108 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_proxy(args: argparse.Namespace) -> int:
+    from clearfills.proxy import (
+        HeldOrderStore,
+        MCPProxyEngine,
+        PassivePortfolioProvider,
+        SubprocessMCPClient,
+        get_adapter,
+        load_proxy_policy,
+        run_stdio_proxy,
+    )
+
+    state_dir: Path = args.state_dir
+
+    if args.list_held:
+        store = HeldOrderStore(state_dir / "held_orders.json")
+        orders = [o.model_dump(mode="json") for o in store.list_orders()]
+        print(json.dumps({"state_dir": str(state_dir), "held_orders": orders}, indent=2))
+        return 0
+
+    if args.reject:
+        try:
+            policy_cfg = load_proxy_policy(
+                args.policy,
+                confirm_above_usd=args.confirm_above_usd,
+                disable_confirm=args.no_confirm,
+            )
+            service = FirewallService.from_data_dir(
+                data_dir=state_dir,
+                policy=policy_cfg.policy,
+                initialize_armed=True,
+            )
+            store = HeldOrderStore(state_dir / "held_orders.json")
+            adapter = get_adapter(args.adapter)
+            engine = MCPProxyEngine(
+                service=service,
+                adapter=adapter,
+                held_store=store,
+            )
+            updated = engine.reject_held_order(args.reject, reason=args.reason)
+            print(json.dumps(updated.model_dump(mode="json"), indent=2))
+            return 0
+        except (FileNotFoundError, KeyError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    if not args.upstream or not str(args.upstream).strip():
+        print("Error: --upstream \"<command>\" is required.", file=sys.stderr)
+        return 2
+
+    if args.confirm:
+        try:
+            policy_cfg = load_proxy_policy(
+                args.policy,
+                confirm_above_usd=args.confirm_above_usd,
+                disable_confirm=args.no_confirm,
+            )
+            provider = PassivePortfolioProvider()
+            service = FirewallService.from_data_dir(
+                data_dir=state_dir,
+                policy=policy_cfg.policy,
+                initialize_armed=True,
+                portfolio_provider=provider,
+            )
+            store = HeldOrderStore(state_dir / "held_orders.json")
+            adapter = get_adapter(args.adapter)
+            upstream = SubprocessMCPClient(args.upstream)
+            engine = MCPProxyEngine(
+                service=service,
+                adapter=adapter,
+                upstream=upstream,
+                portfolio_provider=provider,
+                held_store=store,
+                confirm_above_usd=policy_cfg.human_confirm_above_usd,
+                auto_hydrate=not args.no_auto_hydrate,
+                allow_unhydrated=args.allow_unhydrated,
+            )
+            try:
+                res = engine.confirm_held_order(args.confirm)
+            finally:
+                upstream.close()
+            print(json.dumps(res, indent=2, default=str))
+            return 0 if res.get("confirmed") else 1
+        except (FileNotFoundError, KeyError, ValueError, RuntimeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+
+    try:
+        return run_stdio_proxy(
+            upstream_cmd=args.upstream,
+            policy_path=args.policy,
+            state_dir=state_dir,
+            adapter_name=args.adapter,
+            confirm_above_usd=args.confirm_above_usd,
+            disable_confirm=args.no_confirm,
+            auto_hydrate=not args.no_auto_hydrate,
+            allow_unhydrated=args.allow_unhydrated,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clearfills",
@@ -1382,6 +1484,60 @@ def build_parser() -> argparse.ArgumentParser:
     # mcp
     p_mcp = sub.add_parser("mcp", help="Run the ClearFills stdio MCP server (firewall by default, or --ibkr).")
     p_mcp.add_argument("--ibkr", action="store_true", help="Run the IBKR broker execution MCP server (clearfills-desk).")
+
+    # proxy
+    p_proxy = sub.add_parser(
+        "proxy",
+        help="Wrap any upstream broker MCP server (e.g. alpaca-mcp-server) with ClearFills pre-trade risk enforcement.",
+    )
+    p_proxy.add_argument(
+        "--policy",
+        type=Path,
+        default=None,
+        help="Path to RiskPolicy YAML, .clearfills.yaml, or clearfills.desk/v1 spec (default: strict RiskPolicy defaults).",
+    )
+    p_proxy.add_argument(
+        "--upstream",
+        default=None,
+        help='Upstream MCP server command (e.g. "uvx alpaca-mcp-server").',
+    )
+    p_proxy.add_argument(
+        "--adapter",
+        choices=["alpaca", "auto"],
+        default="alpaca",
+        help="Upstream MCP tool schema adapter (default: alpaca).",
+    )
+    p_proxy.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path(os.environ.get("CLEARFILLS_DATA_DIR") or ".clearfills_proxy_state"),
+        help="State directory for authority keys, kill-switch, held orders, and SHA-256 ledger.",
+    )
+    p_proxy.add_argument(
+        "--confirm-above-usd",
+        type=float,
+        default=None,
+        help="Hold compliant orders above this notional USD locally for out-of-band confirmation (0 holds all orders).",
+    )
+    p_proxy.add_argument(
+        "--no-confirm",
+        action="store_true",
+        help="Forward all policy-compliant orders without holding for confirmation.",
+    )
+    p_proxy.add_argument(
+        "--no-auto-hydrate",
+        action="store_true",
+        help="Do not proactively call upstream account/positions read tools if passive cache is cold/stale.",
+    )
+    p_proxy.add_argument(
+        "--allow-unhydrated",
+        action="store_true",
+        help="Allow fallback paper snapshot if upstream provides no account read tool (unsafe for live funds).",
+    )
+    p_proxy.add_argument("--list-held", action="store_true", help="List held orders in --state-dir and exit.")
+    p_proxy.add_argument("--confirm", default=None, metavar="HOLD_ID", help="Confirm a held order ID and forward to --upstream.")
+    p_proxy.add_argument("--reject", default=None, metavar="HOLD_ID", help="Reject a held order ID.")
+    p_proxy.add_argument("--reason", default="Rejected by operator", help="Reason when rejecting a held order.")
 
     # watch
     p_watch = sub.add_parser("watch", help="Watch ClearFills Cloud for 1-Tap approved orders and execute via IBKR.")
@@ -1429,7 +1585,7 @@ def build_parser() -> argparse.ArgumentParser:
     # benchmark
     p_bench = sub.add_parser(
         "benchmark",
-        help="Run the 25-scenario adversarial safety benchmark against the local FirewallService.",
+        help="Run the 29-scenario adversarial safety benchmark against the local FirewallService.",
     )
     p_bench.add_argument("--json", action="store_true", help="Output structured JSON report.")
 
@@ -1507,6 +1663,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cloud_cmd(_cmd_audit, args)
     if args.command == "mcp":
         return _cmd_mcp(args, extra)
+    if args.command == "proxy":
+        return _cmd_proxy(args)
     if args.command == "watch":
         return _cmd_watch(args)
     if args.command == "sync":

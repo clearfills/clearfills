@@ -1,4 +1,4 @@
-"""Safe execution wrapper for TauricResearch/TradingAgents using clearfills-firewall.
+"""Safe execution wrapper for TauricResearch/TradingAgents using clearfills.
 
 Demonstrates how to gate TradingAgents debate output behind a deterministic
 pre-trade risk firewall before any order reaches Interactive Brokers (IBKR)
@@ -13,7 +13,7 @@ or Alpaca:
    (`dispatch_check`) to block replay attacks and order tampering.
 
 Run locally (zero broker credentials or network calls required):
-    pip install clearfills-firewall
+    pip install clearfills
     python examples/tradingagents_safe_execution.py
 """
 

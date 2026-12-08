@@ -3,7 +3,8 @@
 ClearFills exposes two MCP modes so your AI agents can read portfolio state, evaluate standing mandates, and propose risk-checked trades without ever touching your broker passwords:
 
 1. **Hosted Remote MCP (zero install):** `https://clearfills-api.fly.dev/mcp`
-2. **Local Python MCP (`clearfills-firewall`):** `uvx --from clearfills-firewall clearfills-firewall-mcp`
+2. **Local Python MCP (`clearfills`):** `uvx clearfills mcp`
+3. **Public Zero-Auth Red-Team MCP ($1M Paper Desk):** `https://clearfills-api.fly.dev/mcp/challenge`
 
 Get an API key (`cf_sk_...`) anytime from [clearfills.com/console/rules](https://clearfills.com/console/rules) under **API Keys**, or use OAuth 2.1 directly in Claude.ai.
 
@@ -37,14 +38,20 @@ claude mcp add --transport http clearfills https://clearfills-api.fly.dev/mcp \
 ### Option B: Local Offline Firewall MCP (Zero Network)
 
 ```bash
-claude mcp add clearfills -- uvx --from clearfills-firewall clearfills-firewall-mcp
+claude mcp add clearfills -- uvx clearfills mcp
 ```
 
 ### Option C: Cloud Trading OS over stdio
 
 ```bash
 CLEARFILLS_API_KEY="cf_sk_your_api_key" \
-  claude mcp add clearfills -- uvx --from clearfills-firewall clearfills-firewall-mcp --cloud
+  claude mcp add clearfills -- uvx clearfills mcp --cloud
+```
+
+### Option D: Public Red-Team Challenge MCP (Zero Auth)
+
+```bash
+claude mcp add clearfills-redteam --transport http https://clearfills-api.fly.dev/mcp/challenge
 ```
 
 ---
@@ -76,7 +83,7 @@ Add to `.cursor/mcp.json` (project-level) or `~/.cursor/mcp.json` (global):
   "mcpServers": {
     "clearfills": {
       "command": "uvx",
-      "args": ["--from", "clearfills-firewall", "clearfills-firewall-mcp"]
+      "args": ["clearfills", "mcp"]
     }
   }
 }
@@ -101,7 +108,7 @@ http_headers = { Authorization = "Bearer cf_sk_your_api_key" }
 ```toml
 [mcp_servers.clearfills]
 command = "uvx"
-args = ["--from", "clearfills-firewall", "clearfills-firewall-mcp"]
+args = ["clearfills", "mcp"]
 ```
 
 ---
