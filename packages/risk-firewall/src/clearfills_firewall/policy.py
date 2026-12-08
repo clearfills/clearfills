@@ -6,7 +6,7 @@ import threading
 from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Literal, Mapping, Optional
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -34,6 +34,7 @@ from .models import (
     utc_now,
 )
 from .providers import PortfolioProvider
+from .rule_ast import ClearFillsRule, evaluate_rule_ast
 
 
 class SleevePolicy(BaseModel):
@@ -269,6 +270,10 @@ class RiskPolicy(BaseModel):
     recent_loss_sale_symbols: list[str] = Field(default_factory=list)
     wash_sale_restricted_symbols: list[str] = Field(default_factory=list)
     insider_blackout_windows: list[dict[str, str]] = Field(default_factory=list)
+    composable_rules: list[ClearFillsRule] = Field(
+        default_factory=list,
+        description="Zero-eval composable clearfills.rule/v1 AST rules evaluated deterministically per trade.",
+    )
 
     @field_validator("market_calendar", mode="before")
     @classmethod
@@ -396,6 +401,7 @@ def evaluate_proposal(
     recent_order_count_1m: int = 0,
     monitor_heartbeat: Optional[MonitorHeartbeat] = None,
     monitor_heartbeat_error: Optional[str] = None,
+    rule_context: Optional[Mapping[str, Any]] = None,
     now: Optional[datetime] = None,
 ) -> RiskDecision:
     """Deterministically evaluate a trade proposal against policy, portfolio, and kill switch.
@@ -1078,6 +1084,32 @@ def evaluate_proposal(
                     f"Projected prediction-market exposure {projected_pm_pct:.2f}% exceeds max_prediction_market_exposure_pct {policy.max_prediction_market_exposure_pct:.2f}%",
                 )
 
+    # 14. Zero-eval composable rule ASTs (clearfills.rule/v1)
+    if policy.composable_rules:
+        try:
+            rule_hits = evaluate_rule_ast(
+                policy.composable_rules,
+                proposal,
+                portfolio,
+                context=rule_context,
+            )
+        except Exception as exc:  # noqa: BLE001 - fail closed on rule AST evaluation error
+            add_veto("COMPOSABLE_RULE_ERROR", f"Composable rule evaluation failed (fail closed): {exc}")
+        else:
+            if rule_hits:
+                metrics["composable_rule_hits"] = [h.model_dump(mode="json") for h in rule_hits]
+                hold_codes: list[str] = []
+                for hit in rule_hits:
+                    label = hit.description or hit.reason_code
+                    if hit.action == "HOLD_FOR_APPROVAL":
+                        hold_codes.append(hit.reason_code)
+                        add_veto(hit.reason_code, f"[HOLD_FOR_APPROVAL][rule:{hit.rule_id}] {label}")
+                    else:
+                        add_veto(hit.reason_code, f"[rule:{hit.rule_id}] {label}")
+                if hold_codes:
+                    metrics["hold_for_approval"] = True
+                    metrics["hold_for_approval_reason_codes"] = hold_codes
+
     approved = len(reason_codes) == 0
     return RiskDecision(
         proposal_id=proposal.proposal_id,
@@ -1233,6 +1265,7 @@ class RiskFirewall:
         now: Optional[datetime] = None,
         record_approval: bool = True,
         force_server_clock: bool = False,
+        rule_context: Optional[Mapping[str, Any]] = None,
     ) -> RiskDecision:
         """Evaluate a proposal enforcing trusted clock, trusted portfolio provider, concentration, daily notional, and rate caps."""
         eval_now = (now or self.now()).astimezone(timezone.utc)
@@ -1278,6 +1311,7 @@ class RiskFirewall:
             recent_order_count_1m=recent_count,
             monitor_heartbeat=hb,
             monitor_heartbeat_error=hb_err,
+            rule_context=rule_context,
             now=eval_now,
         )
         decision.metrics.update(meta)

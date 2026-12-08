@@ -171,7 +171,7 @@ def run_proxy_demo(
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "clearfills-demo-agent", "version": "0.9.7"}},
+                "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "clearfills-demo-agent", "version": "0.9.8"}},
             }
         )
         engine.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})

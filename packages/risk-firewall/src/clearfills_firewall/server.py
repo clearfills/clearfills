@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Optional
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -238,6 +238,7 @@ class FirewallService:
         principal: Optional[dict[str, Any]] = None,
         audit_metadata: Optional[dict[str, Any]] = None,
         record_approval: bool = True,
+        rule_context: Optional[Mapping[str, Any]] = None,
     ) -> RiskDecision:
         """Evaluate proposal, issue Ed25519 attestation if approved, and append to audit ledger.
 
@@ -300,6 +301,7 @@ class FirewallService:
             now=eval_now,
             record_approval=False,
             force_server_clock=False,
+            rule_context=rule_context,
         )
 
         # Evaluate extensible declarative rules and Python custom guards (fail closed on error)

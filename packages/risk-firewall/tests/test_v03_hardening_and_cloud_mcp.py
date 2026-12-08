@@ -102,8 +102,11 @@ def test_cloud_mcp_approvals_mandates_and_track_record_tools() -> None:
         "create_mandate",
         "evaluate_mandates",
         "get_track_record",
+        "get_clearfills_schemas",
+        "validate_and_prove_policy",
+        "validate_adapter_spec",
     }.issubset(names)
-    assert len(names) == 17
+    assert len(names) == 20
 
     def _call(tool_name: str, arguments: dict | None = None) -> dict:
         resp = handle_jsonrpc_request(

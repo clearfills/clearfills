@@ -83,6 +83,7 @@ risk:
   recent_loss_sale_symbols: []
   wash_sale_restricted_symbols: []
   insider_blackout_windows: []
+  composable_rules: []
 ceilings:
   max_risk_per_trade_pct: 1.0
   max_daily_loss_pct: 2.0

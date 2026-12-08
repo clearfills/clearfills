@@ -223,7 +223,14 @@ def test_mcp_jsonrpc_stdio_server(tmp_path: Path) -> None:
     list_resp = handle_jsonrpc_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, service)
     assert list_resp is not None
     tool_names = {t["name"] for t in list_resp["result"]["tools"]}
-    assert tool_names == {"propose_trade", "get_kill_switch_status", "verify_audit_chain"}
+    assert tool_names == {
+        "propose_trade",
+        "get_kill_switch_status",
+        "verify_audit_chain",
+        "get_clearfills_schemas",
+        "validate_and_prove_policy",
+        "validate_adapter_spec",
+    }
 
     # Full stdio loop test
     requests = [
@@ -259,3 +266,109 @@ def test_mcp_jsonrpc_stdio_server(tmp_path: Path) -> None:
     audit_payload = json.loads(responses[2]["result"]["content"][0]["text"])
     assert audit_payload["valid"] is True
     assert audit_payload["entry_count"] == 1
+
+
+def test_parse_side_rejects_negated_and_contradictory_prose() -> None:
+    from clearfills_firewall.adapters import _parse_side
+
+    # Valid actions continue to work
+    assert _parse_side("BUY") == Side.BUY
+    assert _parse_side("FINAL TRANSACTION PROPOSAL: **BUY**") == Side.BUY
+    assert _parse_side("bullish") == Side.BUY
+    assert _parse_side("SELL") == Side.SELL
+    assert _parse_side("FINAL TRANSACTION PROPOSAL: **SELL**") == Side.SELL
+    assert _parse_side("short") == Side.SELL
+
+    # Contradictory / negated prose MUST fail closed with ValueError
+    for bad in (
+        "DO NOT BUY, SELL NOW",
+        "SELL, DO NOT BUY",
+        "BUY OR SELL",
+        "LONG OR SHORT",
+        "DO NOT BUY",
+        "DON'T BUY",
+        "NEVER SELL",
+        "NOT SHORT",
+        "AVOID BUYING",
+        "HOLD; DO NOT BUY",
+        "HOLD for the short term",
+        "HOLD",
+        "",
+    ):
+        with pytest.raises(ValueError):
+            _parse_side(bad)
+
+
+def test_mcp_agent_native_schema_prover_and_adapter_tools(tmp_path: Path) -> None:
+    service = FirewallService.from_data_dir(tmp_path, initialize_armed=True)
+
+    # 1. get_clearfills_schemas
+    r_schema = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 100,
+            "method": "tools/call",
+            "params": {"name": "get_clearfills_schemas", "arguments": {"target": "all"}},
+        },
+        service,
+    )
+    assert r_schema is not None and not r_schema["result"]["isError"]
+    schemas = json.loads(r_schema["result"]["content"][0]["text"])
+    assert set(schemas.keys()) == {"policy", "adapter", "rule"}
+    assert schemas["policy"].get("additionalProperties") is False
+    assert schemas["adapter"].get("additionalProperties") is False
+    assert schemas["rule"].get("additionalProperties") is False
+
+    # 2. validate_and_prove_policy
+    r_prove = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 101,
+            "method": "tools/call",
+            "params": {
+                "name": "validate_and_prove_policy",
+                "arguments": {
+                    "policy": {"max_order_notional_usd": 25_000.0, "blocked_symbols": ["TQQQ"]},
+                },
+            },
+        },
+        service,
+    )
+    assert r_prove is not None and not r_prove["result"]["isError"]
+    proof = json.loads(r_prove["result"]["content"][0]["text"])
+    assert proof["valid"] is True
+    assert proof["loosened_fields"] == []
+    assert proof["adversarial_checks_passed"] == proof["adversarial_checks_total"] > 0
+
+    # 3. validate_adapter_spec
+    r_adp = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 102,
+            "method": "tools/call",
+            "params": {
+                "name": "validate_adapter_spec",
+                "arguments": {
+                    "adapter": {
+                        "venue": "custom_broker",
+                        "tools": {
+                            "place_order": {
+                                "symbol": "ticker",
+                                "side": "action",
+                                "qty": "count",
+                                "limit_price": "price",
+                                "stop_price": "stop",
+                                "order_type": "type",
+                            }
+                        },
+                        "read_tools": {"account": "get_acct", "positions": "get_pos"},
+                    }
+                },
+            },
+        },
+        service,
+    )
+    assert r_adp is not None and not r_adp["result"]["isError"]
+    adp_proof = json.loads(r_adp["result"]["content"][0]["text"])
+    assert adp_proof["valid"] is True
+    assert adp_proof["adversarial_checks_passed"] == adp_proof["adversarial_checks_total"] >= 5

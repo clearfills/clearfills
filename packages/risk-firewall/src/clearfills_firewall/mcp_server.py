@@ -4,6 +4,9 @@ Local mode (default, zero network calls):
 - `propose_trade`
 - `get_kill_switch_status`
 - `verify_audit_chain`
+- `get_clearfills_schemas`
+- `validate_and_prove_policy`
+- `validate_adapter_spec`
 
 Cloud Trading OS mode (when `--cloud` is passed and `CLEARFILLS_API_KEY=cf_sk_...` is set):
 - All 3 firewall tools routed to `https://clearfills-api.fly.dev/api/v1/cloud/*`
@@ -90,6 +93,69 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "type": "object",
             "properties": {},
             "additionalProperties": False,
+        },
+    },
+    {
+        "name": "get_clearfills_schemas",
+        "description": (
+            "Return strict JSON Schemas (extra='forbid') for ClearFills RiskPolicy ('policy'), "
+            "BrokerAdapterSpec ('adapter'), ClearFillsRule AST ('rule'), or 'all'."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": ["all", "policy", "adapter", "rule"],
+                    "default": "all",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "validate_and_prove_policy",
+        "description": (
+            "Strictly validate a RiskPolicy YAML or JSON object, compute a monotone tighten-only "
+            "diff against an optional baseline policy (or RiskPolicy defaults), and run the "
+            "deterministic adversarial prover (market orders, fat-finger notional, missing stops, "
+            "blocked symbols, shorting, composable rules)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "policy": {
+                    "description": "RiskPolicy YAML string or JSON object.",
+                },
+                "baseline_policy": {
+                    "description": "Optional baseline RiskPolicy YAML string or JSON object for tighten-only diff.",
+                },
+            },
+            "required": ["policy"],
+            "additionalProperties": True,
+        },
+    },
+    {
+        "name": "validate_adapter_spec",
+        "description": (
+            "Strictly validate a BrokerAdapterSpec YAML or JSON object and execute deterministic "
+            "dry-run adversarial checks (market order smuggling, dual qty+notional smuggling, "
+            "unknown tool default-deny, missing stop-loss)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "adapter": {
+                    "description": "BrokerAdapterSpec YAML string or JSON object.",
+                },
+                "sample_tool_calls": {
+                    "type": "array",
+                    "items": {"type": "object"},
+                    "description": "Optional sample upstream MCP tool calls to dry-run.",
+                },
+            },
+            "required": ["adapter"],
+            "additionalProperties": True,
         },
     },
 ]
@@ -424,11 +490,64 @@ def _extract_propose_trade_payload(arguments: dict[str, Any]) -> tuple[Any, Any]
     return flat, raw_portfolio
 
 
+def _handle_schema_tool_call(
+    tool_name: str,
+    arguments: dict[str, Any],
+) -> Optional[dict[str, Any]]:
+    """Handle deterministic agent-native schema, policy prover, and adapter verification tools."""
+    if tool_name not in {"get_clearfills_schemas", "validate_and_prove_policy", "validate_adapter_spec"}:
+        return None
+    try:
+        from clearfills.schema_tools import (
+            get_clearfills_schemas,
+            validate_adapter_spec,
+            validate_and_prove_policy,
+        )
+    except ImportError as exc:
+        return _tool_result(
+            {"error": "SCHEMA_TOOLS_UNAVAILABLE", "detail": f"clearfills.schema_tools not installed: {exc}"},
+            is_error=True,
+        )
+
+    if tool_name == "get_clearfills_schemas":
+        target = str(arguments.get("target") or "all")
+        try:
+            return _tool_result(get_clearfills_schemas(target=target))
+        except ValueError as exc:
+            return _tool_result({"error": "INVALID_TARGET", "detail": str(exc)}, is_error=True)
+
+    if tool_name == "validate_and_prove_policy":
+        raw_policy = (
+            arguments["policy"]
+            if "policy" in arguments
+            else arguments.get("policy_yaml_or_dict")
+        )
+        if raw_policy is None:
+            return _tool_result({"error": "VALIDATION_ERROR", "detail": "Missing required argument 'policy'."}, is_error=True)
+        baseline = arguments.get("baseline_policy")
+        return _tool_result(validate_and_prove_policy(raw_policy, baseline_policy=baseline))
+
+    raw_adapter = (
+        arguments["adapter"]
+        if "adapter" in arguments
+        else arguments.get("adapter_yaml_or_dict")
+    )
+    if raw_adapter is None:
+        return _tool_result({"error": "VALIDATION_ERROR", "detail": "Missing required argument 'adapter'."}, is_error=True)
+    sample_calls = arguments.get("sample_tool_calls")
+    if sample_calls is not None and not isinstance(sample_calls, list):
+        return _tool_result({"error": "VALIDATION_ERROR", "detail": "'sample_tool_calls' must be a list."}, is_error=True)
+    return _tool_result(validate_adapter_spec(raw_adapter, sample_tool_calls=sample_calls))
+
+
 def _handle_cloud_tool_call(
     tool_name: str,
     arguments: dict[str, Any],
     cloud: CloudMCPClient,
 ) -> dict[str, Any]:
+    schema_resp = _handle_schema_tool_call(tool_name, arguments)
+    if schema_resp is not None:
+        return schema_resp
     try:
         if tool_name == "propose_trade":
             raw_proposal, raw_portfolio = _extract_propose_trade_payload(arguments)
@@ -598,6 +717,11 @@ def handle_jsonrpc_request(
         if tool_name == "verify_audit_chain":
             res = service.verify_audit()
             return _jsonrpc_result(req_id, _tool_result(res.model_dump(mode="json")))
+
+        if isinstance(tool_name, str):
+            schema_resp = _handle_schema_tool_call(tool_name, arguments)
+            if schema_resp is not None:
+                return _jsonrpc_result(req_id, schema_resp)
 
         return _jsonrpc_error(req_id, -32602, f"Unknown tool: {tool_name}")
 

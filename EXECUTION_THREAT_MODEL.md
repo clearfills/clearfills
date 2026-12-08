@@ -1,6 +1,6 @@
 # ClearFills Execution Threat Model
 
-> **Audit Status:** `v0.9.7 Public Beta - Paper-First Recommended; no third-party security audit completed yet.`
+> **Audit Status:** `v0.9.8 Public Beta - Paper-First Recommended; no third-party security audit completed yet.`
 > Start with Interactive Brokers Paper Trading (`port 4002`, `DU*` account) and `--dry-run` before connecting live capital.
 
 This document describes the security boundaries, attacker models, and honest limitations of the ClearFills open-core execution firewall (`clearfills_firewall`, `clearfills_desk`, and the `clearfills` CLI). ClearFills is deterministic pre-trade risk software, not an OS sandbox or a hardware wallet.

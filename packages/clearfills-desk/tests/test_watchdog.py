@@ -1,0 +1,221 @@
+"""Tests for Active Post-Trade Orphan-Stop Watchdog (`clearfills_desk.watchdog`) & ApprovalWorker hook."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from clearfills_desk import (
+    ApprovalWorker,
+    DeskConfig,
+    DeskRuntime,
+    IBKRConnectionConfig,
+    IBKRExecutionAdapter,
+    OrphanPositionAlert,
+    OrphanStopWatchdog,
+    build_protective_stop_order,
+    run_watchdog_demo,
+)
+from clearfills_firewall import AuditLedger, KillSwitch, Position, RiskPolicy, default_allocation_sleeves
+
+
+def test_watchdog_detects_uncovered_partial_and_short_positions_and_respects_exemptions(tmp_path: Path) -> None:
+    ks = KillSwitch(tmp_path / "killswitch.json")
+    ks.initialize_armed(actor="test", reason="init")
+    ledger = AuditLedger(tmp_path / "audit_ledger.jsonl")
+
+    positions = [
+        Position(symbol="SGOV", venue="ibkr", quantity=500.0, avg_entry_price=100.2, current_price=100.25),
+        Position(symbol="VOO", venue="ibkr", quantity=25.0, avg_entry_price=500.0, current_price=510.0),
+        Position(symbol="AAPL", venue="ibkr", quantity=50.0, avg_entry_price=215.0, current_price=220.0),
+        Position(symbol="NVDA", venue="ibkr", quantity=100.0, avg_entry_price=130.0, current_price=135.0),
+        Position(symbol="TSLA", venue="ibkr", quantity=-30.0, avg_entry_price=255.0, current_price=250.0),
+        Position(symbol="MSFT", venue="ibkr", quantity=40.0, avg_entry_price=400.0, current_price=410.0),
+    ]
+    open_orders = [
+        # AAPL fully covered by active working SELL STP (50)
+        {"order_id": 1, "symbol": "AAPL", "action": "SELL", "order_type": "STP", "quantity": 50.0, "status": "PreSubmitted"},
+        # NVDA only partially covered (40 remaining out of 100: order 2 has 60 total, 20 filled -> 40 remaining)
+        {"order_id": 2, "symbol": "NVDA", "action": "SELL", "order_type": "STP", "quantity": 60.0, "filled_qty": 20.0, "status": "Submitted"},
+        # Cancelled stop on NVDA must NOT count
+        {"order_id": 3, "symbol": "NVDA", "action": "SELL", "order_type": "STP", "quantity": 100.0, "status": "Cancelled"},
+        # Wrong-direction stop on TSLA short (SELL STP instead of BUY STP) must NOT count
+        {"order_id": 4, "symbol": "TSLA", "action": "SELL", "order_type": "STP", "quantity": 30.0, "status": "Submitted"},
+        # Take-profit LIMIT order on MSFT is NOT a protective stop-loss!
+        {"order_id": 5, "symbol": "MSFT", "action": "SELL", "order_type": "LMT", "quantity": 40.0, "status": "Submitted"},
+    ]
+
+    wd = OrphanStopWatchdog(
+        stop_exempt_symbols=["SGOV", "VOO"],
+        ledger=ledger,
+        kill_switch=ks,
+        halt_on_orphan=True,
+        default_stop_pct=0.05,
+    )
+    res = wd.reconcile(positions, open_orders)
+
+    assert res.ok is False
+    assert res.checked_positions == 6
+    assert res.exempt_positions == 2
+    assert res.protected_positions == 1  # AAPL
+    assert res.audit_logged is True
+    assert res.kill_switch_tripped is True
+    assert ks.is_tripped() is True
+
+    by_sym = {a.symbol: a for a in res.alerts}
+    assert set(by_sym.keys()) == {"MSFT", "NVDA", "TSLA"}
+
+    assert by_sym["NVDA"].position_qty == 100.0
+    assert by_sym["NVDA"].covered_stop_qty == 40.0
+    assert by_sym["NVDA"].uncovered_qty == 60.0
+    assert by_sym["NVDA"].severity == "CRITICAL"
+    assert by_sym["NVDA"].reason_code == "ORPHAN_UNPROTECTED_POSITION"
+
+    assert by_sym["TSLA"].position_qty == -30.0
+    assert by_sym["TSLA"].covered_stop_qty == 0.0
+    assert by_sym["TSLA"].uncovered_qty == 30.0
+
+    assert by_sym["MSFT"].uncovered_qty == 40.0
+
+    # Protective orders calculated accurately
+    orders_by_sym = {o["symbol"]: o for o in res.protective_orders}
+    assert orders_by_sym["NVDA"]["side"] == "SELL"
+    assert orders_by_sym["NVDA"]["quantity"] == 60.0
+    assert orders_by_sym["NVDA"]["stop_price"] == pytest.approx(128.25)
+
+    assert orders_by_sym["TSLA"]["side"] == "BUY"
+    assert orders_by_sym["TSLA"]["quantity"] == 30.0
+    assert orders_by_sym["TSLA"]["stop_price"] == pytest.approx(262.5)
+
+    assert orders_by_sym["MSFT"]["side"] == "SELL"
+    assert orders_by_sym["MSFT"]["quantity"] == 40.0
+    assert orders_by_sym["MSFT"]["stop_price"] == pytest.approx(389.5)
+
+    # Tamper-evident AuditLedger recorded ORPHAN_STOP_DETECTED and chain is valid
+    valid, err, count = ledger.verify_chain()
+    assert valid is True and err is None and count == 1
+    entries = ledger.read_entries()
+    assert entries[0].event_type == "ORPHAN_STOP_DETECTED"
+    assert set(entries[0].payload["symbols"]) == {"MSFT", "NVDA", "TSLA"}
+
+
+def test_watchdog_clean_portfolio_and_build_protective_stop_order(tmp_path: Path) -> None:
+    ks = KillSwitch(tmp_path / "ks.json")
+    ks.initialize_armed(actor="test", reason="init")
+    ledger = AuditLedger(tmp_path / "audit_ledger.jsonl")
+
+    wd = OrphanStopWatchdog(ledger=ledger, kill_switch=ks, halt_on_orphan=True)
+    res = wd.reconcile(
+        positions=[
+            {"symbol": "SGOV", "quantity": 100, "market_price": 100.2},
+            {"symbol": "AAPL", "quantity": 25, "market_price": 220.0},
+            {"symbol": "AMD", "quantity": -20, "market_price": 150.0},
+        ],
+        open_orders=[
+            {"symbol": "AAPL", "action": "SELL", "order_type": "STP", "quantity": 25, "status": "Submitted"},
+            {"symbol": "AMD", "action": "BUY", "order_type": "STP LMT", "quantity": 20, "status": "PreSubmitted"},
+        ],
+    )
+    assert res.ok is True
+    assert res.alerts == []
+    assert res.kill_switch_tripped is False
+    assert ks.is_tripped() is False
+    assert res.audit_logged is False
+
+    # Standalone build_protective_stop_order helper
+    alert = OrphanPositionAlert(
+        symbol="META",
+        position_qty=10.0,
+        covered_stop_qty=0.0,
+        uncovered_qty=10.0,
+        reference_price=500.0,
+    )
+    ord_spec = build_protective_stop_order(alert, stop_pct=0.05)
+    assert ord_spec["side"] == "SELL"
+    assert ord_spec["quantity"] == 10.0
+    assert ord_spec["stop_price"] == pytest.approx(475.0)
+
+
+def test_approval_worker_orphan_watchdog_hook(tmp_path: Path) -> None:
+    class _OrphanIB:
+        def isConnected(self) -> bool:
+            return True
+
+        def connect(self, host: str, port: int, clientId: int = 1, readonly: bool = False) -> None:
+            return None
+
+        def disconnect(self) -> None:
+            return None
+
+        def managedAccounts(self) -> list[str]:
+            return ["DU0000001"]
+
+        def accountSummary(self, account: str = "") -> list[Any]:
+            return [
+                SimpleNamespace(tag="NetLiquidation", currency="USD", value="100000.00"),
+                SimpleNamespace(tag="SettledCash", currency="USD", value="80000.00"),
+                SimpleNamespace(tag="DailyPnL", currency="USD", value="0.00"),
+            ]
+
+        def portfolio(self, account: str = "") -> list[Any]:
+            return [
+                SimpleNamespace(
+                    contract=SimpleNamespace(symbol="NVDA", currency="USD"),
+                    position=50.0,
+                    averageCost=130.0,
+                    marketPrice=135.0,
+                    marketValue=6750.0,
+                    unrealizedPNL=250.0,
+                )
+            ]
+
+        def openTrades(self) -> list[Any]:
+            return []  # Unprotected NVDA position!
+
+        def qualifyContracts(self, *contracts: Any) -> list[Any]:
+            return list(contracts)
+
+        def placeOrder(self, contract: Any, order: Any) -> Any:
+            raise AssertionError("Should not place orders")
+
+    cfg = DeskConfig(
+        desk_id="wd-desk",
+        desk_name="Watchdog Desk",
+        execution_mode="paper",
+        ibkr=IBKRConnectionConfig(host="127.0.0.1", port=4002, account_id="DU0000001"),
+        risk=RiskPolicy(sleeves=default_allocation_sleeves()),
+    )
+    rt = DeskRuntime(cfg, state_dir=tmp_path / "state")
+    adapter = IBKRExecutionAdapter(rt, ib_client=_OrphanIB())
+
+    def fake_transport(method: str, path: str, body: Any) -> Any:
+        if path == "/api/v1/cloud/worker/heartbeat":
+            return {"ok": True}
+        if path.startswith("/api/v1/cloud/approvals"):
+            return []
+        raise AssertionError(f"Unexpected call {method} {path}")
+
+    worker = ApprovalWorker(
+        adapter=adapter,
+        api_key="cf_test",
+        cloud_transport=fake_transport,
+        check_orphan_stops=True,
+        halt_on_orphan_stop=True,
+    )
+    worker.poll_once()
+
+    assert worker.last_watchdog_result is not None
+    assert worker.last_watchdog_result.ok is False
+    assert worker.last_watchdog_result.alerts[0].symbol == "NVDA"
+    assert rt.firewall.kill_switch.is_tripped() is True
+    assert rt.firewall.verify_audit().valid is True
+
+
+def test_run_watchdog_demo() -> None:
+    res = run_watchdog_demo()
+    assert res["demo_ok"] is True
+    assert res["audit_chain_valid"] is True
+    assert res["reconciliation"]["kill_switch_tripped"] is True

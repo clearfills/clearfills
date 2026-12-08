@@ -2,6 +2,23 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.8 (2026-12-09)
+
+### Added
+- **Zero-`eval` Composable Rule AST (`clearfills_firewall.rule_ast`, `RiskPolicy.composable_rules`, `policy_bounds`):**
+  - Strict Pydantic v2 models (`extra="forbid"`) for `schema: "clearfills.rule/v1"` (`PredicateNode` over 18 typed `order.*`, `portfolio.*`, `instrument.*`, and `tax.superficial_loss_risk` dot-paths with 9 operators; `CompositeNode` supporting `all`, `any`, and `not` with `max_depth=8` recursion guard; `ClearFillsRule` supporting `VETO` and `HOLD_FOR_APPROVAL`).
+  - Deterministic `evaluate_rule_ast(rules, proposal, portfolio, context)` executes with zero `eval`/`exec` in sub-millisecond latency and is wired directly into `evaluate_proposal` and `policy_bounds` (`Direction.SUPERSET`).
+- **Agent-Native Schemas, Deterministic Policy Prover & Adapter Verifier (`clearfills.schema_tools`, `clearfills.cli`, `clearfills_firewall.mcp_server`):**
+  - Added `get_clearfills_schemas(target="all")`, `validate_and_prove_policy(policy_yaml_or_dict, baseline_policy=None)`, and `validate_adapter_spec(adapter_yaml_or_dict, sample_tool_calls=None)` with strict `BrokerAdapterSpec` (`extra="forbid"`), monotone tighten-only diffing, AST rule witness synthesis, and adversarial smuggling proofs.
+  - Wired `clearfills schema [policy|adapter|rule|all] [--json]`, `clearfills prove <policy.yaml> [--baseline <base.yaml>] [--json]`, and `clearfills validate-adapter <adapter.yaml> [--json]` into the CLI and exposed all three functions as first-class MCP tools.
+- **Active Post-Trade Orphan-Stop Watchdog (`clearfills_desk.watchdog`, `worker.py`, `clearfills.cli`):**
+  - Added `OrphanStopWatchdog`, `OrphanPositionAlert` (`ORPHAN_UNPROTECTED_POSITION`, `CRITICAL`), and `build_protective_stop_order(alert, stop_pct=0.05)` to reconcile open long/short positions against working protective stops while respecting stop-exempt sleeves (`SGOV`, `VOO`, etc.), logging `ORPHAN_STOP_DETECTED` to `AuditLedger`, and optionally latching `KillSwitch` (`halt_on_orphan=True`).
+  - Wired optional `check_orphan_stops()` / `orphan_watchdog` hook into `ApprovalWorker` and added `clearfills watchdog --check [--positions-json ...] [--orders-json ...]` and `clearfills watchdog --demo`.
+
+### Security & Fixed
+- **Fail-closed `_parse_side` (`clearfills_firewall.adapters`):**
+  - Fixed prose parsing so negated or contradictory decisions (e.g. `"DO NOT BUY, SELL NOW"`, `"BUY OR SELL"`, `"DO NOT BUY"`, `"NEVER SELL"`) fail closed with `ValueError` instead of silently flipping to `Side.BUY`.
+
 ## 0.9.7 (2026-12-08)
 
 ### Added

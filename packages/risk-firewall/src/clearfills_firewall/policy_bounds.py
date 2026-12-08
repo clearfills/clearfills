@@ -92,6 +92,7 @@ RISK_POLICY_DIRECTIONS: dict[str, Direction] = {
     "recent_loss_sale_symbols": Direction.SUPERSET,
     "wash_sale_restricted_symbols": Direction.SUPERSET,
     "insider_blackout_windows": Direction.SUPERSET,
+    "composable_rules": Direction.SUPERSET,
 }
 
 SLEEVE_DIRECTIONS: dict[str, Direction] = {

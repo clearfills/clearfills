@@ -36,6 +36,7 @@ from clearfills_firewall import KillSwitch, OrderType, Side, SignedAttestation, 
 
 from .ibkr import IBKRExecutionAdapter, LiveExecutionSafetyError, mask_account_id
 from .telemetry import sanitize_text
+from .watchdog import OrphanStopWatchdog, WatchdogReconcileResult
 from .webauthn_verifier import (
     DEFAULT_WEBAUTHN_ORIGIN,
     DEFAULT_WEBAUTHN_RP_ID,
@@ -208,6 +209,9 @@ class ApprovalWorker:
         require_passkey_cosign: Optional[bool] = None,
         require_passkey_uv: bool = True,
         authority_public_key_pem: Optional[str] = None,
+        orphan_watchdog: Optional[OrphanStopWatchdog] = None,
+        check_orphan_stops: bool = False,
+        halt_on_orphan_stop: bool = False,
     ) -> None:
         self.adapter = adapter
         self.api_key = api_key.strip()
@@ -284,6 +288,11 @@ class ApprovalWorker:
         ).strip()
         if resolved_authority_pem:
             self.adapter.runtime.set_authority_public_key(resolved_authority_pem)
+
+        self.orphan_watchdog: Optional[OrphanStopWatchdog] = orphan_watchdog
+        self._check_orphan_stops: bool = bool(check_orphan_stops or orphan_watchdog is not None)
+        self._halt_on_orphan_stop: bool = bool(halt_on_orphan_stop)
+        self.last_watchdog_result: Optional[WatchdogReconcileResult] = None
 
     def _cloud_request(
         self,
@@ -430,9 +439,11 @@ class ApprovalWorker:
                 return True
         return False
 
-    def check_drawdown_and_latch_killswitch(self) -> Optional[dict[str, Any]]:
+    def check_drawdown_and_latch_killswitch(
+        self, portfolio_data: Optional[dict[str, Any]] = None
+    ) -> Optional[dict[str, Any]]:
         """Monitor live mark-to-market drawdown on every poll cycle and auto-latch killswitch.json."""
-        portfolio = self.adapter.build_portfolio_snapshot()
+        portfolio = self.adapter.build_portfolio_snapshot(portfolio_data)
         max_daily_loss_pct = float(self.adapter.runtime.config.risk.max_daily_loss_pct)
         # Worst of reported daily P&L and drawdown vs previous-session equity (when the snapshot carries it).
         loss_pct = max(portfolio.daily_loss_pct, getattr(portfolio, "day_start_loss_pct", 0.0))
@@ -448,6 +459,28 @@ class ApprovalWorker:
                 "max_daily_loss_pct": max_daily_loss_pct,
             }
         return None
+
+    def check_orphan_stops(
+        self, portfolio_data: Optional[dict[str, Any]] = None
+    ) -> WatchdogReconcileResult:
+        """Reconcile active non-exempt positions against working protective stop-loss orders."""
+        data = portfolio_data if portfolio_data is not None else self.adapter.get_portfolio()
+        watchdog = self.orphan_watchdog
+        if watchdog is None:
+            fw_ledger = getattr(self.adapter.runtime.firewall, "ledger", None)
+            watchdog = OrphanStopWatchdog(
+                policy=self.adapter.runtime.config.risk,
+                ledger=fw_ledger,
+                kill_switch=self._get_latchable_kill_switch(),
+                halt_on_orphan=self._halt_on_orphan_stop,
+                actor=self.worker_id,
+            )
+        result = watchdog.reconcile(
+            data.get("positions") or [],
+            data.get("open_orders") or [],
+        )
+        self.last_watchdog_result = result
+        return result
 
     def _process_approval(self, record: dict[str, Any]) -> dict[str, Any]:
         approval_id = str(record.get("approval_id") or record.get("id") or "").strip()
@@ -1024,8 +1057,13 @@ class ApprovalWorker:
         if self._last_heartbeat_at is None or (now - self._last_heartbeat_at) >= self._heartbeat_interval_sec:
             self.send_heartbeat()
 
-        # Check live mark-to-market drawdown on EVERY poll cycle (even with 0 pending orders).
-        self.check_drawdown_and_latch_killswitch()
+        # Check live mark-to-market drawdown (and optional orphan-stop watchdog) on EVERY poll cycle.
+        if self._check_orphan_stops:
+            portfolio_data = self.adapter.get_portfolio()
+            self.check_drawdown_and_latch_killswitch(portfolio_data=portfolio_data)
+            self.check_orphan_stops(portfolio_data=portfolio_data)
+        else:
+            self.check_drawdown_and_latch_killswitch()
 
         raw = self._cloud_request("GET", "/api/v1/cloud/approvals?status=approved")
         approvals = _extract_approvals(raw)

@@ -160,11 +160,12 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 | `clearfills init` | Generate a commented `.clearfills.yaml` with paper defaults (`port 4002`, `allow_live: false`) and per-sleeve caps. |
 | `clearfills link-desk` | Write or update `.clearfills.yaml` (`0600`) with pinned WebAuthn passkey SPKI keys, paper/live mode, and IBKR port (fail-closed). |
 | `clearfills doctor` | Run 6 environment diagnostics: Python version, config validity, IBKR extra, IB Gateway TCP, Cloud auth, and SHA-256 ledger integrity. |
-| `clearfills mcp` | Start the local stdio MCP server (`clearfills_firewall` by default; pass `--cloud` for the 17 Cloud Trading OS tools or `--ibkr` for IBKR execution tools). |
+| `clearfills mcp` | Start the local stdio MCP server (`clearfills_firewall` by default; pass `--cloud` for the 20 Cloud Trading OS tools or `--ibkr` for IBKR execution tools). |
 | `clearfills proxy` | Wrap `uvx alpaca-mcp-server` or any broker MCP server (`--adapter config --adapter-config <yaml>`, `--inspect <cmd>`) with default-deny tool classification, `<1ms` local policy vetoes, `--demo`, `--observe` shadow audit / `--report`, and fail-closed `--cloud` Touch ID passkey confirmation. |
 | `clearfills wrap` | Auto-discover Claude Code, Claude Desktop, Cursor, and Codex MCP configs, back up with timestamped `.bak`, and rewrite trading MCP servers to launch through `clearfills proxy` (`--observe` default, `--enforce`, `--policy`, `--server`, `--config`, `--dry-run`). |
 | `clearfills unwrap` | Cleanly restore ClearFills-wrapped MCP server entries back to their original upstream command (`--config`, `--server`, `--dry-run`). |
 | `clearfills watch` | Local execution worker: claims approved orders, verifies Ed25519 ticket + optional `py_webauthn` passkey, checks 50 bps slippage guard, and routes to IBKR (`--dry-run` supported). |
+| `clearfills watchdog` | Active post-trade Orphan-Stop Watchdog: reconciles open positions vs working protective stop-loss orders (`--check`, `--demo`, `--halt-on-orphan`). |
 | `clearfills rules` | Inspect active ClearFills Cloud risk policy limits (`--json` supported). |
 | `clearfills audit` | Inspect recent ClearFills Cloud audit decisions and verify the SHA-256 hash chain. |
 | `clearfills sync` | Sync read-only balances and positions from IBKR, EVM wallets, or a local snapshot to ClearFills Cloud. |
@@ -172,8 +173,10 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 | `clearfills redteam` | Run a 3-step live or `--local` offline firewall test (rogue market order, missing stop-loss, attestation replay). |
 | `clearfills benchmark` | Run the 29-scenario adversarial safety benchmark against the local `FirewallService` (`--json` supported). |
 | `clearfills compile-policy` | Deterministically compile plain-English risk rules (wrapped in single quotes) into a verified `RiskPolicy` YAML (`--output`, `--json`). |
+| `clearfills schema` | Export strict JSON Schemas (`extra="forbid"`) for `RiskPolicy` (`policy`), `BrokerAdapterSpec` (`adapter`), and `ClearFillsRule` (`rule`). |
+| `clearfills validate-adapter` | Strictly validate a `BrokerAdapterSpec` YAML and run dry-run adversarial smuggling checks (`--json`). |
 | `clearfills serve` | Start the local FastAPI HTTP firewall server on `127.0.0.1:8080` (requires `clearfills[server]`). |
-| `clearfills prove` | Generate a TLSNotary MPC-TLS fill proof (`.presentation.tlsn`) or byte-range redaction plan (`--plan-only`) for a broker fill. |
+| `clearfills prove` | Deterministically prove a `RiskPolicy` YAML (`--baseline` tighten-only diff + adversarial checks, `--json`) or generate a TLSNotary MPC-TLS fill proof (`--broker`, `--plan-only`). |
 | `clearfills desk` | Desk spec (`clearfills.desk/v1`): `desk init` writes a generic paper-desk spec + private overlay (`--kit DIR`: four-role starter desk with prompt templates, [docs/STARTER_KIT.md](docs/STARTER_KIT.md)); `desk check-config` validates it fail-closed with tighten-only overlays, ceilings, `--strict` and `--public` ([docs/DESK_SPEC.md](docs/DESK_SPEC.md)). |
 | `clearfills verify-proof` | Verify a TLSNotary (`.presentation.tlsn`) or Ed25519 notary JSON fill proof against a pinned notary public key. |
 
@@ -201,7 +204,7 @@ Connect Claude Code, Cursor, or Codex to either the local offline stdio MCP serv
 # Local offline firewall MCP via uvx (zero cloud dependency)
 claude mcp add clearfills -- uvx clearfills mcp
 
-# ClearFills Cloud Trading OS MCP via uvx (explicit --cloud flag + API key; 17 tools)
+# ClearFills Cloud Trading OS MCP via uvx (explicit --cloud flag + API key; 20 tools)
 claude mcp add clearfills-cloud -e CLEARFILLS_API_KEY="cf_sk_..." -- uvx clearfills mcp --cloud
 
 # Compile plain-English rules into a verified RiskPolicy YAML (always single-quote $ amounts)
@@ -271,6 +274,6 @@ python examples/ai_hedge_fund_safe_execution.py
 
 ## Security Status & Scope
 
-- **Beta & audit status:** `v0.9.7 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
+- **Beta & audit status:** `v0.9.8 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
 - **Threat model:** Read [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) before deploying with live funds, especially the sections on same-UID coding-agent isolation and ledger tail truncation.
 - **Software only:** ClearFills is self-directed risk engineering and execution software, not an investment advisor, custodian, or broker-dealer.

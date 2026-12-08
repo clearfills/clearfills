@@ -13,11 +13,41 @@ from typing import Any, Optional
 from .models import OrderType, Side, TradeProposal, VenueType
 
 
+_BUY_EXACT_TOKENS = frozenset({"BUY", "LONG", "BULLISH", "COVER"})
+_SELL_EXACT_TOKENS = frozenset({"SELL", "SHORT", "BEARISH"})
+
+_NEGATION_BEFORE_ACTION_RE = re.compile(
+    r"\b(?:NOT|NO|NON|NEVER|NEITHER|NOR|DON'T|DONT|DO\s+NOT|DOES\s+NOT|DOESN'T|"
+    r"DID\s+NOT|DIDN'T|CANNOT|CAN'T|CANT|WON'T|WONT|WILL\s+NOT|WOULD\s+NOT|"
+    r"WOULDN'T|SHOULD\s+NOT|SHOULDN'T|AVOID|REFRAIN\s+FROM|CANCEL|REJECT|FORBID|BAN)\b"
+    r"(?:\W+\w+){0,2}\W+\b(?:BUY|BUYING|SELL|SELLING|SHORT|SHORTING|LONG|COVER|BULLISH|BEARISH)\b"
+)
+
+
 def _parse_side(raw_action: str) -> Side:
+    if not isinstance(raw_action, str):
+        raise ValueError(f"Unsupported or non-actionable trade decision: {raw_action!r}")
     normalized = raw_action.strip().upper()
-    if normalized in {"BUY", "LONG", "BULLISH", "COVER"} or re.search(r"\bBUY\b", normalized):
+    if not normalized:
+        raise ValueError("Unsupported or non-actionable trade decision: ''")
+    if normalized in _BUY_EXACT_TOKENS:
         return Side.BUY
-    if normalized in {"SELL", "SHORT", "BEARISH"} or re.search(r"\bSELL\b|\bSHORT\b", normalized):
+    if normalized in _SELL_EXACT_TOKENS:
+        return Side.SELL
+
+    if _NEGATION_BEFORE_ACTION_RE.search(normalized):
+        raise ValueError(f"Negated or non-actionable trade decision: '{raw_action}'")
+    if re.search(r"\bHOLD\b", normalized):
+        raise ValueError(f"Unsupported or non-actionable trade decision: '{raw_action}'")
+
+    has_any_buy = bool(re.search(r"\b(?:BUY|LONG|BULLISH|COVER)\b", normalized))
+    has_any_sell = bool(re.search(r"\b(?:SELL|SHORT|BEARISH)\b", normalized))
+    if has_any_buy and has_any_sell:
+        raise ValueError(f"Ambiguous or contradictory trade decision: '{raw_action}'")
+
+    if re.search(r"\bBUY\b", normalized):
+        return Side.BUY
+    if re.search(r"\bSELL\b|\bSHORT\b", normalized):
         return Side.SELL
     raise ValueError(f"Unsupported or non-actionable trade decision: '{raw_action}'")
 

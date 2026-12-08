@@ -1,4 +1,4 @@
-"""Unified CLI for ClearFills (`clearfills init|link-desk|doctor|mcp|proxy|wrap|unwrap|watch|sync|validate|redteam|benchmark|compile-policy|serve|prove|verify-proof`)."""
+"""Unified CLI for ClearFills (`clearfills init|link-desk|doctor|mcp|proxy|wrap|unwrap|watch|watchdog|sync|validate|redteam|benchmark|compile-policy|schema|prove|validate-adapter|serve|verify-proof`)."""
 
 from __future__ import annotations
 
@@ -820,7 +820,44 @@ def _detect_tlsn_bin_fallback(role: str, explicit: Path | None = None) -> Path |
     return None
 
 
+def _cmd_prove_policy(args: argparse.Namespace) -> int:
+    from clearfills.schema_tools import validate_and_prove_policy
+
+    res = validate_and_prove_policy(args.policy_path, baseline_policy=args.baseline)
+    if args.json:
+        print(json.dumps(res, indent=2, default=str))
+        return 0 if res.get("valid") else 1
+
+    print(f"ClearFills Deterministic Policy Prover (v{__version__})")
+    print("-" * 76)
+    status_tag = _fmt_status("PASS" if res.get("valid") else "FAIL")
+    print(
+        f"  {status_tag} valid={res.get('valid')} schema_valid={res.get('schema_valid')} "
+        f"tighten_only={res.get('tighten_only')} checks={res.get('adversarial_checks_passed')}/{res.get('adversarial_checks_total')}"
+    )
+    if res.get("policy_sha256"):
+        print(f"  Policy SHA-256: {res['policy_sha256']}")
+    if res.get("errors"):
+        print("  Errors:")
+        for err in res["errors"]:
+            print(f"    ! {err}")
+    if res.get("loosened_fields"):
+        print("  Loosened fields (vs baseline):")
+        for item in res["loosened_fields"]:
+            print(f"    ! {item}")
+    for chk in res.get("checks", []):
+        tag = _fmt_status("PASS" if chk.get("passed") else "FAIL")
+        print(f"  {tag} {chk.get('id', ''):<14s} {chk.get('name', ''):<34s} {chk.get('actual', '')}")
+    print("-" * 76)
+    return 0 if res.get("valid") else 1
+
+
 def _cmd_prove(args: argparse.Namespace) -> int:
+    if getattr(args, "policy_path", None) is not None:
+        return _cmd_prove_policy(args)
+    if getattr(args, "baseline", None) is not None:
+        print("Error: --baseline requires a positional <policy.yaml> path.", file=sys.stderr)
+        return 2
     if args.install_hint:
         print(_TLSN_INSTALL_HINT)
         return 0
@@ -1841,6 +1878,200 @@ def _cmd_unwrap(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_schema(args: argparse.Namespace) -> int:
+    from clearfills.schema_tools import get_clearfills_schemas
+
+    try:
+        schemas = get_clearfills_schemas(target=args.target)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(schemas, indent=2))
+    return 0
+
+
+def _cmd_validate_adapter(args: argparse.Namespace) -> int:
+    from clearfills.schema_tools import validate_adapter_spec
+
+    res = validate_adapter_spec(args.adapter_path)
+    if args.json:
+        print(json.dumps(res, indent=2, default=str))
+        return 0 if res.get("valid") else 1
+
+    print(f"ClearFills Adapter Spec Verifier (v{__version__})")
+    print("-" * 76)
+    status_tag = _fmt_status("PASS" if res.get("valid") else "FAIL")
+    print(
+        f"  {status_tag} valid={res.get('valid')} schema_valid={res.get('schema_valid')} "
+        f"venue={res.get('venue')} checks={res.get('adversarial_checks_passed')}/{res.get('adversarial_checks_total')}"
+    )
+    if res.get("order_tools"):
+        print(f"  Order tools:  {', '.join(res['order_tools'])}")
+    if res.get("read_tools"):
+        print(f"  Read tools:   {', '.join(res['read_tools'])}")
+    if res.get("cancel_tools"):
+        print(f"  Cancel tools: {', '.join(res['cancel_tools'])}")
+    if res.get("errors"):
+        print("  Errors:")
+        for err in res["errors"]:
+            print(f"    ! {err}")
+    for chk in res.get("checks", []):
+        tag = _fmt_status("PASS" if chk.get("passed") else "FAIL")
+        print(f"  {tag} {chk.get('id', ''):<12s} {chk.get('name', ''):<36s} {chk.get('actual', '')}")
+    print("-" * 76)
+    return 0 if res.get("valid") else 1
+
+
+def _load_json_payload(path: Path, *, label: str) -> Any:
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} JSON file not found: {path}")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _cmd_watchdog(args: argparse.Namespace) -> int:
+    from clearfills_desk.watchdog import OrphanStopWatchdog, run_watchdog_demo
+    from clearfills_firewall import AuditLedger, KillSwitch
+
+    if args.demo:
+        demo = run_watchdog_demo(
+            state_dir=args.state_dir,
+            stop_pct=args.stop_pct,
+            halt_on_orphan=True,
+        )
+        if args.json:
+            print(json.dumps(demo, indent=2, default=str))
+            return 0 if demo.get("demo_ok") else 1
+
+        rec = demo["reconciliation"]
+        print(f"ClearFills Orphan-Stop Watchdog Demo (v{__version__})")
+        print("-" * 76)
+        print(
+            f"  Checked positions: {rec['checked_positions']} | Exempt: {rec['exempt_positions']} "
+            f"| Protected: {rec['protected_positions']} | Critical orphans: {len(rec['alerts'])}"
+        )
+        for alert in rec["alerts"]:
+            print(
+                f"  {_fmt_status('FAIL')} {alert['symbol']:<6s} pos={alert['position_qty']:g} "
+                f"covered={alert['covered_stop_qty']:g} uncovered={alert['uncovered_qty']:g} "
+                f"[{alert['severity']}] {alert['reason_code']}"
+            )
+        for ord_spec in rec["protective_orders"]:
+            print(
+                f"  {_fmt_status('WARN')} Suggested protective stop: {ord_spec['side']} {ord_spec['quantity']:g} "
+                f"{ord_spec['symbol']} STOP @ {ord_spec['stop_price']} ({ord_spec['order_ref']})"
+            )
+        print(
+            f"  Audit chain: {'VALID' if demo['audit_chain_valid'] else 'INVALID'} "
+            f"({demo['audit_entry_count']} entries) | Kill-switch tripped: {rec['kill_switch_tripped']}"
+        )
+        print("-" * 76)
+        return 0 if demo.get("demo_ok") else 1
+
+    if not (args.check or args.positions_json or args.orders_json):
+        print("Error: Pass --demo or --check --positions-json <file> [--orders-json <file>].", file=sys.stderr)
+        return 2
+
+    positions: list[Any] = []
+    open_orders: list[Any] = []
+    embedded_orders: list[Any] = []
+    if args.positions_json is not None:
+        try:
+            raw_pos = _load_json_payload(args.positions_json, label="Positions")
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if isinstance(raw_pos, list):
+            positions = raw_pos
+        elif isinstance(raw_pos, dict):
+            positions = list(raw_pos.get("positions") or raw_pos.get("open_positions") or [])
+            embedded_orders = list(raw_pos.get("open_orders") or raw_pos.get("orders") or [])
+        else:
+            print("Error: --positions-json must contain a JSON array or object.", file=sys.stderr)
+            return 2
+    elif args.config is not None:
+        from clearfills_desk.ibkr import IBKRExecutionAdapter
+        from clearfills_desk.runtime import DeskConfig, DeskRuntime
+
+        cfg = DeskConfig.from_yaml(args.config)
+        rt = DeskRuntime(cfg, state_dir=args.state_dir or Path(".clearfills_state"))
+        adapter = IBKRExecutionAdapter(rt)
+        snap = adapter.get_portfolio()
+        positions = list(snap.get("positions") or [])
+        embedded_orders = list(snap.get("open_orders") or [])
+    else:
+        print("Error: --check requires --positions-json <file> or --config <.clearfills.yaml>.", file=sys.stderr)
+        return 2
+
+    if args.orders_json is not None:
+        try:
+            raw_ord = _load_json_payload(args.orders_json, label="Orders")
+        except (FileNotFoundError, json.JSONDecodeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if isinstance(raw_ord, list):
+            open_orders = raw_ord
+        elif isinstance(raw_ord, dict):
+            open_orders = list(raw_ord.get("open_orders") or raw_ord.get("orders") or [])
+        else:
+            print("Error: --orders-json must contain a JSON array or object.", file=sys.stderr)
+            return 2
+    else:
+        open_orders = embedded_orders
+
+    policy_obj = None
+    if args.policy is not None:
+        from clearfills.proxy.engine import load_proxy_policy
+
+        policy_obj = load_proxy_policy(args.policy).policy
+
+    exempt_syms: list[str] | None = None
+    if args.exempt_symbol:
+        parsed_exempt: list[str] = []
+        for item in args.exempt_symbol:
+            for part in str(item).split(","):
+                if part.strip():
+                    parsed_exempt.append(part.strip().upper())
+        exempt_syms = parsed_exempt
+
+    ledger = AuditLedger(Path(args.state_dir) / "audit_ledger.jsonl") if args.state_dir else None
+    ks = KillSwitch(Path(args.state_dir) / "killswitch.json") if args.state_dir else None
+
+    watchdog = OrphanStopWatchdog(
+        stop_exempt_symbols=exempt_syms,
+        policy=policy_obj,
+        ledger=ledger,
+        kill_switch=ks,
+        halt_on_orphan=args.halt_on_orphan,
+        default_stop_pct=args.stop_pct,
+    )
+    result = watchdog.reconcile(positions, open_orders)
+    payload = result.model_dump(mode="json")
+
+    if args.json:
+        print(json.dumps(payload, indent=2, default=str))
+        return 0 if result.ok else 1
+
+    print(f"ClearFills Orphan-Stop Watchdog Check (v{__version__})")
+    print("-" * 76)
+    status_tag = _fmt_status("PASS" if result.ok else "FAIL")
+    print(
+        f"  {status_tag} ok={result.ok} checked={result.checked_positions} "
+        f"exempt={result.exempt_positions} protected={result.protected_positions} orphans={len(result.alerts)}"
+    )
+    for alert in result.alerts:
+        print(
+            f"  {_fmt_status('FAIL')} {alert.symbol:<6s} pos={alert.position_qty:g} "
+            f"covered={alert.covered_stop_qty:g} uncovered={alert.uncovered_qty:g} [{alert.reason_code}]"
+        )
+    for ord_spec in result.protective_orders:
+        print(
+            f"  {_fmt_status('WARN')} Suggested protective stop: {ord_spec['side']} {ord_spec['quantity']:g} "
+            f"{ord_spec['symbol']} STOP @ {ord_spec['stop_price']}"
+        )
+    print("-" * 76)
+    return 0 if result.ok else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clearfills",
@@ -1915,7 +2146,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--cloud",
         action="store_true",
-        help="Run in ClearFills Cloud Trading OS MCP mode (17 tools; requires CLEARFILLS_API_KEY).",
+        help="Run in ClearFills Cloud Trading OS MCP mode (20 tools; requires CLEARFILLS_API_KEY).",
     )
     p_mcp.add_argument("--ibkr", action="store_true", help="Run the IBKR broker execution MCP server (clearfills-desk).")
 
@@ -2142,16 +2373,68 @@ def build_parser() -> argparse.ArgumentParser:
     p_srv.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
     p_srv.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080).")
 
+    # schema
+    p_schema = sub.add_parser(
+        "schema",
+        help="Print strict agent-native JSON Schemas for RiskPolicy, BrokerAdapterSpec, and ClearFillsRule.",
+    )
+    p_schema.add_argument(
+        "target",
+        nargs="?",
+        choices=["policy", "adapter", "rule", "all"],
+        default="all",
+        help="Schema target (default: all).",
+    )
+    p_schema.add_argument("--json", action="store_true", help="Output schemas as JSON (default output is JSON).")
+
+    # validate-adapter
+    p_val_adp = sub.add_parser(
+        "validate-adapter",
+        help="Strictly validate a BrokerAdapterSpec YAML and run dry-run adversarial smuggling checks.",
+    )
+    p_val_adp.add_argument("adapter_path", type=Path, help="Path to declarative adapter YAML.")
+    p_val_adp.add_argument("--json", action="store_true", help="Output structured JSON verification proof.")
+
+    # watchdog
+    p_wd = sub.add_parser(
+        "watchdog",
+        help="Run the active post-trade Orphan-Stop Watchdog reconciliation check or built-in --demo.",
+    )
+    p_wd.add_argument("--check", action="store_true", help="Reconcile open positions against working protective stop orders.")
+    p_wd.add_argument("--demo", action="store_true", help="Run a zero-dependency orphan-stop detection demo.")
+    p_wd.add_argument("--positions-json", type=Path, default=None, help="JSON file containing open positions.")
+    p_wd.add_argument("--orders-json", type=Path, default=None, help="JSON file containing open orders.")
+    p_wd.add_argument("--config", type=Path, default=None, help="Optional .clearfills.yaml for IBKR portfolio check.")
+    p_wd.add_argument("--policy", type=Path, default=None, help="Optional RiskPolicy YAML to read stop-exempt sleeves.")
+    p_wd.add_argument("--exempt-symbol", action="append", default=[], help="Stop-exempt symbol (repeatable).")
+    p_wd.add_argument("--halt-on-orphan", action="store_true", help="Trip KillSwitch if uncovered positions are detected.")
+    p_wd.add_argument("--stop-pct", type=float, default=0.05, help="Fallback stop distance pct (default: 0.05).")
+    p_wd.add_argument("--state-dir", type=Path, default=None, help="State directory for AuditLedger and KillSwitch.")
+    p_wd.add_argument("--json", action="store_true", help="Output structured JSON report.")
+
     # prove
     p_prove = sub.add_parser(
         "prove",
-        help="Generate a cryptographic TLSNotary MPC-TLS proof (.presentation.tlsn) for a broker fill.",
+        help="Prove a RiskPolicy YAML (monotone tighten-only diff + adversarial checks) or generate a TLSNotary fill proof.",
+    )
+    p_prove.add_argument(
+        "policy_path",
+        nargs="?",
+        type=Path,
+        default=None,
+        help="Path to RiskPolicy YAML (runs deterministic policy prover when provided).",
+    )
+    p_prove.add_argument(
+        "--baseline",
+        type=Path,
+        default=None,
+        help="Optional baseline RiskPolicy YAML for monotone tighten-only comparison.",
     )
     p_prove.add_argument(
         "--broker",
         choices=["alpaca", "alpaca_paper", "kalshi", "ibkr_flex"],
         default="alpaca",
-        help="Broker redaction profile (default: alpaca).",
+        help="Broker redaction profile for TLSNotary mode (default: alpaca).",
     )
     p_prove.add_argument("--order-id", default="", help="Broker order ID (or IBKR Flex query ID).")
     p_prove.add_argument("--output", type=Path, default=None, help="Output .presentation.tlsn file path.")
@@ -2224,6 +2507,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_compile_policy(args)
     if args.command == "serve":
         return _cmd_serve(args)
+    if args.command == "schema":
+        return _cmd_schema(args)
+    if args.command == "validate-adapter":
+        return _cmd_validate_adapter(args)
+    if args.command == "watchdog":
+        return _cmd_watchdog(args)
     if args.command == "prove":
         return _cmd_prove(args)
     if args.command == "verify-proof":

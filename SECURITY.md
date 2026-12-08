@@ -1,6 +1,6 @@
 # Security Policy
 
-> **Current Status:** `v0.9.7 Public Beta - Paper-First Recommended; no third-party security audit completed yet.`
+> **Current Status:** `v0.9.8 Public Beta - Paper-First Recommended; no third-party security audit completed yet.`
 
 ClearFills is pre-trade risk firewall and execution software for real brokerage accounts. We treat security bugs as top-priority engineering defects and actively welcome external security reviews, red-team testing, and cryptographic audits of this repository.
 
@@ -55,7 +55,7 @@ We will coordinate public disclosure with the reporter and credit researchers by
 
 | Version | Supported | Notes |
 | :--- | :--- | :--- |
-| `0.9.x` | Yes | Public Beta (`v0.9.7`); paper-first recommended |
+| `0.9.x` | Yes | Public Beta (`v0.9.8`); paper-first recommended |
 | `< 0.9.0` | No | Upgrade to latest release |
 
 ---
