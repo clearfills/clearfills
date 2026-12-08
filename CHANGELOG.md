@@ -2,6 +2,29 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.7 (2026-12-08)
+
+### Added
+- **`clearfills wrap` & `clearfills unwrap` (`clearfills.proxy.wrap`, `clearfills.cli`):**
+  - Auto-discovers MCP config files (`~/.claude.json`, `~/Library/Application Support/Claude/claude_desktop_config.json`, `~/.cursor/mcp.json`, `~/.codex/config.toml`), detects trading MCP servers (`alpaca`, `ibkr`, `kalshi`, `polymarket`, `coinbase`, `broker`, `trading`, or explicit `--server`), creates timestamped `.bak` backups, and rewrites entries to `uvx clearfills proxy --observe --upstream "<original command>"` (preserving `env`, supporting `--enforce`, `--policy`, `--config`, `--dry-run`, and avoiding double-wrapping).
+  - `clearfills unwrap` cleanly restores the original upstream command/args across JSON and TOML configs with `--dry-run` support.
+- **First-class `RiskPolicy.human_confirm_above_usd` (`clearfills_firewall.policy`, `policy_bounds`, `policy_compiler`, `clearfills.proxy`):**
+  - `human_confirm_above_usd: Optional[float] = None` is now a first-class validated field on `RiskPolicy` (with `Direction.OPTIONAL_LOWER` in `policy_bounds.py`).
+  - `clearfills compile-policy '..., Touch ID above $5k'` writes `human_confirm_above_usd: 5000.0` as real YAML (instead of a comment), and `load_proxy_policy` honors it in both `clearfills proxy --policy p.yaml` and `clearfills proxy --policy p.yaml --cloud`.
+
+### Security & Fixed
+- **Clause-scoped negation-aware policy compiler (`clearfills_firewall.policy_compiler`):**
+  - Replaced global regex collision with clause-level parsing (splitting on `,`, `;`, `.`, `and`, `but`, `\n`) and positional negation detection (`never`, `no`, `not`, `don't`, `do not`, `cannot`, `can't`, `forbid`, `ban`, `prohibit`, `disallow`, `without`, `disable`, `block`, `prevent`) before target predicates so negation always wins (`"never allow market orders"` -> `allow_market_orders: False`, `"do not allow shorting"` -> `allow_shorting: False`, `"don't allow margin"` -> `allow_margin: False`, `"never require stop-loss"` -> `require_stop_loss: False`).
+  - Contradictory clauses across a prompt (e.g. `"allow market orders, never allow market orders"`) fail safe and emit an explicit warning.
+- **Hardened `--inspect`, `--adapter config`, `--demo`, and `--cloud` progress heartbeats:**
+  - `generate_starter_adapter_yaml` (`clearfills proxy --inspect`) adds `amend`, `edit`, `update`, and `delete` to blocked mutation prefixes so `amend_order`, `edit_order`, `update_order`, and `delete_order` are never classified under `tools:`.
+  - `ConfigMCPAdapter.normalize_order` no longer inspects unrelated raw `arguments["type"]` (e.g. `"type": "equity"`) when `spec["order_type"]` is explicitly mapped to a custom key (falling back to raw `arguments["type"]` only when `order_type` is unmapped).
+  - `apply_adapter_default_venues` automatically includes `--adapter config` declared `venue` values in `allowed_venues` when no explicit `allowed_venues` restriction is configured, preventing false `VENUE_NOT_ALLOWED` errors on Coinbase/Schwab/custom MCP servers.
+  - `clearfills proxy --demo` now uses an ephemeral `tempfile.TemporaryDirectory()` by default when `--state-dir` is omitted, preventing CWD `.clearfills_proxy_state` pollution and doubled audit counts across repeated runs.
+  - `MCPProxyEngine._handle_cloud_approval_bridge` emits JSON-RPC `notifications/progress` frames every ~5s (when `_meta.progressToken` and stdout writer are present) alongside clean stderr heartbeats while polling Cloud Touch ID approval.
+- **`ApprovalWorker.poll_once` (`clearfills_desk.worker`):**
+  - Excludes records with `execution_target == "local_proxy"` so `clearfills watch` never claims an IBKR approval intended for `clearfills proxy --cloud`.
+
 ## 0.9.6 (2026-12-08)
 
 ### Security

@@ -98,6 +98,14 @@ class RiskPolicy(BaseModel):
     max_daily_loss_pct: float = Field(default=2.0, gt=0.0, le=100.0)
     require_stop_loss: bool = Field(default=True)
     max_order_notional_usd: float = Field(default=50_000.0, gt=0.0)
+    human_confirm_above_usd: Optional[float] = Field(
+        default=None,
+        ge=0.0,
+        description=(
+            "Optional notional threshold (USD) at or above which compliant orders require out-of-band "
+            "human / Touch ID confirmation in clearfills proxy (None = disabled)."
+        ),
+    )
     max_position_concentration_pct: float = Field(default=20.0, gt=0.0, le=100.0)
     max_daily_cumulative_notional_usd: float = Field(default=200_000.0, gt=0.0)
     max_orders_per_minute: int = Field(default=10, ge=1)

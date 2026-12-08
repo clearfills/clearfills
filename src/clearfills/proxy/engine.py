@@ -58,6 +58,7 @@ from .store import (
 )
 
 DEFAULT_CLOUD_API_URL = "https://clearfills-api.fly.dev"
+_UNSET_CONFIRM: Any = object()
 
 
 class CloudBridgeHTTPError(RuntimeError):
@@ -80,6 +81,7 @@ class ProxyPolicyConfig:
     trusted_credential_ids: tuple[str, ...] = ()
     webauthn_rp_id: Optional[str] = None
     webauthn_origin: Optional[str] = None
+    explicit_allowed_venues: bool = False
 
 
 def load_proxy_policy(
@@ -97,7 +99,12 @@ def load_proxy_policy(
 
     if resolved_path is None:
         threshold = None if disable_confirm else confirm_above_usd
-        return ProxyPolicyConfig(policy=RiskPolicy(), human_confirm_above_usd=threshold, source_format="default")
+        return ProxyPolicyConfig(
+            policy=RiskPolicy(),
+            human_confirm_above_usd=threshold,
+            source_format="default",
+            explicit_allowed_venues=False,
+        )
 
     if not resolved_path.exists():
         raise FileNotFoundError(f"Policy YAML file not found: {resolved_path}")
@@ -105,7 +112,12 @@ def load_proxy_policy(
     raw = yaml.safe_load(resolved_path.read_text(encoding="utf-8"))
     if raw is None:
         threshold = None if disable_confirm else confirm_above_usd
-        return ProxyPolicyConfig(policy=RiskPolicy(), human_confirm_above_usd=threshold, source_format="risk_policy")
+        return ProxyPolicyConfig(
+            policy=RiskPolicy(),
+            human_confirm_above_usd=threshold,
+            source_format="risk_policy",
+            explicit_allowed_venues=False,
+        )
     if not isinstance(raw, dict):
         raise ValueError(f"Policy YAML must be a mapping at top level: {resolved_path}")
 
@@ -114,22 +126,30 @@ def load_proxy_policy(
     trusted_cred_ids: tuple[str, ...] = ()
     rp_id: Optional[str] = None
     origin: Optional[str] = None
+    explicit_allowed_venues = False
 
     if raw.get("schema") == "clearfills.desk/v1":
         from clearfills_desk.spec import load_desk_spec
 
         compiled = load_desk_spec(resolved_path)
         policy = compiled.policy
-        file_confirm = compiled.desk_config.human_confirm_above_usd
+        file_confirm = (
+            float(policy.human_confirm_above_usd)
+            if policy.human_confirm_above_usd is not None
+            else compiled.desk_config.human_confirm_above_usd
+        )
         passkey_spkis = tuple(compiled.desk_config.operator_passkey_spki_b64)
         trusted_cred_ids = tuple(compiled.desk_config.trusted_credential_ids)
         rp_id = compiled.desk_config.webauthn_rp_id
         origin = compiled.desk_config.webauthn_origin
+        explicit_allowed_venues = "allowed_venues" in compiled.spec.risk
         source_fmt = "desk_spec_v1"
     elif "risk" in raw and isinstance(raw["risk"], dict):
         policy = RiskPolicy.model_validate(raw["risk"])
         if raw.get("human_confirm_above_usd") is not None:
             file_confirm = float(raw["human_confirm_above_usd"])
+        elif policy.human_confirm_above_usd is not None:
+            file_confirm = float(policy.human_confirm_above_usd)
         raw_spkis = raw.get("operator_passkey_spki_b64") or raw.get("trusted_passkey_spki_b64")
         if isinstance(raw_spkis, list):
             passkey_spkis = tuple(str(k).strip() for k in raw_spkis if isinstance(k, str) and k.strip())
@@ -146,11 +166,13 @@ def load_proxy_policy(
             rp_id = raw["webauthn_rp_id"].strip()
         if isinstance(raw.get("webauthn_origin"), str) and raw["webauthn_origin"].strip():
             origin = raw["webauthn_origin"].strip()
+        explicit_allowed_venues = "allowed_venues" in raw["risk"]
         source_fmt = "desk_config"
     else:
         policy = RiskPolicy.model_validate(raw)
-        if raw.get("human_confirm_above_usd") is not None:
-            file_confirm = float(raw["human_confirm_above_usd"])
+        if policy.human_confirm_above_usd is not None:
+            file_confirm = float(policy.human_confirm_above_usd)
+        explicit_allowed_venues = "allowed_venues" in raw
         source_fmt = "risk_policy"
 
     if disable_confirm:
@@ -168,7 +190,33 @@ def load_proxy_policy(
         trusted_credential_ids=trusted_cred_ids,
         webauthn_rp_id=rp_id,
         webauthn_origin=origin,
+        explicit_allowed_venues=explicit_allowed_venues,
     )
+
+
+def apply_adapter_default_venues(
+    policy_cfg: ProxyPolicyConfig,
+    adapter: UpstreamMCPAdapter,
+    *,
+    adapter_name: str,
+) -> RiskPolicy:
+    """Include `--adapter config` declared venue(s) when no explicit allowed_venues restriction was configured."""
+    policy = policy_cfg.policy
+    if adapter_name.strip().lower() != "config" or policy_cfg.explicit_allowed_venues:
+        return policy
+
+    candidates: set[str] = set()
+    if getattr(adapter, "venue", None):
+        candidates.add(str(adapter.venue).strip().lower())
+    for spec in getattr(adapter, "_order_tools", {}).values():
+        if isinstance(spec, dict) and isinstance(spec.get("venue"), str) and spec["venue"].strip():
+            candidates.add(spec["venue"].strip().lower())
+
+    existing = {v.strip().lower() for v in policy.allowed_venues}
+    missing = [v for v in sorted(candidates) if v and v not in existing]
+    if not missing:
+        return policy
+    return policy.model_copy(update={"allowed_venues": [*policy.allowed_venues, *missing]})
 
 
 class UpstreamTransport(Protocol):
@@ -321,7 +369,7 @@ class MCPProxyEngine:
         upstream: Optional[UpstreamTransport] = None,
         portfolio_provider: Optional[PassivePortfolioProvider] = None,
         held_store: Optional[HeldOrderStore] = None,
-        confirm_above_usd: Optional[float] = None,
+        confirm_above_usd: Any = _UNSET_CONFIRM,
         auto_hydrate: bool = True,
         allow_unhydrated: bool = False,
         allow_passthrough: bool = False,
@@ -331,14 +379,17 @@ class MCPProxyEngine:
         cloud_api_key: Optional[str] = None,
         cloud_timeout_seconds: float = 300.0,
         cloud_poll_interval_seconds: float = 2.0,
+        cloud_heartbeat_interval_seconds: float = 5.0,
         cloud_transport: Optional[Callable[[str, str, Optional[dict[str, Any]]], Any]] = None,
         trusted_passkey_spki_b64: Optional[list[str]] = None,
         trusted_credential_ids: Optional[list[str]] = None,
         allow_unpinned_cloud: bool = False,
         webauthn_rp_id: str = DEFAULT_WEBAUTHN_RP_ID,
         webauthn_origin: str = DEFAULT_WEBAUTHN_ORIGIN,
+        stdout: Optional[TextIO] = None,
         stderr: TextIO = sys.stderr,
         on_upstream_notification: Optional[Callable[[dict[str, Any]], None]] = None,
+        on_notification: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
         if cloud and observe:
             raise ValueError("--cloud cannot be combined with --observe.")
@@ -366,7 +417,14 @@ class MCPProxyEngine:
         self.portfolio_provider = portfolio_provider or PassivePortfolioProvider()
         self.service.portfolio_provider = self.portfolio_provider
         self.held_store = held_store or HeldOrderStore(service.ledger.ledger_path.parent / "held_orders.json")
-        self.confirm_above_usd = confirm_above_usd
+        resolved_confirm = (
+            service.policy.human_confirm_above_usd
+            if confirm_above_usd is _UNSET_CONFIRM
+            else confirm_above_usd
+        )
+        self.confirm_above_usd: Optional[float] = (
+            float(resolved_confirm) if resolved_confirm is not None else None
+        )
         self.auto_hydrate = auto_hydrate
         self.allow_unhydrated = allow_unhydrated
         self.allow_passthrough = allow_passthrough
@@ -376,14 +434,19 @@ class MCPProxyEngine:
         self.cloud_api_key = resolved_api_key
         self.cloud_timeout_seconds = max(0.05, float(cloud_timeout_seconds))
         self.cloud_poll_interval_seconds = max(0.01, float(cloud_poll_interval_seconds))
+        self.cloud_heartbeat_interval_seconds = max(0.01, float(cloud_heartbeat_interval_seconds))
         self._cloud_transport = cloud_transport
         self.trusted_passkey_spki_b64: list[str] = resolved_spkis
         self.trusted_credential_ids: list[str] = resolved_cred_ids
         self.allow_unpinned_cloud = bool(allow_unpinned_cloud)
         self.webauthn_rp_id = (webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID).strip()
         self.webauthn_origin = (webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN).strip()
+        self._stdout = stdout
         self._stderr = stderr
         self._on_upstream_notification = on_upstream_notification
+        self._on_progress_notification = (
+            on_notification if on_notification is not None else on_upstream_notification
+        )
         self._available_tools: set[str] = set()
         self._principal: Optional[dict[str, Any]] = None
         self._upstream_initialized: bool = False
@@ -1013,6 +1076,41 @@ class MCPProxyEngine:
 
         return True, "OK"
 
+    def _emit_cloud_progress_heartbeat(
+        self,
+        *,
+        progress_token: Any,
+        approval_id: str,
+        approval_url: str,
+        elapsed_seconds: float,
+        progress: float,
+    ) -> None:
+        self._stderr.write(
+            f"[clearfills-proxy] waiting for Touch ID approval {approval_id} "
+            f"({elapsed_seconds:.1f}s / {self.cloud_timeout_seconds:.0f}s): {approval_url}\n"
+        )
+        self._stderr.flush()
+        if progress_token is None:
+            return
+        note = {
+            "jsonrpc": "2.0",
+            "method": "notifications/progress",
+            "params": {
+                "progressToken": progress_token,
+                "progress": progress,
+                "total": self.cloud_timeout_seconds,
+                "message": (
+                    f"Waiting for ClearFills Cloud Touch ID approval ({elapsed_seconds:.0f}s elapsed): "
+                    f"{approval_url}"
+                ),
+            },
+        }
+        if self._on_progress_notification is not None:
+            self._on_progress_notification(note)
+        elif self._stdout is not None:
+            self._stdout.write(json.dumps(note) + "\n")
+            self._stdout.flush()
+
     def _handle_cloud_approval_bridge(
         self,
         req_id: Any,
@@ -1021,7 +1119,11 @@ class MCPProxyEngine:
         proposal: TradeProposal,
         eval_latency_ms: float,
     ) -> dict[str, Any]:
-        del request
+        params_obj = request.get("params") if isinstance(request, dict) else None
+        meta_obj = params_obj.get("_meta") if isinstance(params_obj, dict) else None
+        if not isinstance(meta_obj, dict) and isinstance(request, dict):
+            meta_obj = request.get("_meta")
+        progress_token = meta_obj.get("progressToken") if isinstance(meta_obj, dict) else None
         sleeve_name, _ = self.service.policy.resolve_sleeve(proposal.symbol)
         approval_req = {
             "hold_id": held.hold_id,
@@ -1134,7 +1236,10 @@ class MCPProxyEngine:
             },
         )
 
-        deadline = time.monotonic() + self.cloud_timeout_seconds
+        started_at = time.monotonic()
+        deadline = started_at + self.cloud_timeout_seconds
+        next_heartbeat_at = started_at + self.cloud_heartbeat_interval_seconds
+        last_progress = 0.0
         approved_record: Optional[dict[str, Any]] = None
         last_status = str(create_resp.get("status") or "pending").strip().lower()
 
@@ -1205,6 +1310,19 @@ class MCPProxyEngine:
             if remaining <= 0:
                 break
             time.sleep(min(self.cloud_poll_interval_seconds, remaining))
+            now_mono = time.monotonic()
+            if now_mono >= next_heartbeat_at:
+                elapsed = max(0.0, now_mono - started_at)
+                progress_val = max(round(elapsed, 3), round(last_progress + 0.001, 3))
+                last_progress = progress_val
+                self._emit_cloud_progress_heartbeat(
+                    progress_token=progress_token,
+                    approval_id=approval_id,
+                    approval_url=approval_url,
+                    elapsed_seconds=elapsed,
+                    progress=progress_val,
+                )
+                next_heartbeat_at = now_mono + self.cloud_heartbeat_interval_seconds
 
         if approved_record is None:
             timeout_reason = f"Cloud approval {approval_id} timed out after {self.cloud_timeout_seconds:.1f}s (last status={last_status!r})."
@@ -2297,11 +2415,16 @@ def run_stdio_proxy(
         )
 
     adapter = get_adapter(adapter_name, adapter_config=adapter_config)
+    effective_policy = apply_adapter_default_venues(
+        policy_cfg,
+        adapter,
+        adapter_name=adapter_name,
+    )
     provider = PassivePortfolioProvider()
     state_path = Path(state_dir)
     service = FirewallService.from_data_dir(
         data_dir=state_path,
-        policy=policy_cfg.policy,
+        policy=effective_policy,
         initialize_armed=True,
         portfolio_provider=provider,
     )
@@ -2333,6 +2456,7 @@ def run_stdio_proxy(
         allow_unpinned_cloud=allow_unpinned_cloud,
         webauthn_rp_id=policy_cfg.webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID,
         webauthn_origin=policy_cfg.webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN,
+        stdout=stdout,
         stderr=stderr,
         on_upstream_notification=forward_notification,
     )

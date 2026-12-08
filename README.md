@@ -98,23 +98,31 @@ uvx clearfills compile-policy 'limit orders only, require stop-loss on active eq
 claude mcp add clearfills-redteam --transport http https://clearfills-api.fly.dev/mcp/challenge
 ```
 
-### Universal MCP Policy Proxy (`clearfills proxy`)
+### Universal MCP Policy Proxy (`clearfills proxy` & `clearfills wrap`)
 
-Drop ClearFills in front of `uvx alpaca-mcp-server` or any custom broker MCP server (IBKR, Kalshi, Polymarket, Coinbase, FastMCP):
+Auto-wrap trading MCP servers across Claude Code (`~/.claude.json`), Claude Desktop (`~/Library/Application Support/Claude/claude_desktop_config.json`), Cursor (`~/.cursor/mcp.json`), and Codex (`~/.codex/config.toml`), or launch `clearfills proxy` directly:
 
 ```bash
-# 1. Zero-dependency adversarial demo + SHA-256 report
+# 1. Auto-discover and wrap trading MCP servers in safe shadow (--observe) mode
+uvx clearfills wrap --dry-run
+uvx clearfills wrap
+
+# Upgrade to active enforcement (or target a specific config/server/policy), or restore anytime
+uvx clearfills wrap --enforce --policy policy.yaml
+uvx clearfills unwrap
+
+# 2. Zero-dependency adversarial demo + SHA-256 report
 uvx clearfills proxy --demo
 
-# 2. Shadow audit mode (--observe): log what ClearFills would veto, then print exposure caught
+# 3. Shadow audit mode (--observe): log what ClearFills would veto, then print exposure caught
 uvx clearfills proxy --observe --upstream "uvx alpaca-mcp-server"
 uvx clearfills proxy --report
 
-# 3. Enforce mode with local Touch ID / WebAuthn SPKI pinning (--cloud)
+# 4. Enforce mode with local Touch ID / WebAuthn SPKI pinning (--cloud)
 uvx clearfills link-desk --verify-cloud --api-key cf_sk_...
 uvx clearfills proxy --policy .clearfills.yaml --cloud --upstream "uvx alpaca-mcp-server"
 
-# 4. Wrap ANY broker MCP server via declarative YAML (--adapter config)
+# 5. Wrap ANY broker MCP server via declarative YAML (--adapter config)
 uvx clearfills proxy --inspect "python my_broker_mcp.py" > adapter.yaml
 uvx clearfills proxy --adapter config --adapter-config adapter.yaml --upstream "python my_broker_mcp.py"
 ```
@@ -154,6 +162,8 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 | `clearfills doctor` | Run 6 environment diagnostics: Python version, config validity, IBKR extra, IB Gateway TCP, Cloud auth, and SHA-256 ledger integrity. |
 | `clearfills mcp` | Start the local stdio MCP server (`clearfills_firewall` by default; pass `--cloud` for the 17 Cloud Trading OS tools or `--ibkr` for IBKR execution tools). |
 | `clearfills proxy` | Wrap `uvx alpaca-mcp-server` or any broker MCP server (`--adapter config --adapter-config <yaml>`, `--inspect <cmd>`) with default-deny tool classification, `<1ms` local policy vetoes, `--demo`, `--observe` shadow audit / `--report`, and fail-closed `--cloud` Touch ID passkey confirmation. |
+| `clearfills wrap` | Auto-discover Claude Code, Claude Desktop, Cursor, and Codex MCP configs, back up with timestamped `.bak`, and rewrite trading MCP servers to launch through `clearfills proxy` (`--observe` default, `--enforce`, `--policy`, `--server`, `--config`, `--dry-run`). |
+| `clearfills unwrap` | Cleanly restore ClearFills-wrapped MCP server entries back to their original upstream command (`--config`, `--server`, `--dry-run`). |
 | `clearfills watch` | Local execution worker: claims approved orders, verifies Ed25519 ticket + optional `py_webauthn` passkey, checks 50 bps slippage guard, and routes to IBKR (`--dry-run` supported). |
 | `clearfills rules` | Inspect active ClearFills Cloud risk policy limits (`--json` supported). |
 | `clearfills audit` | Inspect recent ClearFills Cloud audit decisions and verify the SHA-256 hash chain. |
@@ -197,7 +207,12 @@ claude mcp add clearfills-cloud -e CLEARFILLS_API_KEY="cf_sk_..." -- uvx clearfi
 # Compile plain-English rules into a verified RiskPolicy YAML (always single-quote $ amounts)
 uvx clearfills compile-policy 'limit orders only, require stop-loss on active equities, max $25k notional, -2% daily drawdown kill-switch' --output policy.yaml
 
-# Wrap an existing broker MCP server such as alpaca-mcp-server (or any server via --adapter config)
+# Auto-wrap trading MCP servers in Claude / Cursor / Codex configs (shadow --observe by default)
+uvx clearfills wrap --dry-run
+uvx clearfills wrap --policy policy.yaml
+uvx clearfills unwrap
+
+# Or wrap an existing broker MCP server manually (or any server via --adapter config)
 uvx clearfills proxy --policy .clearfills.yaml --upstream "uvx alpaca-mcp-server"
 uvx clearfills proxy --adapter config --adapter-config adapter.yaml --upstream "python my_broker_mcp.py"
 
@@ -256,6 +271,6 @@ python examples/ai_hedge_fund_safe_execution.py
 
 ## Security Status & Scope
 
-- **Beta & audit status:** `v0.9.6 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
+- **Beta & audit status:** `v0.9.7 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
 - **Threat model:** Read [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) before deploying with live funds, especially the sections on same-UID coding-agent isolation and ledger tail truncation.
 - **Software only:** ClearFills is self-directed risk engineering and execution software, not an investment advisor, custodian, or broker-dealer.

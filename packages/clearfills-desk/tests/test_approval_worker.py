@@ -594,3 +594,80 @@ def test_heartbeat_404_or_offline_never_crashes_poll_once(tmp_path: Path) -> Non
         ("POST", "/api/v1/cloud/worker/heartbeat"),
         ("GET", "/api/v1/cloud/approvals?status=approved"),
     ]
+
+
+def test_poll_once_skips_local_proxy_ibkr_records_to_avoid_collision(tmp_path: Path) -> None:
+    priv, spki_b64 = _gen_test_passkey()
+    adapter, fake_ib = _make_adapter(
+        tmp_path,
+        bid=100.20,
+        ask=100.30,
+        last=100.25,
+        operator_passkey_spki_b64=[spki_b64],
+    )
+    calls: list[tuple[str, str, Any]] = []
+
+    proxy_top_rec = {
+        "approval_id": "apr_proxy_top",
+        "status": "approved",
+        "execution_target": "local_proxy",
+        "venue": "ibkr",
+        "symbol": "NVDA",
+        "side": "BUY",
+        "order_type": "LIMIT",
+        "quantity": 100,
+        "limit_price": 135.0,
+    }
+    proxy_nested_rec = {
+        "approval_id": "apr_proxy_nested",
+        "status": "approved",
+        "venue": "ibkr",
+        "order_summary": {
+            "execution_target": "local_proxy",
+            "venue": "ibkr",
+            "symbol": "AAPL",
+            "side": "BUY",
+            "quantity": 50,
+            "limit_price": 220.0,
+        },
+    }
+    worker_rec = _attach_valid_cosign(
+        {
+            "approval_id": "apr_worker_direct",
+            "status": "approved",
+            "venue": "ibkr",
+            "symbol": "SGOV",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "quantity": 100,
+            "limit_price": 100.25,
+        },
+        priv,
+        nonce="worker_only_nonce_01",
+    )
+
+    def fake_transport(method: str, path: str, body: Any) -> Any:
+        calls.append((method, path, body))
+        if method == "POST" and path == "/api/v1/cloud/worker/heartbeat":
+            return {"ok": True}
+        if method == "GET" and path == "/api/v1/cloud/approvals?status=approved":
+            return [proxy_top_rec, proxy_nested_rec, worker_rec]
+        if method == "POST" and path == "/api/v1/cloud/approvals/apr_worker_direct/claim":
+            return {"claimed": True}
+        if method == "POST" and path == "/api/v1/cloud/approvals/apr_worker_direct/executed":
+            return {"ok": True}
+        raise AssertionError(f"Should not claim or execute local_proxy record: {method} {path}")
+
+    worker = ApprovalWorker(
+        adapter=adapter,
+        api_key="cf_test_key",
+        max_slippage_bps=50.0,
+        cloud_transport=fake_transport,
+    )
+    outcomes = worker.poll_once()
+
+    assert len(outcomes) == 1
+    assert outcomes[0]["approval_id"] == "apr_worker_direct"
+    assert outcomes[0]["status"] == "submitted"
+    assert len(fake_ib.placed) == 1
+    assert not any("apr_proxy_" in path for _, path, _ in calls)

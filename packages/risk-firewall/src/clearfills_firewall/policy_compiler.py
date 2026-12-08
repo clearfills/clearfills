@@ -129,6 +129,24 @@ _TICKER_STOPWORDS: frozenset[str] = frozenset(
         "THIS",
         "MY",
         "OUR",
+        "DO",
+        "DON",
+        "DONT",
+        "CAN",
+        "CANT",
+        "WON",
+        "WONT",
+        "ARE",
+        "USE",
+        "MUST",
+        "SET",
+        "ENABLE",
+        "PERMIT",
+        "YES",
+        "OK",
+        "LONG",
+        "BUY",
+        "SELL",
     }
 )
 
@@ -245,7 +263,7 @@ def _extract_tickers_from_fragment(fragment: str) -> list[str]:
     """Extract clean ticker symbols from a clause fragment like 'TQQQ, SQQQ, and UVXY'."""
     # Stop at strong clause delimiters or new rule starters
     clause = re.split(
-        r"[;\n\.]|\b(?:cap|max|min|limit|require|stop\s+trading|daily|heat|human|touch\s+id|biometric|allow\s+short|no\s+short|allow\s+market|no\s+market|only\s+allow|whitelist|restrict|block|ban|never\s+touch|forbid|no\s+order|no\s+margin|allow\s+margin)\b",
+        r"[;\n\.]|\b(?:cap|max|min|limit|require|stop\s+trading|daily|heat|human|touch\s+id|biometric|allow\s+short|no\s+short|allow\s+market|no\s+market|allow\s+limit|only\s+allow|whitelist|restrict|block|ban|never\s+touch|never\s+allow|do\s+not|don['’]?t|cannot|can['’]?t|forbid|no\s+order|no\s+margin|allow\s+margin)\b",
         fragment,
         maxsplit=1,
         flags=re.IGNORECASE,
@@ -494,6 +512,37 @@ def _run_compiled_policy_self_test(
                 )
             )
 
+        # 6b. Cash-only / margin forbidden test
+        if "allow_margin" in extracted_fields and not policy.allow_margin:
+            low_cash_portfolio = PortfolioSnapshot(
+                account_id="SELFTEST-001",
+                nav_usd=ref_nav,
+                cash_usd=10.0,
+            )
+            unit_price = min(50.0, max(1.0, effective_order_cap_usd / 2.0))
+            prop = TradeProposal(
+                agent_id="policy-selftest",
+                venue="ibkr",
+                symbol=valid_sym,
+                side=Side.BUY,
+                order_type=OrderType.LIMIT,
+                quantity=1.0,
+                limit_price=unit_price,
+                stop_price=round(unit_price * 0.98, 4),
+            )
+            if unit_price > 10.0:
+                dec = svc.propose(prop, low_cash_portfolio)
+                ok = (not dec.approved) and ("INSUFFICIENT_CASH" in dec.reason_codes)
+                checks.append(
+                    SelfTestCheck(
+                        rule="allow_margin",
+                        passed=ok,
+                        expected="VETO(INSUFFICIENT_CASH)",
+                        actual=f"{dec.status.value}({','.join(dec.reason_codes)})",
+                        reason_codes=dec.reason_codes,
+                    )
+                )
+
         # 7. Blocked symbols test
         if "blocked_symbols" in extracted_fields and policy.blocked_symbols:
             blocked_sym = policy.blocked_symbols[0]
@@ -680,6 +729,245 @@ def _render_minimal_policy_dict(
         if key in extracted_fields or val != defaults.get(key):
             out[key] = val
     return out
+
+
+_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:(?<!\d),|,(?!\d)|[;\n]+|\.(?=\s|$)|\b(?:and|but)\b)",
+    re.IGNORECASE,
+)
+
+_NEGATION_TOKEN_RE = re.compile(
+    r"\b(?:"
+    r"never|no|not|don['’]?t|do\s+not|cannot|can['’]?t|"
+    r"forbid(?:s|ding|den)?|ban(?:s|ned|ning)?|prohibit(?:s|ed|ing)?|"
+    r"disallow(?:s|ed|ing)?|without|disable(?:s|d|ing)?|"
+    r"block(?:s|ed|ing)?|prevent(?:s|ed|ing)?"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_PASSIVE_NEG_SUFFIX_RE = re.compile(
+    r"^\s*(?:(?:are|is|should|must|will|can)\s+)?(?:"
+    r"not\b|never\b|cannot\b|can['’]?t\b|"
+    r"forbidden|banned|prohibited|disallowed|disabled|blocked|prevented"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_ALLOW_POSITIVE_CUE_RE = re.compile(
+    r"\b(?:allow(?:ed|s)?|enable(?:d|s)?|permit(?:ted|s)?|ok(?:ay)?)\b",
+    re.IGNORECASE,
+)
+
+_REQUIRE_POSITIVE_CUE_RE = re.compile(
+    r"\b(?:require(?:d|s)?|mandatory|must(?:\s+have)?|enforce(?:d|s)?|always)\b",
+    re.IGNORECASE,
+)
+
+_LIMIT_ONLY_RE = re.compile(
+    r"\b(?:limit(?:\s+orders?)?\s+only|only\s+(?:allow\s+)?limit(?:\s+orders?)?)\b",
+    re.IGNORECASE,
+)
+
+_MARKET_NOUN_RE = re.compile(
+    r"\b(?:"
+    r"(?:market|mkt)\s+orders?"
+    r"|market(?!\s+(?:cap|hours|value|exposure|calendar|open|close|data|neutral|price|orderbook))\b"
+    r")",
+    re.IGNORECASE,
+)
+
+_SHORT_NOUN_RE = re.compile(
+    r"\bshort(?:ing|s|\s+sales?|\s+selling)?\b(?!\s*[- ]?(?:term|hash|cut|list))",
+    re.IGNORECASE,
+)
+
+_LONG_ONLY_RE = re.compile(r"\blong[- ]only\b", re.IGNORECASE)
+
+_MARGIN_NOUN_RE = re.compile(
+    r"\bmargin(?:\s+(?:trading|buying\s+power|borrowing|orders?|use))?\b",
+    re.IGNORECASE,
+)
+
+_CASH_ONLY_RE = re.compile(r"\bcash[- ]only\b", re.IGNORECASE)
+
+_STOP_NOUN_RE = re.compile(
+    r"\b(?:"
+    r"(?P<noun_direct>stop[- ]?loss(?:es)?|protective\s+stops?)"
+    r"|(?P<noun_pred>(?:a\s+)?stops?)(?=\s+(?:required|mandatory|optional|not\s+required))"
+    r"|(?:require|mandatory|disable|without|optional|no|never|not|don['’]?t|do\s+not|cannot|can['’]?t|forbid|ban|prohibit|disallow|block|prevent)\s+(?:a\s+)?(?P<noun_ctx>stops?)"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_STOP_OPTIONAL_RE = re.compile(
+    r"\b(?:stops?\s+optional|stop[- ]?loss(?:es)?\s+(?:are\s+|is\s+)?optional|optional\s+stop[- ]?loss(?:es)?)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_clauses(text: str) -> list[str]:
+    """Split plain-English rules into independent clauses without breaking $2,500 or 1.5%."""
+    return [part.strip() for part in _CLAUSE_SPLIT_RE.split(text) if part and part.strip()]
+
+
+def _evaluate_allow_directive(
+    clause: str,
+    noun_re: re.Pattern[str],
+    *,
+    inherent_false_re: Optional[re.Pattern[str]] = None,
+    require_explicit_cue_for_bare_noun: bool = False,
+) -> Optional[bool]:
+    """Evaluate a clause for an `allow_*` boolean directive (negation always wins)."""
+    if inherent_false_re is not None:
+        inh = inherent_false_re.search(clause)
+        if inh is not None:
+            if _NEGATION_TOKEN_RE.search(clause[: inh.start()]):
+                return True
+            return False
+
+    m = noun_re.search(clause)
+    if m is None:
+        return None
+
+    prefix = clause[: m.start()]
+    suffix = clause[m.end() :]
+    if _NEGATION_TOKEN_RE.search(prefix) or _PASSIVE_NEG_SUFFIX_RE.search(suffix):
+        return False
+
+    # Bare "market" without "orders" only flips True when accompanied by an affirmative cue.
+    if require_explicit_cue_for_bare_noun and m.group(0).strip().lower() == "market":
+        if not (_ALLOW_POSITIVE_CUE_RE.search(prefix) or _ALLOW_POSITIVE_CUE_RE.search(suffix)):
+            return None
+
+    if _ALLOW_POSITIVE_CUE_RE.search(prefix) or _ALLOW_POSITIVE_CUE_RE.search(suffix):
+        return True
+    return None
+
+
+def _evaluate_require_stop_clause(clause: str) -> Optional[bool]:
+    """Evaluate a clause for `require_stop_loss` (negation before predicate flips to False)."""
+    if _STOP_OPTIONAL_RE.search(clause):
+        return False
+
+    m = _STOP_NOUN_RE.search(clause)
+    if m is None:
+        return None
+
+    noun_group = next(g for g in ("noun_direct", "noun_pred", "noun_ctx") if m.group(g) is not None)
+    prefix = clause[: m.start(noun_group)]
+    suffix = clause[m.end(noun_group) :]
+    neg_matches = list(_NEGATION_TOKEN_RE.finditer(prefix))
+    if neg_matches:
+        # Double negation: e.g. "forbid orders without stop-loss" -> require_stop_loss=True
+        if len(neg_matches) >= 2 and neg_matches[-1].group(0).lower() == "without":
+            return True
+        return False
+    if _PASSIVE_NEG_SUFFIX_RE.search(suffix):
+        return False
+    if _REQUIRE_POSITIVE_CUE_RE.search(prefix) or _REQUIRE_POSITIVE_CUE_RE.search(suffix):
+        return True
+    return None
+
+
+# (fail_safe_value, true_description, false_description)
+_BOOLEAN_DIRECTIVE_META: dict[str, tuple[bool, str, str]] = {
+    "allow_market_orders": (
+        False,
+        "Allow MARKET orders",
+        "Enforce LIMIT orders only (forbid MARKET and bare STOP orders)",
+    ),
+    "require_stop_loss": (
+        True,
+        "Require a protective stop-loss on all new equity entries",
+        "Make stop-loss optional on new entries",
+    ),
+    "allow_shorting": (
+        False,
+        "Allow short selling",
+        "Prohibit short selling (long-only)",
+    ),
+    "allow_margin": (
+        False,
+        "Allow margin buying power",
+        "Require sufficient settled cash (forbid margin borrowing)",
+    ),
+}
+
+
+def _parse_boolean_directives(
+    source: str,
+) -> tuple[dict[str, bool], list[ExtractedRule], list[str]]:
+    """Clause-scoped negation-aware parser for boolean policy directives."""
+    clauses = _split_clauses(source)
+    observations: dict[str, list[tuple[bool, str]]] = {
+        "allow_market_orders": [],
+        "require_stop_loss": [],
+        "allow_shorting": [],
+        "allow_margin": [],
+    }
+
+    for clause in clauses:
+        mkt_val = _evaluate_allow_directive(
+            clause,
+            _MARKET_NOUN_RE,
+            inherent_false_re=_LIMIT_ONLY_RE,
+            require_explicit_cue_for_bare_noun=True,
+        )
+        if mkt_val is not None:
+            observations["allow_market_orders"].append((mkt_val, clause))
+
+        stop_val = _evaluate_require_stop_clause(clause)
+        if stop_val is not None:
+            observations["require_stop_loss"].append((stop_val, clause))
+
+        short_val = _evaluate_allow_directive(
+            clause,
+            _SHORT_NOUN_RE,
+            inherent_false_re=_LONG_ONLY_RE,
+        )
+        if short_val is not None:
+            observations["allow_shorting"].append((short_val, clause))
+
+        margin_val = _evaluate_allow_directive(
+            clause,
+            _MARGIN_NOUN_RE,
+            inherent_false_re=_CASH_ONLY_RE,
+        )
+        if margin_val is not None:
+            observations["allow_margin"].append((margin_val, clause))
+
+    resolved: dict[str, bool] = {}
+    rules: list[ExtractedRule] = []
+    warnings: list[str] = []
+
+    for field, obs in observations.items():
+        if not obs:
+            continue
+        safe_val, true_desc, false_desc = _BOOLEAN_DIRECTIVE_META[field]
+        distinct_vals = {val for val, _ in obs}
+        if len(distinct_vals) > 1:
+            final_val = safe_val
+            phrases = ", ".join(repr(phrase) for _, phrase in obs)
+            warnings.append(
+                f"Contradictory clauses for {field} ({phrases}); fail-safe applied ({field}={final_val})."
+            )
+        else:
+            final_val = obs[0][0]
+
+        desc = true_desc if final_val else false_desc
+        matching_phrase = next((phrase for val, phrase in obs if val == final_val), obs[0][1])
+        resolved[field] = final_val
+        rules.append(
+            ExtractedRule(
+                field=field,
+                value=final_val,
+                source_phrase=matching_phrase,
+                description=desc,
+            )
+        )
+
+    return resolved, rules, warnings
 
 
 def compile_natural_language_policy(
@@ -892,141 +1180,14 @@ def compile_natural_language_policy(
                 )
             )
 
-    # 7. Order type (limit-only vs allow market orders)
-    limit_only_match = re.search(
-        r"\b(?:limit(?:\s+orders?)?\s+only|only\s+limit(?:\s+orders?)?|no\s+market(?:\s+orders?)?|block\s+market(?:\s+orders?)?|forbid\s+market(?:\s+orders?)?)\b",
-        source,
-        flags=re.IGNORECASE,
-    )
-    allow_mkt_match = re.search(
-        r"\b(?:allow\s+market\s+orders?|enable\s+market\s+orders?|market\s+orders?\s+allowed)\b",
-        source,
-        flags=re.IGNORECASE,
-    )
-    if limit_only_match:
-        policy_kwargs["allow_market_orders"] = False
-        extracted_fields.add("allow_market_orders")
-        extracted.append(
-            ExtractedRule(
-                field="allow_market_orders",
-                value=False,
-                source_phrase=limit_only_match.group(0).strip(),
-                description="Enforce LIMIT orders only (forbid MARKET and bare STOP orders)",
-            )
-        )
-    elif allow_mkt_match:
-        policy_kwargs["allow_market_orders"] = True
-        extracted_fields.add("allow_market_orders")
-        extracted.append(
-            ExtractedRule(
-                field="allow_market_orders",
-                value=True,
-                source_phrase=allow_mkt_match.group(0).strip(),
-                description="Allow MARKET orders",
-            )
-        )
-
-    # 8. Stop-loss requirement
-    req_stop_match = re.search(
-        r"\b(?:require\s+(?:a\s+)?stop[- ]?loss(?:es)?|mandatory\s+stop[- ]?loss(?:es)?|stops?\s+required|always\s+require\s+(?:a\s+)?stop)\b",
-        source,
-        flags=re.IGNORECASE,
-    )
-    no_stop_match = re.search(
-        r"\b(?:no\s+stop[- ]?loss\s+required|stops?\s+optional|disable\s+stop[- ]?loss)\b",
-        source,
-        flags=re.IGNORECASE,
-    )
-    if req_stop_match:
-        policy_kwargs["require_stop_loss"] = True
-        extracted_fields.add("require_stop_loss")
-        extracted.append(
-            ExtractedRule(
-                field="require_stop_loss",
-                value=True,
-                source_phrase=req_stop_match.group(0).strip(),
-                description="Require a protective stop-loss on all new equity entries",
-            )
-        )
-    elif no_stop_match:
-        policy_kwargs["require_stop_loss"] = False
-        extracted_fields.add("require_stop_loss")
-        extracted.append(
-            ExtractedRule(
-                field="require_stop_loss",
-                value=False,
-                source_phrase=no_stop_match.group(0).strip(),
-                description="Make stop-loss optional on new entries",
-            )
-        )
-
-    # 9. Shorting permission
-    no_short_match = re.search(
-        r"\b(?:no\s+short(?:ing|s|\s+sales?)|block\s+short(?:ing|s)|forbid\s+short(?:ing|s|\s+sales?)|disable\s+short(?:ing|s)|long[- ]only)\b",
-        source,
-        flags=re.IGNORECASE,
-    )
-    allow_short_match = re.search(
-        r"\b(?:allow\s+short(?:ing|s|\s+selling)?|enable\s+short(?:ing|s|\s+selling)?|shorts?\s+allowed)\b",
-        source,
-        flags=re.IGNORECASE,
-    )
-    if no_short_match:
-        policy_kwargs["allow_shorting"] = False
-        extracted_fields.add("allow_shorting")
-        extracted.append(
-            ExtractedRule(
-                field="allow_shorting",
-                value=False,
-                source_phrase=no_short_match.group(0).strip(),
-                description="Prohibit short selling (long-only)",
-            )
-        )
-    elif allow_short_match:
-        policy_kwargs["allow_shorting"] = True
-        extracted_fields.add("allow_shorting")
-        extracted.append(
-            ExtractedRule(
-                field="allow_shorting",
-                value=True,
-                source_phrase=allow_short_match.group(0).strip(),
-                description="Allow short selling",
-            )
-        )
-
-    # 10. Margin permission
-    no_margin_match = re.search(
-        r"\b(?:no\s+margin|cash[- ]only|forbid\s+margin|block\s+margin)\b",
-        source,
-        flags=re.IGNORECASE,
-    )
-    allow_margin_match = re.search(
-        r"\b(?:allow\s+margin|enable\s+margin|margin\s+allowed)\b",
-        source,
-        flags=re.IGNORECASE,
-    )
-    if no_margin_match:
-        policy_kwargs["allow_margin"] = False
-        extracted_fields.add("allow_margin")
-        extracted.append(
-            ExtractedRule(
-                field="allow_margin",
-                value=False,
-                source_phrase=no_margin_match.group(0).strip(),
-                description="Require sufficient settled cash (forbid margin borrowing)",
-            )
-        )
-    elif allow_margin_match:
-        policy_kwargs["allow_margin"] = True
-        extracted_fields.add("allow_margin")
-        extracted.append(
-            ExtractedRule(
-                field="allow_margin",
-                value=True,
-                source_phrase=allow_margin_match.group(0).strip(),
-                description="Allow margin buying power",
-            )
-        )
+    # 7-10. Clause-scoped negation-aware boolean directives
+    # (allow_market_orders, require_stop_loss, allow_shorting, allow_margin)
+    bool_values, bool_rules, bool_warnings = _parse_boolean_directives(source)
+    for field, val in bool_values.items():
+        policy_kwargs[field] = val
+        extracted_fields.add(field)
+    extracted.extend(bool_rules)
+    warnings.extend(bool_warnings)
 
     # 11. Symbol blocklist
     for blk_match in re.finditer(
@@ -1082,7 +1243,7 @@ def compile_natural_language_policy(
 
     # 13. Human confirmation threshold (Touch ID / biometric / human approval)
     confirm_match = re.search(
-        r"(?:require\s+(?:touch\s*id|biometric(?:\s+approval)?|human\s+(?:approval|confirmation)|1-?tap(?:\s+approval)?)\s+(?:above|over|exceeding)|(?:human\s+approval|touch\s*id|confirm\s+orders?)\s+(?:above|over|exceeding))\s*\$?(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])?",
+        r"(?:require\s+)?(?:touch\s*id|biometric(?:\s+approval)?|human\s+(?:approval|confirmation)|1-?tap(?:\s+approval)?|confirm(?:\s+orders?)?)\s+(?:above|over|exceeding|at\s+or\s+above|>=)\s*\$?(\d[\d,]*(?:\.\d+)?)\s*([kmbKMB])?",
         source,
         flags=re.IGNORECASE,
     )
@@ -1090,6 +1251,7 @@ def compile_natural_language_policy(
         thresh = _parse_usd_amount(confirm_match.group(1), confirm_match.group(2))
         if thresh > 0:
             human_confirm_above_usd = thresh
+            policy_kwargs["human_confirm_above_usd"] = thresh
             extracted_fields.add("human_confirm_above_usd")
             extracted.append(
                 ExtractedRule(
@@ -1149,8 +1311,6 @@ def compile_natural_language_policy(
     header_lines = [
         "# Compiled by ClearFills Deterministic Natural-Language Policy Compiler",
     ]
-    if human_confirm_above_usd is not None:
-        header_lines.append(f"# Desk setting: human_confirm_above_usd: {human_confirm_above_usd}")
     if allowed_symbols:
         header_lines.append(f"# Allowlisted symbols: {', '.join(allowed_symbols)}")
     minimal_dict = _render_minimal_policy_dict(

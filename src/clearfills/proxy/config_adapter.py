@@ -494,18 +494,20 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 )
             return type_map[type_norm]
 
+        has_mapped_order_type = any(
+            k in spec and spec[k] is not None and str(spec[k]).strip() != ""
+            for k in ("order_type", "type")
+        )
         mapped_raw_type = _arg_mapped("order_type", "type")
-        raw_arg_types: list[tuple[str, Any]] = []
-        for raw_key in ("order_type", "type", "orderType", "ord_type"):
-            candidate_val = arguments.get(raw_key)
-            if candidate_val is not None and str(candidate_val).strip() != "":
-                raw_arg_types.append((raw_key, candidate_val))
-
         parsed_types: list[OrderType] = []
-        if mapped_raw_type is not None and str(mapped_raw_type).strip() != "":
-            parsed_types.append(_parse_order_type_val(mapped_raw_type))
-        for _rk, rv in raw_arg_types:
-            parsed_types.append(_parse_order_type_val(rv))
+        if has_mapped_order_type:
+            if mapped_raw_type is not None and str(mapped_raw_type).strip() != "":
+                parsed_types.append(_parse_order_type_val(mapped_raw_type))
+        else:
+            for raw_key in ("order_type", "type", "orderType", "ord_type"):
+                candidate_val = arguments.get(raw_key)
+                if candidate_val is not None and str(candidate_val).strip() != "":
+                    parsed_types.append(_parse_order_type_val(candidate_val))
 
         if parsed_types:
             if len(set(parsed_types)) > 1:
@@ -904,20 +906,11 @@ def generate_starter_adapter_yaml(
         "orderbook",
         "order_book",
     )
-    _mutation_tokens = (
-        "place_",
-        "submit_",
-        "create_",
-        "modify_",
-        "replace_",
-        "cancel",
-        "withdraw",
-        "transfer",
-        "deposit",
-        "delete",
-        "close_",
-        "exercise_",
-        "execute_",
+    _mutation_token_re = re.compile(
+        r"(?:^|_|-)(?:place|submit|create|amend|edit|update|modify|replace|cancel|withdraw|transfer|deposit|delete|close|exercise|execute)(?:_|-|$)"
+    )
+    _blocked_mutation_prefix_re = re.compile(
+        r"^(?:amend|edit|update|delete)(?:_|-|[A-Z]|$)|(?:_|-)(?:amend|edit|update|delete)(?:_|-|$)",
     )
 
     for tool in tools:
@@ -931,7 +924,24 @@ def generate_starter_adapter_yaml(
         props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
         prop_names = {str(k).lower(): str(k) for k in props.keys()}
 
-        if any(tok in low for tok in ("cancel_all", "replace_", "modify_", "close_position", "close_all", "exercise_", "multi_leg", "withdraw", "transfer")):
+        if (
+            any(
+                tok in low
+                for tok in (
+                    "cancel_all",
+                    "replace_",
+                    "modify_",
+                    "close_position",
+                    "close_all",
+                    "exercise_",
+                    "multi_leg",
+                    "withdraw",
+                    "transfer",
+                )
+            )
+            or _blocked_mutation_prefix_re.search(name)
+            or _blocked_mutation_prefix_re.search(low)
+        ):
             unmapped_tools.append(name)
             continue
 
@@ -941,7 +951,7 @@ def generate_starter_adapter_yaml(
 
         is_read_prefix = low.startswith(
             ("get_", "list_", "fetch_", "read_", "show_", "search_", "lookup_", "describe_", "query_")
-        ) and not any(mtok in low for mtok in _mutation_tokens)
+        ) and not _mutation_token_re.search(low)
         if is_read_prefix:
             if (
                 low in _orders_list_names

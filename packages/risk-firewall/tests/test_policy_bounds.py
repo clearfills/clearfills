@@ -43,6 +43,13 @@ def test_optional_caps_cannot_be_turned_off() -> None:
     assert loosened_fields(_dump(), _dump(max_entries_per_session=2)) == []
 
 
+def test_human_confirm_above_usd_is_optional_lower_stricter() -> None:
+    assert loosened_fields(_dump(), _dump(human_confirm_above_usd=5000.0)) == []
+    assert loosened_fields(_dump(human_confirm_above_usd=5000.0), _dump(human_confirm_above_usd=2500.0)) == []
+    assert loosened_fields(_dump(human_confirm_above_usd=5000.0), _dump(human_confirm_above_usd=10000.0))
+    assert loosened_fields(_dump(human_confirm_above_usd=5000.0), _dump(human_confirm_above_usd=None))
+
+
 def test_booleans_lists_and_cutoffs() -> None:
     base = _dump(allow_shorting=False, require_stop_loss=True, allowed_venues=["ibkr", "paper"],
                  blocked_symbols=["GME"], no_entries_after_et="15:30", early_close_entry_cutoff_minutes=60)

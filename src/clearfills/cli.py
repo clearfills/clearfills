@@ -1,4 +1,4 @@
-"""Unified CLI for ClearFills (`clearfills init|link-desk|doctor|mcp|proxy|watch|sync|validate|redteam|benchmark|compile-policy|serve|prove|verify-proof`)."""
+"""Unified CLI for ClearFills (`clearfills init|link-desk|doctor|mcp|proxy|wrap|unwrap|watch|sync|validate|redteam|benchmark|compile-policy|serve|prove|verify-proof`)."""
 
 from __future__ import annotations
 
@@ -1626,6 +1626,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         MCPProxyEngine,
         PassivePortfolioProvider,
         SubprocessMCPClient,
+        apply_adapter_default_venues,
         build_proxy_report,
         format_demo_output,
         format_proxy_report,
@@ -1636,11 +1637,9 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         run_stdio_proxy,
     )
 
-    state_dir: Path = args.state_dir
-
     if args.demo:
         try:
-            demo_result = run_proxy_demo(state_dir=state_dir, policy_path=args.policy)
+            demo_result = run_proxy_demo(state_dir=args.state_dir, policy_path=args.policy)
         except (FileNotFoundError, ValueError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -1649,6 +1648,12 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         else:
             print(format_demo_output(demo_result))
         return 0 if demo_result.get("ok") else 1
+
+    state_dir: Path = (
+        args.state_dir
+        if args.state_dir is not None
+        else Path(os.environ.get("CLEARFILLS_DATA_DIR") or ".clearfills_proxy_state")
+    )
 
     if args.inspect:
         try:
@@ -1724,14 +1729,19 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
                 disable_confirm=args.no_confirm,
             )
             provider = PassivePortfolioProvider()
+            adapter = get_adapter(args.adapter, adapter_config=args.adapter_config)
+            effective_policy = apply_adapter_default_venues(
+                policy_cfg,
+                adapter,
+                adapter_name=args.adapter,
+            )
             service = FirewallService.from_data_dir(
                 data_dir=state_dir,
-                policy=policy_cfg.policy,
+                policy=effective_policy,
                 initialize_armed=True,
                 portfolio_provider=provider,
             )
             store = HeldOrderStore(state_dir / "held_orders.json")
-            adapter = get_adapter(args.adapter, adapter_config=args.adapter_config)
             upstream = SubprocessMCPClient(args.upstream)
             engine = MCPProxyEngine(
                 service=service,
@@ -1781,6 +1791,54 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+
+
+def _cmd_wrap(args: argparse.Namespace) -> int:
+    from clearfills.proxy.wrap import format_wrap_report, wrap_mcp_configs
+
+    try:
+        report = wrap_mcp_configs(
+            config_path=args.config,
+            server_name=args.server,
+            enforce=args.enforce,
+            policy_path=args.policy,
+            dry_run=args.dry_run,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_wrap_report(report))
+
+    if args.server and report.warnings:
+        return 1
+    return 0
+
+
+def _cmd_unwrap(args: argparse.Namespace) -> int:
+    from clearfills.proxy.wrap import format_wrap_report, unwrap_mcp_configs
+
+    try:
+        report = unwrap_mcp_configs(
+            config_path=args.config,
+            server_name=args.server,
+            dry_run=args.dry_run,
+        )
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(report.to_dict(), indent=2))
+    else:
+        print(format_wrap_report(report))
+
+    if args.server and report.warnings:
+        return 1
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1903,8 +1961,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_proxy.add_argument(
         "--state-dir",
         type=Path,
-        default=Path(os.environ.get("CLEARFILLS_DATA_DIR") or ".clearfills_proxy_state"),
-        help="State directory for authority keys, kill-switch, held orders, and SHA-256 ledger.",
+        default=None,
+        help="State directory for authority keys, kill-switch, held orders, and SHA-256 ledger (ephemeral temp dir for --demo if omitted).",
     )
     p_proxy.add_argument(
         "--confirm-above-usd",
@@ -1977,6 +2035,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_proxy.add_argument("--reject", default=None, metavar="HOLD_ID", help="Reject a held order ID.")
     p_proxy.add_argument("--reason", default="Rejected by operator", help="Reason when rejecting a held order.")
     p_proxy.add_argument("--json", action="store_true", help="Output --report as JSON.")
+
+    # wrap
+    p_wrap = sub.add_parser(
+        "wrap",
+        help="Auto-discover Claude, Cursor, and Codex MCP configs and wrap trading MCP servers with `clearfills proxy`.",
+    )
+    p_wrap.add_argument("--config", type=Path, default=None, help="Explicit path to MCP config (.json or .toml).")
+    p_wrap.add_argument("--server", default=None, help="Explicit MCP server name to wrap.")
+    p_wrap.add_argument(
+        "--enforce",
+        action="store_true",
+        help="Wrap in active enforcement mode (default: --observe shadow mode for safe onboarding).",
+    )
+    p_wrap.add_argument("--policy", type=Path, default=None, help="Optional policy YAML passed via --policy.")
+    p_wrap.add_argument("--dry-run", action="store_true", help="Preview config rewrites without modifying files.")
+    p_wrap.add_argument("--json", action="store_true", help="Output structured JSON report.")
+
+    # unwrap
+    p_unwrap = sub.add_parser(
+        "unwrap",
+        help="Restore ClearFills-wrapped MCP servers back to their original upstream command.",
+    )
+    p_unwrap.add_argument("--config", type=Path, default=None, help="Explicit path to MCP config (.json or .toml).")
+    p_unwrap.add_argument("--server", default=None, help="Specific wrapped MCP server name to unwrap.")
+    p_unwrap.add_argument("--dry-run", action="store_true", help="Preview unwrap changes without modifying files.")
+    p_unwrap.add_argument("--json", action="store_true", help="Output structured JSON report.")
 
     # watch
     p_watch = sub.add_parser("watch", help="Watch ClearFills Cloud for 1-Tap approved orders and execute via IBKR.")
@@ -2122,6 +2206,10 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_mcp(args, extra)
     if args.command == "proxy":
         return _cmd_proxy(args)
+    if args.command == "wrap":
+        return _cmd_wrap(args)
+    if args.command == "unwrap":
+        return _cmd_unwrap(args)
     if args.command == "watch":
         return _cmd_watch(args)
     if args.command == "sync":

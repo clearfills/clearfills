@@ -337,3 +337,108 @@ def test_compile_policy_negative_drawdown_max_notional_and_shell_warnings() -> N
     ):
         res_warn = compile_natural_language_policy(expanded_text)
         assert any("shell-expanded" in w and "single quotes" in w for w in res_warn.warnings), expanded_text
+
+
+def test_compile_policy_clause_scoped_negation_contradictions_and_touch_id_yaml(
+    tmp_path: Path,
+) -> None:
+    import yaml
+
+    # 1. Exact prompt negation-aware cases required by spec
+    r1 = compile_natural_language_policy("never allow market orders, no shorting, allow limit orders")
+    assert r1.policy.allow_market_orders is False
+    assert r1.policy.allow_shorting is False
+    assert r1.warnings == []
+    assert r1.self_test_passed is True
+
+    r2 = compile_natural_language_policy("do not allow shorting, allow margin")
+    assert r2.policy.allow_shorting is False
+    assert r2.policy.allow_margin is True
+    assert r2.warnings == []
+    assert r2.self_test_passed is True
+
+    r3 = compile_natural_language_policy("do not allow margin")
+    assert r3.policy.allow_margin is False
+    assert r3.warnings == []
+    assert r3.self_test_passed is True
+
+    r4 = compile_natural_language_policy("don't allow margin")
+    assert r4.policy.allow_margin is False
+    assert r4.warnings == []
+    assert r4.self_test_passed is True
+
+    r5 = compile_natural_language_policy("no market orders, require stop-loss")
+    assert r5.policy.allow_market_orders is False
+    assert r5.policy.require_stop_loss is True
+    assert r5.warnings == []
+    assert r5.self_test_passed is True
+
+    r6 = compile_natural_language_policy("never require stop-loss")
+    assert r6.policy.require_stop_loss is False
+    assert r6.warnings == []
+    assert r6.self_test_passed is True
+
+    # 2. Additional negation forms & double-negative stop-loss protection
+    for phrase in (
+        "cannot allow market orders",
+        "can't allow market orders",
+        "forbid market orders",
+        "ban market orders",
+        "prohibit market orders",
+        "disallow market orders",
+        "disable market orders",
+        "block market orders",
+        "prevent market orders",
+        "market orders not allowed",
+        "trade without market orders",
+    ):
+        res_neg = compile_natural_language_policy(phrase)
+        assert res_neg.policy.allow_market_orders is False, phrase
+        assert res_neg.self_test_passed is True, phrase
+
+    # Clause-positional negation: "allow market orders without stop loss" -> allow_market=True, require_stop=False
+    r_pos = compile_natural_language_policy("allow market orders without stop loss")
+    assert r_pos.policy.allow_market_orders is True
+    assert r_pos.policy.require_stop_loss is False
+
+    # Double negation: "forbid orders without stop-loss" -> require_stop_loss=True
+    r_dbl = compile_natural_language_policy("forbid orders without stop-loss")
+    assert r_dbl.policy.require_stop_loss is True
+    assert r_dbl.self_test_passed is True
+
+    # 3. Contradictory clauses fail safe AND emit explicit warning
+    r_contra_mkt = compile_natural_language_policy("allow market orders, never allow market orders")
+    assert r_contra_mkt.policy.allow_market_orders is False
+    assert any("contradictory" in w.lower() and "allow_market_orders" in w for w in r_contra_mkt.warnings)
+    assert r_contra_mkt.self_test_passed is True
+
+    r_contra_mkt_rev = compile_natural_language_policy("never allow market orders, allow market orders")
+    assert r_contra_mkt_rev.policy.allow_market_orders is False
+    assert any("contradictory" in w.lower() for w in r_contra_mkt_rev.warnings)
+
+    r_contra_short = compile_natural_language_policy("allow shorting and do not allow shorting")
+    assert r_contra_short.policy.allow_shorting is False
+    assert any("allow_shorting" in w for w in r_contra_short.warnings)
+
+    r_contra_stop = compile_natural_language_policy("never require stop-loss; require stop-loss")
+    assert r_contra_stop.policy.require_stop_loss is True
+    assert any("require_stop_loss" in w for w in r_contra_stop.warnings)
+
+    # 4. First-class human_confirm_above_usd in RiskPolicy & real YAML output
+    r_touch = compile_natural_language_policy("never allow market orders, no shorting, Touch ID above $5k")
+    assert r_touch.policy.allow_market_orders is False
+    assert r_touch.policy.allow_shorting is False
+    assert r_touch.policy.human_confirm_above_usd == 5_000.0
+    assert r_touch.human_confirm_above_usd == 5_000.0
+    assert r_touch.self_test_passed is True
+
+    parsed_yaml = yaml.safe_load(r_touch.yaml_text)
+    assert parsed_yaml["human_confirm_above_usd"] == 5_000.0
+    assert "# Desk setting:" not in r_touch.yaml_text
+
+    yaml_file = tmp_path / "touch_policy.yaml"
+    yaml_file.write_text(r_touch.yaml_text, encoding="utf-8")
+    loaded = RiskPolicy.from_yaml(yaml_file)
+    assert loaded.human_confirm_above_usd == 5_000.0
+    assert loaded.allow_market_orders is False
+    assert loaded.allow_shorting is False

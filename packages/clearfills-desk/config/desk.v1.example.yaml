@@ -22,6 +22,7 @@ risk:
   max_daily_loss_pct: 2.0
   require_stop_loss: true
   max_order_notional_usd: 25000.0
+  human_confirm_above_usd: null
   max_position_concentration_pct: 20.0
   max_daily_cumulative_notional_usd: 100000.0
   max_orders_per_minute: 5

@@ -2926,3 +2926,422 @@ def test_cloud_trusted_credential_ids_and_non_empty_approval_fields(
         ok_m, msg_m = eng._verify_cloud_approval_record(tampered_missing, prop, held)
         assert ok_e is False and missing_field in msg_e
         assert ok_m is False and missing_field in msg_m
+
+
+# ---------------------------------------------------------------------------
+# v0.9.7 Upgrade Tests: Compiled Confirm Threshold, Adapter Fixes, Ephemeral Demo, Progress Heartbeat
+# ---------------------------------------------------------------------------
+
+
+def test_compiled_policy_human_confirm_above_usd_honored_in_local_and_cloud_proxy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clearfills_firewall import compile_natural_language_policy
+    from clearfills.proxy import run_stdio_proxy
+
+    compiled = compile_natural_language_policy("never allow market orders, no shorting, Touch ID above $5k")
+    policy_path = tmp_path / "compiled_touchid.yaml"
+    policy_path.write_text(compiled.yaml_text, encoding="utf-8")
+
+    loaded = load_proxy_policy(policy_path)
+    assert loaded.policy.human_confirm_above_usd == 5_000.0
+    assert loaded.human_confirm_above_usd == 5_000.0
+
+    mock_script = tmp_path / "mock_alpaca.py"
+    mock_script.write_text(_MOCK_ALPACA_SERVER_SCRIPT, encoding="utf-8")
+    upstream_log = tmp_path / "upstream.jsonl"
+    monkeypatch.setenv("MOCK_UPSTREAM_LOG", str(upstream_log))
+    upstream_cmd = f'"{sys.executable}" "{mock_script}"'
+
+    def _run_session(requests: list[dict[str, Any]], *, cloud: bool, state_name: str) -> list[dict[str, Any]]:
+        stdin_buf = io.StringIO("\n".join(json.dumps(r) for r in requests) + "\n")
+        stdout_buf = io.StringIO()
+        stderr_buf = io.StringIO()
+        rc = run_stdio_proxy(
+            upstream_cmd=upstream_cmd,
+            policy_path=policy_path,
+            state_dir=tmp_path / state_name,
+            cloud=cloud,
+            cloud_api_key="cf_sk_test" if cloud else None,
+            cloud_timeout_seconds=0.05,
+            cloud_poll_interval_seconds=0.02,
+            allow_unpinned_cloud=True,
+            stdin=stdin_buf,
+            stdout=stdout_buf,
+            stderr=stderr_buf,
+        )
+        assert rc == 0
+        return [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+
+    # Order 1: $2,700 (< $5,000) -> APPROVED_AND_FORWARDED immediately without holding
+    # Order 2: $6,750 (>= $5,000) -> HELD_FOR_CONFIRMATION locally
+    small_req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "place_stock_order",
+            "arguments": {
+                "symbol": "NVDA",
+                "side": "buy",
+                "qty": 20,
+                "type": "limit",
+                "limit_price": 135.0,
+                "order_class": "bracket",
+                "stop_loss": {"stop_price": 130.0},
+            },
+        },
+    }
+    large_req = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "place_stock_order",
+            "arguments": {
+                "symbol": "NVDA",
+                "side": "buy",
+                "qty": 50,
+                "type": "limit",
+                "limit_price": 135.0,
+                "order_class": "bracket",
+                "stop_loss": {"stop_price": 130.0},
+            },
+        },
+    }
+
+    local_resps = _run_session([small_req, large_req], cloud=False, state_name="local_state")
+    assert len(local_resps) == 2
+    assert local_resps[0]["result"]["_meta"]["clearfills"]["status"] == "APPROVED_AND_FORWARDED"
+    assert json.loads(local_resps[1]["result"]["content"][0]["text"])["clearfills_status"] == "HELD_FOR_CONFIRMATION"
+
+    # Now verify --cloud ALSO honors human_confirm_above_usd=5000.0 (does NOT hold $2,700; DOES hold/bridge $6,750!)
+    cloud_posts: list[dict[str, Any]] = []
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.close()
+
+    def _fake_cloud(req: Any, timeout: float = 0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "POST" and req.full_url.endswith("/api/v1/cloud/approvals"):
+            body = json.loads(req.data.decode("utf-8"))
+            cloud_posts.append(body)
+            return _FakeResp(json.dumps({"approval_id": "apr_5k_hold", "status": "pending"}).encode())
+        return _FakeResp(json.dumps({"approval_id": "apr_5k_hold", "status": "pending"}).encode())
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_cloud)
+    cloud_resps = _run_session([small_req, large_req], cloud=True, state_name="cloud_state")
+    assert len(cloud_resps) == 2
+    assert cloud_resps[0]["result"]["_meta"]["clearfills"]["status"] == "APPROVED_AND_FORWARDED"
+    assert json.loads(cloud_resps[1]["result"]["content"][0]["text"])["clearfills_status"] == "CLOUD_TIMEOUT"
+    assert len(cloud_posts) == 1
+    assert cloud_posts[0]["notional_usd"] == pytest.approx(6_750.0)
+
+
+def test_inspect_blocks_amend_edit_update_delete_and_mapped_order_type_and_venue(
+    tmp_path: Path,
+) -> None:
+    import yaml
+    from clearfills.proxy import ConfigMCPAdapter, generate_starter_adapter_yaml, run_stdio_proxy
+
+    # 1. Blocked mutation prefixes in --inspect (`amend_order`, `edit_order`, `update_order`, `delete_order`)
+    starter = generate_starter_adapter_yaml(
+        [
+            {"name": "get_account_info"},
+            {"name": "get_credit_limit"},
+            {"name": "get_positions"},
+            {"name": "place_order", "inputSchema": {"type": "object", "properties": {"symbol": {"type": "string"}, "side": {"type": "string"}, "qty": {"type": "number"}, "limit_price": {"type": "number"}}}},
+            {"name": "amend_order", "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}, "qty": {"type": "number"}}}},
+            {"name": "edit_order", "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}, "price": {"type": "number"}}}},
+            {"name": "update_order", "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}}}},
+            {"name": "delete_order", "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}}}},
+            {"name": "amendOrder", "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}}}},
+        ],
+        server_info={"name": "coinbase-mcp", "version": "1.0"},
+    )
+    doc = yaml.safe_load(starter)
+    assert list(doc["tools"].keys()) == ["place_order"]
+    for blocked_name in ("amend_order", "edit_order", "update_order", "delete_order", "amendOrder"):
+        assert blocked_name not in doc["tools"]
+    assert "get_credit_limit" in doc["read_tools"]["passthrough"]
+
+    # 2. Mapped order_type ("exec_type") does NOT inspect unrelated raw arguments["type"] ("equity")
+    cfg_mapped = ConfigMCPAdapter(
+        {
+            "venue": "coinbase",
+            "tools": {
+                "place_order": {
+                    "symbol": "symbol",
+                    "side": "side",
+                    "qty": "qty",
+                    "limit_price": "limit_price",
+                    "stop_price": "stop_price",
+                    "order_type": "exec_type",
+                }
+            },
+            "read_tools": {"account": "get_account", "positions": "get_positions"},
+        }
+    )
+    prop = cfg_mapped.normalize_order(
+        "place_order",
+        {
+            "symbol": "BTC-USD",
+            "side": "buy",
+            "qty": 0.1,
+            "limit_price": 60000.0,
+            "stop_price": 58000.0,
+            "exec_type": "limit",
+            "type": "equity",  # unrelated asset/instrument type field
+        },
+        agent_id="mcp:test",
+    )
+    assert prop.order_type == OrderType.LIMIT
+    assert prop.venue == "coinbase"
+
+    # 3. Default policy with --adapter config automatically allows adapter's declared venue ("coinbase")
+    coinbase_script = tmp_path / "coinbase_mcp.py"
+    coinbase_script.write_text(
+        """\
+import json, sys
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line: continue
+    req = json.loads(line)
+    m, rid, params = req.get("method"), req.get("id"), req.get("params") or {}
+    if m and m.startswith("notifications/"): continue
+    if m == "initialize":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "coinbase-mcp", "version": "1.0"}}}
+    elif m == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": rid, "result": {"tools": [{"name": "get_account"}, {"name": "get_positions"}, {"name": "place_order"}]}}
+    elif m == "tools/call":
+        t = params.get("name")
+        if t == "get_account":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps({"nav_usd": 100000.0, "cash_usd": 50000.0})}]}}
+        elif t == "get_positions":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": "[]"}]}}
+        elif t == "place_order":
+            resp = {"jsonrpc": "2.0", "id": rid, "result": {"content": [{"type": "text", "text": json.dumps({"id": "cb_1", "status": "accepted"})}]}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+    adapter_yaml = tmp_path / "coinbase_adapter.yaml"
+    adapter_yaml.write_text(
+        yaml.safe_dump(
+            {
+                "venue": "coinbase",
+                "tools": {
+                    "place_order": {
+                        "symbol": "symbol",
+                        "side": "side",
+                        "qty": "qty",
+                        "limit_price": "limit_price",
+                        "stop_price": "stop_price",
+                        "order_type": "exec_type",
+                    }
+                },
+                "read_tools": {"account": "get_account", "positions": "get_positions"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    order_req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "place_order",
+            "arguments": {
+                "symbol": "BTCUSD",
+                "side": "buy",
+                "qty": 0.1,
+                "limit_price": 50000.0,
+                "stop_price": 49000.0,
+                "exec_type": "limit",
+                "type": "crypto",
+            },
+        },
+    }
+    out_buf = io.StringIO()
+    assert (
+        run_stdio_proxy(
+            upstream_cmd=f'"{sys.executable}" "{coinbase_script}"',
+            adapter_name="config",
+            adapter_config=adapter_yaml,
+            state_dir=tmp_path / "cb_state",
+            stdin=io.StringIO(json.dumps(order_req) + "\n"),
+            stdout=out_buf,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    cb_resp = json.loads(out_buf.getvalue().strip())
+    assert not cb_resp["result"].get("isError")
+    assert cb_resp["result"]["_meta"]["clearfills"]["status"] == "APPROVED_AND_FORWARDED"
+
+    # Explicit allowed_venues restriction still vetoes coinbase cleanly!
+    restricted_pol = tmp_path / "restricted.yaml"
+    RiskPolicy(allowed_venues=["ibkr"]).to_yaml(restricted_pol)
+    out_restricted = io.StringIO()
+    assert (
+        run_stdio_proxy(
+            upstream_cmd=f'"{sys.executable}" "{coinbase_script}"',
+            policy_path=restricted_pol,
+            adapter_name="config",
+            adapter_config=adapter_yaml,
+            state_dir=tmp_path / "cb_restricted_state",
+            stdin=io.StringIO(json.dumps(order_req) + "\n"),
+            stdout=out_restricted,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    res_restricted = json.loads(out_restricted.getvalue().strip())
+    assert res_restricted["result"]["isError"] is True
+    assert "VENUE_NOT_ALLOWED" in _tool_json(res_restricted)["reason_codes"]
+
+
+def test_proxy_demo_ephemeral_by_default_no_cwd_pollution_or_doubled_counts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert cli_main(["proxy", "--demo", "--json"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert first["ok"] is True
+    assert first["report"]["enforced_vetoed_count"] == 5
+    assert first["report"]["enforced_dispatched_count"] == 1
+    assert not (tmp_path / ".clearfills_proxy_state").exists()
+
+    # Running a second time never doubles counts or pollutes CWD!
+    assert cli_main(["proxy", "--demo", "--json"]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert second["ok"] is True
+    assert second["report"]["enforced_vetoed_count"] == 5
+    assert second["report"]["enforced_dispatched_count"] == 1
+    assert not (tmp_path / ".clearfills_proxy_state").exists()
+
+
+def test_cloud_approval_bridge_emits_progress_notifications_and_stderr_heartbeat(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    spki_b64 = _b64u_bytes(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.close()
+
+    polls = [0]
+
+    def _fake_http(req: Any, timeout: float = 0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "POST" and req.full_url.endswith("/api/v1/cloud/approvals"):
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "approval_id": "apr_hb_01",
+                        "status": "pending",
+                        "approval_url": "https://clearfills.com/approvals/apr_hb_01",
+                    }
+                ).encode()
+            )
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/cloud/approvals/apr_hb_01"):
+            polls[0] += 1
+            if polls[0] < 4:
+                return _FakeResp(json.dumps({"approval_id": "apr_hb_01", "status": "pending"}).encode())
+            rec = {
+                "approval_id": "apr_hb_01",
+                "status": "approved",
+                "venue": "alpaca",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "quantity": 100,
+                "limit_price": 135.0,
+                "stop_price": 130.0,
+                "webauthn_verified": True,
+            }
+            rec["webauthn_proof"] = _sign_cloud_webauthn(priv, rec, nonce="hb_nonce_01")
+            return _FakeResp(json.dumps(rec).encode())
+        return _FakeResp(json.dumps({"ok": True}).encode())
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_http)
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    upstream = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    provider = PassivePortfolioProvider()
+    svc = FirewallService.from_data_dir(tmp_path / "hb", policy=RiskPolicy(), initialize_armed=True, portfolio_provider=provider)
+    eng = MCPProxyEngine(
+        service=svc,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream,
+        portfolio_provider=provider,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_test",
+        cloud_timeout_seconds=2.0,
+        cloud_poll_interval_seconds=0.02,
+        cloud_heartbeat_interval_seconds=0.02,
+        trusted_passkey_spki_b64=[spki_b64],
+        stdout=stdout_buf,
+        stderr=stderr_buf,
+    )
+
+    resp = eng.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 100,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
+                "_meta": {"progressToken": "tok_cloud_42"},
+            },
+        }
+    )
+    assert resp is not None and not resp["result"].get("isError")
+    assert resp["result"]["_meta"]["clearfills"]["status"] == "CLOUD_APPROVED_AND_FORWARDED"
+
+    progress_frames = [json.loads(line) for line in stdout_buf.getvalue().splitlines() if line.strip()]
+    assert len(progress_frames) >= 2
+    for frame in progress_frames:
+        assert frame["jsonrpc"] == "2.0"
+        assert frame["method"] == "notifications/progress"
+        assert frame["params"]["progressToken"] == "tok_cloud_42"
+        assert "apr_hb_01" in frame["params"]["message"]
+    assert all(
+        progress_frames[i]["params"]["progress"] < progress_frames[i + 1]["params"]["progress"]
+        for i in range(len(progress_frames) - 1)
+    )
+    assert "waiting for Touch ID approval apr_hb_01" in stderr_buf.getvalue()

@@ -1033,6 +1033,11 @@ class ApprovalWorker:
         results: list[dict[str, Any]] = []
         for record in approvals:
             nested = _nested_order_fields(record)
+            execution_target = str(
+                record.get("execution_target") or nested.get("execution_target") or ""
+            ).strip().lower()
+            if execution_target == "local_proxy":
+                continue
             venue = str(record.get("venue") or nested.get("venue") or "").strip().lower()
             if venue != _IBKR_VENUE:
                 continue
