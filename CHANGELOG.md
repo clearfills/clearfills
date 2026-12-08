@@ -2,6 +2,26 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.5 (2026-12-08)
+
+### Security
+- **Fail-closed `--cloud` WebAuthn pinning & SPKI sync (`clearfills proxy --cloud`, `clearfills link-desk`):**
+  - `MCPProxyEngine` now fails closed (`CLOUD_PASSKEY_NOT_PINNED`) when `--cloud` is enabled without locally pinned `trusted_passkey_spki_b64` keys unless `--allow-unpinned-cloud` is explicitly passed (paper/dev only).
+  - `clearfills proxy --cloud` includes `"execution_target": "local_proxy"` when creating Cloud approvals so ClearFills Cloud performs Touch ID approval without attempting Cloud broker execution.
+  - `clearfills link-desk --verify-cloud` extracts and validates `passkey_spkis` (and fallback `trusted_passkey_spki_b64` / `passkeys`, whether string, list, or nested dict) from `GET /api/v1/cloud/me` and pins them into `.clearfills.yaml`.
+- **Closed two trust-boundary bypasses in `clearfills_desk.mcp_server.BrokerMCPServer`:**
+  - Removed the LLM-supplied `human_confirmed=True` boolean bypass in `execute_attested_order`; over-threshold orders fail closed with `HOLD_FOR_HUMAN_APPROVAL` unless backed by an out-of-band Cloud approval (`execute_approved_order`) or a cryptographically verified WebAuthn passkey assertion against pinned `operator_passkey_spki_b64`.
+  - `preview_order` never allows caller-supplied `arguments["portfolio"]` to override the broker adapter when connected (`self.adapter.build_portfolio_snapshot()` is always used); when no broker adapter is connected, previews return `simulation_only: true` and refuse to mint live-dispatchable attestations.
+- **Options `100x` contract multiplier & Alpaca bracket/cancel hardening:**
+  - `clearfills_firewall` now applies the standard 100x contract multiplier for `VenueType.OPTIONS` across order notional, risk per trade, portfolio heat, Kelly sizing, position market value, and daily cumulative notional tracking.
+  - `AlpacaMCPAdapter` enforces real Alpaca bracket stop-loss structure (`order_class == "bracket"` with nested `stop_loss: {"stop_price": ...}`) when `policy.require_stop_loss` is True, rejecting bare unbracketed `stop_price` arguments.
+  - `MCPProxyEngine` / `AlpacaMCPAdapter` now permit safe `cancel_order` / `cancel_order_by_id` on unfilled non-stop orders (verifying via upstream order lookup when available and blocking protective stop-loss or filled order cancellation) while keeping `replace_order`, `modify_order`, `cancel_all_orders`, `close_position`, `close_all_positions`, `exercise_options_position`, and `place_multi_leg_option_order` blocked.
+
+### Added
+- **`clearfills proxy --demo`:** Zero-dependency 6-scenario adversarial agent walkthrough against an in-process mock broker MCP upstream (prompt-injected market order, 10x fat-finger, missing stop-loss, blocked `TQQQ`, unknown tool blocked, valid limit+bracket order allowed) that writes a SHA-256 hash-chained ledger in `--state-dir` and prints blocked vs. allowed exposure in `--report`.
+- **Universal Declarative MCP Adapter (`--adapter config` + `--adapter-config <yaml>` + `clearfills proxy --inspect <cmd>`):** Map arbitrary broker MCP schemas (IBKR, Kalshi, Polymarket, Coinbase, FastMCP) via YAML while keeping all unmapped tools default-deny (`BLOCKED_UNKNOWN_TOOL`), and auto-generate starter YAML mappings from `tools/list` via `--inspect`.
+- **Clean `compile-policy` output:** `compile_natural_language_policy` now matches `"limit only"` and `"no market"`, and omits Canadian HoldCo/CCPC/PFIC defaults (`pfic_symbols`) from compiled YAML unless Canadian/HoldCo tax keywords or `--pack ca-holdco` are requested.
+
 ## 0.9.4 (2026-12-08)
 
 ### Security

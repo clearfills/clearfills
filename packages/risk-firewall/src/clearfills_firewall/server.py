@@ -236,6 +236,7 @@ class FirewallService:
         *,
         force_server_clock: bool = False,
         principal: Optional[dict[str, Any]] = None,
+        audit_metadata: Optional[dict[str, Any]] = None,
     ) -> RiskDecision:
         """Evaluate proposal, issue Ed25519 attestation if approved, and append to audit ledger.
 
@@ -286,6 +287,7 @@ class FirewallService:
                     "attestation_id": None,
                     "order_hash": canonical_order_hash(effective_proposal),
                     **_principal_entry(principal),
+                    **(dict(audit_metadata) if audit_metadata else {}),
                 },
             )
             return decision
@@ -367,6 +369,7 @@ class FirewallService:
                 "attestation_id": decision.attestation.attestation_id if decision.attestation else None,
                 "order_hash": decision.attestation.order_hash if decision.attestation else canonical_order_hash(effective_proposal),
                 **_principal_entry(principal),
+                **(dict(audit_metadata) if audit_metadata else {}),
             },
         )
         return decision

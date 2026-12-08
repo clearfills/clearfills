@@ -611,12 +611,77 @@ def _run_compiled_policy_self_test(
     return all_passed, summary, checks
 
 
-def compile_natural_language_policy(text: str) -> CompiledPolicyResult:
+_CA_HOLDCO_TAX_RE = re.compile(
+    r"\b(?:ca[- ]?holdco|holdco|ccpc|cra|pfic|form\s*8621|superficial\s+loss|canadian(?:\s+tax)?|non[- ]?us\s+(?:etfs?|funds?))\b",
+    re.IGNORECASE,
+)
+
+_CORE_YAML_FIELDS: tuple[str, ...] = (
+    "policy_version",
+    "max_order_notional_usd",
+    "max_risk_per_trade_pct",
+    "max_total_heat_pct",
+    "max_daily_loss_pct",
+    "max_open_positions",
+    "require_stop_loss",
+    "allow_market_orders",
+    "allow_shorting",
+    "allow_margin",
+)
+
+_TAX_COMPLIANCE_FIELDS: frozenset[str] = frozenset(
+    {
+        "is_us_tax_person",
+        "pfic_symbols",
+        "recent_loss_sale_symbols",
+        "wash_sale_restricted_symbols",
+        "insider_blackout_windows",
+    }
+)
+
+
+def _render_minimal_policy_dict(
+    policy: RiskPolicy,
+    *,
+    extracted_fields: set[str],
+    include_ca_holdco: bool,
+) -> dict[str, Any]:
+    """Build a clean, minimal YAML-ready policy dict without noisy unused defaults."""
+    full = policy.model_dump(mode="json")
+    defaults = RiskPolicy().model_dump(mode="json")
+    out: dict[str, Any] = {}
+
+    for key in _CORE_YAML_FIELDS:
+        out[key] = full[key]
+
+    for key, val in full.items():
+        if key in out:
+            continue
+        if key in _TAX_COMPLIANCE_FIELDS:
+            if include_ca_holdco and key in {"is_us_tax_person", "pfic_symbols"}:
+                out[key] = val
+            elif val != defaults.get(key):
+                out[key] = val
+            continue
+        if key in extracted_fields or val != defaults.get(key):
+            out[key] = val
+    return out
+
+
+def compile_natural_language_policy(
+    text: str,
+    *,
+    pack: Optional[str] = None,
+) -> CompiledPolicyResult:
     """Deterministically compile plain-English risk rules into a validated `RiskPolicy`.
 
     Zero LLM calls. Uses pure-Python pattern extraction and immediately runs a
     mini adversarial self-test against `FirewallService` to prove enforcement.
     """
+    pack_norm = (pack or "").strip().lower()
+    if pack_norm not in {"", "default", "ca-holdco"}:
+        raise ValueError(f"Unsupported policy pack {pack!r}; expected 'default' or 'ca-holdco'.")
+
     source = (text or "").strip()
     extracted: list[ExtractedRule] = []
     warnings: list[str] = []
@@ -793,7 +858,7 @@ def compile_natural_language_policy(text: str) -> CompiledPolicyResult:
 
     # 7. Order type (limit-only vs allow market orders)
     limit_only_match = re.search(
-        r"\b(?:limit\s+orders?\s+only|only\s+limit\s+orders?|no\s+market\s+orders?|block\s+market\s+orders?|forbid\s+market\s+orders?)\b",
+        r"\b(?:limit(?:\s+orders?)?\s+only|only\s+limit(?:\s+orders?)?|no\s+market(?:\s+orders?)?|block\s+market(?:\s+orders?)?|forbid\s+market(?:\s+orders?)?)\b",
         source,
         flags=re.IGNORECASE,
     )
@@ -999,6 +1064,22 @@ def compile_natural_language_policy(text: str) -> CompiledPolicyResult:
                 )
             )
 
+    # 14. Optional Canadian HoldCo / CCPC / PFIC compliance pack
+    ca_holdco_match = _CA_HOLDCO_TAX_RE.search(source)
+    include_ca_holdco = pack_norm == "ca-holdco" or ca_holdco_match is not None
+    if include_ca_holdco:
+        policy_kwargs["is_us_tax_person"] = True
+        extracted_fields.add("is_us_tax_person")
+        extracted_fields.add("pfic_symbols")
+        extracted.append(
+            ExtractedRule(
+                field="pfic_symbols",
+                value=RiskPolicy().pfic_symbols,
+                source_phrase=ca_holdco_match.group(0).strip() if ca_holdco_match else "--pack ca-holdco",
+                description="Enable Canadian HoldCo / PFIC (IRS Form 8621) cross-border ETF restrictions",
+            )
+        )
+
     # Effective single-order cap before allowlist sleeve encoding
     effective_order_cap_usd = float(policy_kwargs.get("max_order_notional_usd", 50_000.0))
 
@@ -1032,7 +1113,7 @@ def compile_natural_language_policy(text: str) -> CompiledPolicyResult:
     policy_kwargs["policy_version"] = "compiled-1.0.0"
     policy = RiskPolicy(**policy_kwargs)
 
-    # Render clean RiskPolicy YAML (always valid for RiskPolicy.from_yaml)
+    # Render clean, minimal RiskPolicy YAML (always valid for RiskPolicy.from_yaml)
     header_lines = [
         "# Compiled by ClearFills Deterministic Natural-Language Policy Compiler",
     ]
@@ -1040,10 +1121,15 @@ def compile_natural_language_policy(text: str) -> CompiledPolicyResult:
         header_lines.append(f"# Desk setting: human_confirm_above_usd: {human_confirm_above_usd}")
     if allowed_symbols:
         header_lines.append(f"# Allowlisted symbols: {', '.join(allowed_symbols)}")
-    yaml_body = yaml.safe_dump(policy.model_dump(mode="json"), sort_keys=False)
+    minimal_dict = _render_minimal_policy_dict(
+        policy,
+        extracted_fields=extracted_fields,
+        include_ca_holdco=include_ca_holdco,
+    )
+    yaml_body = yaml.safe_dump(minimal_dict, sort_keys=False)
     yaml_text = "\n".join(header_lines) + "\n" + yaml_body
 
-    json_dict = policy.model_dump(mode="json")
+    json_dict = minimal_dict
 
     self_test_passed, self_test_summary, self_test_checks = _run_compiled_policy_self_test(
         policy=policy,

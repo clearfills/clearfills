@@ -17,20 +17,42 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Optional, TextIO
+from typing import Any, Callable, Iterator, Optional, TextIO
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover (Windows fallback)
+    fcntl = None  # type: ignore[assignment]
 
 from pydantic import ValidationError
 
-from clearfills_firewall import PortfolioSnapshot, SignedAttestation, TradeProposal
+from clearfills_firewall import (
+    FirewallService,
+    PortfolioSnapshot,
+    SignedAttestation,
+    TradeProposal,
+    VenueType,
+    evaluate_proposal,
+)
 from clearfills_firewall.mcp_server import client_header_value, client_info_from_initialize
 
 from .ibkr import IBKRExecutionAdapter, LiveExecutionSafetyError
 from .runtime import DeskConfig, DeskRuntime
+from .webauthn_verifier import (
+    DEFAULT_WEBAUTHN_ORIGIN,
+    DEFAULT_WEBAUTHN_RP_ID,
+    extract_client_challenge,
+    extract_credential_id,
+    extract_webauthn_assertion,
+    verify_webauthn_assertion,
+)
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 _MAX_CACHED_ATTESTATIONS = 256
@@ -65,8 +87,9 @@ BROKER_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "preview_order",
         "description": (
             "Evaluate a TradeProposal through clearfills-firewall (enforcing sleeve policies, risk caps, "
-            "and kill-switch) plus IBKR whatIf margin/commission preview. Returns a single-use Ed25519 "
-            "attestation_id and exact order_summary without submitting an order."
+            "and kill-switch) plus IBKR whatIf margin/commission preview. When connected to a broker adapter, "
+            "live portfolio state is always read from the broker (caller portfolio overrides are ignored). "
+            "Returns a single-use Ed25519 attestation_id and exact order_summary without submitting an order."
         ),
         "inputSchema": {
             "type": "object",
@@ -74,10 +97,6 @@ BROKER_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "proposal": {
                     "type": "object",
                     "description": "TradeProposal object (agent_id, venue, symbol, side, order_type, quantity, limit_price, stop_price, target_price, confidence, reasoning_trace).",
-                },
-                "portfolio": {
-                    "type": "object",
-                    "description": "Optional PortfolioSnapshot override; when omitted, live portfolio is fetched from IBKR.",
                 },
             },
             "required": ["proposal"],
@@ -87,7 +106,8 @@ BROKER_TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "execute_attested_order",
         "description": (
             "Verify the single-use Ed25519 attestation from preview_order and submit the limit/bracket "
-            "order to the IBKR Gateway. Orders at or above human_confirm_above_usd require human_confirmed=true."
+            "order to the IBKR Gateway. Orders at or above human_confirm_above_usd require out-of-band "
+            "human approval via Touch ID / ApprovalWorker (`execute_approved_order` or a verified passkey assertion)."
         ),
         "inputSchema": {
             "type": "object",
@@ -98,10 +118,9 @@ BROKER_TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "object",
                     "description": "Optional full SignedAttestation JSON (otherwise resolved from preview_order cache by attestation_id).",
                 },
-                "human_confirmed": {
-                    "type": "boolean",
-                    "default": False,
-                    "description": "Must be true after showing preview_order summary to the human when order notional >= human_confirm_above_usd.",
+                "passkey_assertion": {
+                    "type": "object",
+                    "description": "Optional signed WebAuthn passkey assertion for out-of-band over-threshold approval.",
                 },
             },
             "required": ["proposal", "attestation_id"],
@@ -176,14 +195,17 @@ class BrokerMCPServer:
 
     def __init__(
         self,
-        adapter: IBKRExecutionAdapter,
+        adapter: Optional[IBKRExecutionAdapter] = None,
         *,
+        runtime: Optional[DeskRuntime] = None,
         cloud_api_key: Optional[str] = None,
         cloud_api_url: Optional[str] = None,
         cloud_transport: Optional[Callable[[str, str, Optional[dict[str, Any]]], Any]] = None,
     ) -> None:
+        if adapter is None and runtime is None:
+            raise ValueError("BrokerMCPServer requires either adapter or runtime.")
         self.adapter = adapter
-        self.runtime = adapter.runtime
+        self.runtime = runtime if runtime is not None else adapter.runtime  # type: ignore[union-attr]
         self._cloud_api_key = cloud_api_key
         self._cloud_api_url = cloud_api_url
         self._cloud_transport = cloud_transport
@@ -253,6 +275,119 @@ class BrokerMCPServer:
         while len(self._attestation_cache) > _MAX_CACHED_ATTESTATIONS:
             self._attestation_cache.popitem(last=False)
 
+    @property
+    def _execution_mode(self) -> str:
+        if self.adapter is not None:
+            return self.adapter.execution_mode
+        return str(self.runtime.config.execution_mode)
+
+    def _require_adapter(self) -> IBKRExecutionAdapter:
+        if self.adapter is None:
+            raise RuntimeError("No broker adapter is connected.")
+        return self.adapter
+
+    @contextmanager
+    def _state_file_lock(self, target_path: Path) -> Iterator[None]:
+        if fcntl is None:
+            yield
+            return
+        lock_path = target_path.parent / f".{target_path.name}.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _read_json_atomic(path: Path, default: Any) -> Any:
+        if not path.exists():
+            return default
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return default
+        return json.loads(raw)
+
+    @staticmethod
+    def _write_json_atomic_0600(path: Path, data: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, sort_keys=True, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}_", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+            os.chmod(path, 0o600)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    def _verify_webauthn_record(self, record: dict[str, Any]) -> tuple[bool, str]:
+        """Verify WebAuthn assertion against locally pinned SPKIs with persistent replay protection."""
+        pinned_keys = list(getattr(self.runtime.config, "operator_passkey_spki_b64", []) or [])
+        if not pinned_keys:
+            return False, "No locally pinned operator_passkey_spki_b64 configured for passkey verification."
+        assertion = extract_webauthn_assertion(record)
+        if assertion is None:
+            return False, "Missing WebAuthn passkey assertion."
+
+        state_dir = self.runtime.state_dir / "firewall"
+        challenges_path = state_dir / "spent_passkey_challenges.json"
+        counts_path = state_dir / "passkey_sign_counts.json"
+        ch = extract_client_challenge(assertion)
+        rp_id = getattr(self.runtime.config, "webauthn_rp_id", DEFAULT_WEBAUTHN_RP_ID) or DEFAULT_WEBAUTHN_RP_ID
+        origin = getattr(self.runtime.config, "webauthn_origin", DEFAULT_WEBAUTHN_ORIGIN) or DEFAULT_WEBAUTHN_ORIGIN
+        trusted_creds = list(getattr(self.runtime.config, "trusted_credential_ids", []) or []) or None
+
+        with self._state_file_lock(challenges_path):
+            raw_ch = self._read_json_atomic(challenges_path, [])
+            if not isinstance(raw_ch, list) or not all(isinstance(x, str) and x for x in raw_ch):
+                return False, "Corrupted spent_passkey_challenges.json state (fail closed)."
+            spent_challenges = set(raw_ch)
+            if ch and ch in spent_challenges:
+                return False, "Replayed WebAuthn passkey challenge rejected."
+
+            with self._state_file_lock(counts_path):
+                raw_sc = self._read_json_atomic(counts_path, {})
+                if not isinstance(raw_sc, dict):
+                    return False, "Corrupted passkey_sign_counts.json state (fail closed)."
+                sign_counts: dict[str, int] = {}
+                for k, v in raw_sc.items():
+                    if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                        return False, "Invalid passkey_sign_counts.json state (fail closed)."
+                    sign_counts[k] = v
+                raw_cred_id = extract_credential_id(assertion)
+                fallback_sc = sign_counts.get(raw_cred_id, 0) if raw_cred_id else sign_counts.get("__default__", 0)
+                res = verify_webauthn_assertion(
+                    record,
+                    pinned_keys,
+                    expected_rp_id=rp_id,
+                    expected_origin=origin,
+                    trusted_credential_ids=trusted_creds,
+                    current_sign_count=fallback_sc,
+                    current_sign_counts=sign_counts,
+                )
+                if not res.verified:
+                    return False, res.detail
+                if ch:
+                    spent_challenges.add(ch)
+                    self._write_json_atomic_0600(challenges_path, sorted(spent_challenges))
+                if res.new_sign_count is not None:
+                    save_key = raw_cred_id or res.key_fingerprint or "__default__"
+                    sign_counts[save_key] = res.new_sign_count
+                    self._write_json_atomic_0600(counts_path, sign_counts)
+        return True, "OK"
+
+    def _execute_verified_order(self, proposal: TradeProposal, attestation: SignedAttestation) -> dict[str, Any]:
+        receipt = self._require_adapter().submit_attested_order(proposal=proposal, attestation=attestation)
+        self._attestation_cache.pop(attestation.attestation_id, None)
+        return receipt.model_dump(mode="json")
+
     def _build_order_summary(
         self,
         proposal: TradeProposal,
@@ -260,7 +395,7 @@ class BrokerMCPServer:
         sleeve: str,
     ) -> dict[str, Any]:
         return {
-            "execution_mode": self.adapter.execution_mode,
+            "execution_mode": self._execution_mode,
             "venue": proposal.venue,
             "symbol": proposal.symbol.upper(),
             "side": proposal.side.value,
@@ -291,7 +426,7 @@ class BrokerMCPServer:
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
                     "serverInfo": {
-                        "name": f"clearfills-desk-broker-{self.adapter.execution_mode}",
+                        "name": f"clearfills-desk-broker-{self._execution_mode}",
                         "version": "0.1.0",
                     },
                 },
@@ -311,14 +446,14 @@ class BrokerMCPServer:
     def _dispatch_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         try:
             if tool_name == "get_portfolio":
-                return _tool_result(self.adapter.get_portfolio())
+                return _tool_result(self._require_adapter().get_portfolio())
 
             if tool_name == "get_quote":
                 symbol = str(arguments.get("symbol", "")).strip()
                 if not symbol:
                     return _tool_result({"error": "VALIDATION_ERROR", "detail": "symbol is required"}, is_error=True)
                 return _tool_result(
-                    self.adapter.get_quote(
+                    self._require_adapter().get_quote(
                         symbol,
                         exchange=str(arguments.get("exchange") or "SMART"),
                         currency=str(arguments["currency"]) if arguments.get("currency") else None,
@@ -331,14 +466,73 @@ class BrokerMCPServer:
                 except (ValidationError, TypeError) as exc:
                     return _tool_result({"error": "VALIDATION_ERROR", "detail": str(exc)}, is_error=True)
 
-                if arguments.get("portfolio") is not None:
+                simulation_only = False
+                portfolio: Optional[PortfolioSnapshot] = None
+                if self.adapter is not None:
+                    try:
+                        # Always read authoritative live snapshot from connected broker adapter;
+                        # never allow caller-supplied arguments["portfolio"] to override it.
+                        portfolio = self.adapter.build_portfolio_snapshot()
+                    except LiveExecutionSafetyError:
+                        raise
+                    except (ConnectionError, TimeoutError, OSError, RuntimeError) as exc:
+                        if arguments.get("portfolio") is None:
+                            raise
+                        simulation_only = True
+                        sim_reason = str(exc) or type(exc).__name__
+                else:
+                    simulation_only = True
+                    sim_reason = "No broker adapter connected"
+
+                if simulation_only:
+                    if arguments.get("portfolio") is None:
+                        return _tool_result(
+                            {
+                                "error": "BROKER_NOT_CONNECTED",
+                                "simulation_only": True,
+                                "attestation_minted": False,
+                                "attestation_id": None,
+                                "detail": "No broker adapter is connected and no simulation portfolio was provided.",
+                            },
+                            is_error=True,
+                        )
                     try:
                         portfolio = PortfolioSnapshot.model_validate(arguments["portfolio"])
                     except (ValidationError, TypeError) as exc:
                         return _tool_result({"error": "VALIDATION_ERROR", "detail": str(exc)}, is_error=True)
-                else:
-                    portfolio = self.adapter.build_portfolio_snapshot()
 
+                    from clearfills_firewall import KillSwitch
+
+                    fw_ks = getattr(self.runtime.firewall, "kill_switch", None)
+                    ks = fw_ks if isinstance(fw_ks, KillSwitch) else KillSwitch(self.runtime.state_dir / "firewall" / "killswitch.json")
+                    decision = evaluate_proposal(
+                        proposal=proposal,
+                        portfolio=portfolio,
+                        policy=self.runtime.config.risk,
+                        kill_switch=ks,
+                    )
+                    notional_usd = float(decision.metrics.get("order_notional_usd") or 0.0)
+                    sleeve = str(decision.metrics.get("sleeve") or "active_trading")
+                    summary = self._build_order_summary(proposal, notional_usd, sleeve)
+                    return _tool_result(
+                        {
+                            "approved": bool(decision.approved),
+                            "status": decision.status.value,
+                            "simulation_only": True,
+                            "attestation_minted": False,
+                            "attestation_id": None,
+                            "proposal_id": proposal.proposal_id,
+                            "reason_codes": decision.reason_codes,
+                            "reasons": decision.reasons,
+                            "metrics": decision.metrics,
+                            "what_if": {"available": False, "reason": f"simulation_only ({sim_reason})"},
+                            "order_summary": summary,
+                            "message": "Simulation-only preview (no broker adapter connected); live-dispatchable attestation was NOT minted.",
+                        }
+                    )
+
+                assert portfolio is not None
+                assert self.adapter is not None
                 decision = self.runtime.evaluate_proposal(proposal=proposal, portfolio=portfolio)
                 notional_usd = float(decision.metrics.get("order_notional_usd") or 0.0)
                 sleeve = str(decision.metrics.get("sleeve") or "active_trading")
@@ -349,6 +543,7 @@ class BrokerMCPServer:
                         {
                             "approved": False,
                             "status": decision.status.value,
+                            "simulation_only": False,
                             "reason_codes": decision.reason_codes,
                             "reasons": decision.reasons,
                             "metrics": decision.metrics,
@@ -364,6 +559,7 @@ class BrokerMCPServer:
                 preview_payload: dict[str, Any] = {
                     "approved": True,
                     "status": decision.status.value,
+                    "simulation_only": False,
                     "proposal_id": proposal.proposal_id,
                     "attestation_id": decision.attestation.attestation_id,
                     "expires_at": decision.attestation.expires_at.isoformat(),
@@ -391,7 +587,7 @@ class BrokerMCPServer:
                         "sleeve": sleeve,
                         "agent_id": proposal.agent_id,
                         "venue": proposal.venue,
-                        "execution_mode": self.adapter.execution_mode,
+                        "execution_mode": self._execution_mode,
                         "reasoning_trace": proposal.reasoning_trace,
                         "order_hash": decision.attestation.order_hash,
                         "expires_at": decision.attestation.expires_at.isoformat(),
@@ -438,7 +634,8 @@ class BrokerMCPServer:
                         proposal = TradeProposal.model_validate(prop_payload)
                     except (ValidationError, TypeError) as exc:
                         return _tool_result({"error": "VALIDATION_ERROR", "detail": str(exc)}, is_error=True)
-                    notional_usd = (proposal.limit_price or 0.0) * proposal.quantity
+                    multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
+                    notional_usd = (proposal.limit_price or 0.0) * proposal.quantity * multiplier
                     sleeve, _ = self.runtime.config.risk.resolve_sleeve(proposal.symbol)
                     summary = self._build_order_summary(proposal, notional_usd, sleeve)
                 elif cached is not None:
@@ -459,25 +656,60 @@ class BrokerMCPServer:
                     )
 
                 threshold = self.runtime.config.human_confirm_above_usd
-                human_confirmed = bool(arguments.get("human_confirmed", False))
-                if notional_usd >= threshold and not human_confirmed:
+                if proposal.limit_price is None or proposal.limit_price <= 0:
                     return _tool_result(
                         {
-                            "error": "HUMAN_CONFIRMATION_REQUIRED",
-                            "detail": (
-                                f"Order notional ${notional_usd:,.2f} meets/exceeds human_confirm_above_usd "
-                                f"(${threshold:,.2f}). Present the order_summary to the operator and re-call "
-                                "execute_attested_order with human_confirmed=true."
-                            ),
+                            "error": "HOLD_FOR_HUMAN_APPROVAL",
+                            "detail": "Order lacks deterministic limit_price and cannot bypass out-of-band confirmation.",
                             "attestation_id": attestation.attestation_id,
                             "order_summary": summary,
                         },
                         is_error=True,
                     )
 
-                receipt = self.adapter.submit_attested_order(proposal=proposal, attestation=attestation)
-                self._attestation_cache.pop(attestation.attestation_id, None)
-                return _tool_result(receipt.model_dump(mode="json"))
+                if notional_usd >= threshold:
+                    assertion = extract_webauthn_assertion(arguments)
+                    if assertion is None:
+                        return _tool_result(
+                            {
+                                "error": "HOLD_FOR_HUMAN_APPROVAL",
+                                "detail": (
+                                    f"Order notional ${notional_usd:,.2f} meets/exceeds human_confirm_above_usd "
+                                    f"(${threshold:,.2f}). LLM-supplied human_confirmed booleans are rejected; "
+                                    "complete out-of-band Touch ID approval via ApprovalWorker (`clearfills watch`) "
+                                    "or `execute_approved_order` (or supply a verified passkey assertion)."
+                                ),
+                                "attestation_id": attestation.attestation_id,
+                                "order_summary": summary,
+                                "requires_out_of_band_approval": True,
+                            },
+                            is_error=True,
+                        )
+                    passkey_record = {
+                        "symbol": proposal.symbol.upper(),
+                        "side": proposal.side.value,
+                        "quantity": proposal.quantity,
+                        "order_type": proposal.order_type.value,
+                        "limit_price": proposal.limit_price,
+                        "stop_price": proposal.stop_price,
+                        "target_price": proposal.target_price,
+                        "venue": proposal.venue,
+                        "order_hash": attestation.order_hash,
+                        "passkey_assertion": assertion,
+                    }
+                    verified_ok, verify_detail = self._verify_webauthn_record(passkey_record)
+                    if not verified_ok:
+                        return _tool_result(
+                            {
+                                "error": "HOLD_FOR_HUMAN_APPROVAL",
+                                "detail": f"Out-of-band passkey verification failed: {verify_detail}",
+                                "attestation_id": attestation.attestation_id,
+                                "order_summary": summary,
+                            },
+                            is_error=True,
+                        )
+
+                return _tool_result(self._execute_verified_order(proposal, attestation))
 
             if tool_name == "execute_approved_order":
                 approval_id = str(arguments.get("approval_id", "")).strip()
@@ -563,6 +795,26 @@ class BrokerMCPServer:
                         is_error=True,
                     )
 
+                if approval_record.get("webauthn_verified") is False or approval_record.get("passkey_verified") is False:
+                    return _tool_result(
+                        {
+                            "error": "APPROVAL_NOT_GRANTED",
+                            "detail": f"Approval {approval_id!r} failed WebAuthn / passkey verification.",
+                            "approval_id": approval_id,
+                        },
+                        is_error=True,
+                    )
+                webauthn_status = str(approval_record.get("webauthn_status") or "").strip().lower()
+                if webauthn_status in {"failed", "rejected", "unverified", "pending", "missing"}:
+                    return _tool_result(
+                        {
+                            "error": "APPROVAL_NOT_GRANTED",
+                            "detail": f"Approval {approval_id!r} WebAuthn status is {webauthn_status!r}.",
+                            "approval_id": approval_id,
+                        },
+                        is_error=True,
+                    )
+
                 nested = (
                     approval_record.get("order_summary")
                     if isinstance(approval_record.get("order_summary"), dict)
@@ -605,18 +857,19 @@ class BrokerMCPServer:
                         is_error=True,
                     )
 
-                exec_res = self._dispatch_tool(
-                    "execute_attested_order",
-                    {
-                        "proposal": cached_proposal.model_dump(mode="json"),
-                        "attestation_id": att_id,
-                        "human_confirmed": True,
-                    },
-                )
-                if exec_res.get("isError"):
-                    return exec_res
+                if getattr(self.runtime.config, "operator_passkey_spki_b64", []):
+                    verified_ok, verify_detail = self._verify_webauthn_record(approval_record)
+                    if not verified_ok:
+                        return _tool_result(
+                            {
+                                "error": "APPROVAL_NOT_GRANTED",
+                                "detail": f"Passkey verification failed for {approval_id!r}: {verify_detail}",
+                                "approval_id": approval_id,
+                            },
+                            is_error=True,
+                        )
 
-                receipt_payload = json.loads(exec_res["content"][0]["text"])
+                receipt_payload = self._execute_verified_order(cached_proposal, _attestation)
                 quoted_id = urllib.parse.quote(approval_id, safe="")
                 report_body = {
                     "attestation_id": att_id,
@@ -643,14 +896,14 @@ class BrokerMCPServer:
                 return _tool_result(receipt_payload)
 
             if tool_name == "list_open_orders":
-                return _tool_result({"open_orders": self.adapter.list_open_orders()})
+                return _tool_result({"open_orders": self._require_adapter().list_open_orders()})
 
             if tool_name == "cancel_order":
                 order_id = arguments.get("order_id")
                 if order_id is None:
                     return _tool_result({"error": "VALIDATION_ERROR", "detail": "order_id is required"}, is_error=True)
                 return _tool_result(
-                    self.adapter.cancel_order(
+                    self._require_adapter().cancel_order(
                         int(order_id),
                         force_cancel_stop=bool(arguments.get("force_cancel_stop", False)),
                     )

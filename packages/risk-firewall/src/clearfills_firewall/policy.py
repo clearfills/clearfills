@@ -313,8 +313,9 @@ def _compute_effective_portfolio_heat_pct(
     for pos in portfolio.open_positions:
         if pos.quantity == 0:
             continue
+        pos_mult = 100.0 if pos.venue_type == VenueType.OPTIONS else 1.0
         if pos.stop_price is not None:
-            total_risk_usd += abs(pos.current_price - pos.stop_price) * abs(pos.quantity)
+            total_risk_usd += abs(pos.current_price - pos.stop_price) * abs(pos.quantity) * pos_mult
         elif pos.venue_type == VenueType.PREDICTION_MARKET or pos.venue in {"polymarket", "kalshi"}:
             total_risk_usd += abs(pos.quantity) * pos.current_price
         else:
@@ -327,8 +328,9 @@ def _compute_effective_portfolio_heat_pct(
 
 def _position_risk_usd(pos: Any, policy: "RiskPolicy") -> float:
     """Open risk of one position, counted the same way as portfolio heat."""
+    pos_mult = 100.0 if pos.venue_type == VenueType.OPTIONS else 1.0
     if pos.stop_price is not None:
-        return abs(pos.current_price - pos.stop_price) * abs(pos.quantity)
+        return abs(pos.current_price - pos.stop_price) * abs(pos.quantity) * pos_mult
     if pos.venue_type == VenueType.PREDICTION_MARKET or pos.venue in {"polymarket", "kalshi"}:
         return abs(pos.quantity) * pos.current_price
     _, pos_sleeve = policy.resolve_sleeve(pos.symbol)
@@ -820,8 +822,11 @@ def evaluate_proposal(
             "Proposal must specify a positive limit_price for deterministic notional and risk sizing",
         )
     else:
-        order_notional_usd = proposal.quantity * entry_price
+        contract_multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
+        order_notional_usd = proposal.quantity * entry_price * contract_multiplier
         metrics["entry_price"] = entry_price
+        if contract_multiplier != 1.0:
+            metrics["contract_multiplier"] = contract_multiplier
         metrics["order_notional_usd"] = round(order_notional_usd, 4)
 
         # 8. Max order notional cap
@@ -851,7 +856,10 @@ def evaluate_proposal(
 
         # 8b'. Opt-in net exposure cap (|long - short| after the order)
         if policy.max_net_exposure_pct is not None and not reduces_exposure:
-            signed_mv = sum(pos.quantity * pos.current_price for pos in portfolio.open_positions)
+            signed_mv = sum(
+                pos.quantity * pos.current_price * (100.0 if pos.venue_type == VenueType.OPTIONS else 1.0)
+                for pos in portfolio.open_positions
+            )
             signed_mv += order_notional_usd if proposal.side == Side.BUY else -order_notional_usd
             projected_net_pct = (abs(signed_mv) / portfolio.nav_usd) * 100.0
             metrics["projected_net_exposure_pct"] = round(projected_net_pct, 4)
@@ -918,10 +926,10 @@ def evaluate_proposal(
             stop_distance = entry_price if proposal.side == Side.BUY else max(0.0, 1.0 - entry_price)
 
         if stop_distance is not None and stop_distance > 0:
-            trade_risk_usd = stop_distance * proposal.quantity
+            trade_risk_usd = stop_distance * proposal.quantity * contract_multiplier
             trade_risk_pct = (trade_risk_usd / portfolio.nav_usd) * 100.0
             max_risk_usd = portfolio.nav_usd * (eff_max_risk_pct / 100.0)
-            max_qty_by_risk = max_risk_usd / stop_distance
+            max_qty_by_risk = max_risk_usd / (stop_distance * contract_multiplier)
             projected_heat_pct = effective_heat_pct + trade_risk_pct
 
             metrics["stop_distance"] = round(stop_distance, 6)
@@ -1007,7 +1015,7 @@ def evaluate_proposal(
                     if policy.enforce_trusted_kelly
                     else raw_kelly_risk_cap_pct
                 )
-                kelly_max_qty = (portfolio.nav_usd * (kelly_risk_cap_pct / 100.0)) / stop_distance
+                kelly_max_qty = (portfolio.nav_usd * (kelly_risk_cap_pct / 100.0)) / (stop_distance * contract_multiplier)
 
                 metrics["effective_kelly_confidence"] = round(p, 4)
                 metrics["payoff_ratio"] = round(payoff_ratio, 4)
@@ -1125,8 +1133,9 @@ class RiskFirewall:
         eval_now = (now or self.now()).astimezone(timezone.utc)
         now_ts = eval_now.timestamp()
         day_key = eval_now.date().isoformat()
+        contract_multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
         notional = (
-            proposal.quantity * proposal.limit_price
+            proposal.quantity * proposal.limit_price * contract_multiplier
             if (proposal.limit_price is not None and proposal.limit_price > 0)
             else 0.0
         )

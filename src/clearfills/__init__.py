@@ -27,7 +27,7 @@ from clearfills_firewall import (
     from_tradingagents_decision,
 )
 
-__version__ = "0.9.4"
+__version__ = "0.9.5"
 
 __all__ = [
     "__version__",

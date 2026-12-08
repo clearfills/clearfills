@@ -553,7 +553,8 @@ def test_proxy_passive_hydration_veto_under_1ms_and_forward(tmp_path: Path) -> N
                     "qty": 10,
                     "type": "limit",
                     "limit_price": 250.0,
-                    "stop_price": 260.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 260.0},
                 },
             },
         }
@@ -562,7 +563,7 @@ def test_proxy_passive_hydration_veto_under_1ms_and_forward(tmp_path: Path) -> N
     assert "SHORTING_NOT_ALLOWED" in _tool_json(veto_short)["reason_codes"]
     assert upstream.forwarded_orders == []
 
-    # 4. Compliant LIMIT + stop-loss -> approved, Ed25519 nonce consumed, forwarded to upstream!
+    # 4. Compliant LIMIT + bracket stop-loss -> approved, Ed25519 nonce consumed, forwarded to upstream!
     ok_resp = engine.handle_message(
         {
             "jsonrpc": "2.0",
@@ -576,6 +577,7 @@ def test_proxy_passive_hydration_veto_under_1ms_and_forward(tmp_path: Path) -> N
                     "quantity": 50,
                     "order_type": "limit",
                     "limit_price": 135.0,
+                    "order_class": "bracket",
                     "stop_loss": {"stop_price": 130.0},
                 },
             },
@@ -658,7 +660,8 @@ def test_proxy_detects_daily_loss_from_alpaca_last_equity(tmp_path: Path) -> Non
                     "qty": 20,
                     "type": "limit",
                     "limit_price": 135.0,
-                    "stop_price": 130.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
                 },
             },
         }
@@ -679,7 +682,15 @@ def test_proxy_fails_closed_when_unhydrated_and_no_auto_hydrate(tmp_path: Path) 
             "method": "tools/call",
             "params": {
                 "name": "place_stock_order",
-                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 10, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 10,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
             },
         }
     )
@@ -708,7 +719,8 @@ def test_proxy_hold_for_confirmation_and_out_of_band_confirm_reject(tmp_path: Pa
                     "qty": 100,
                     "type": "limit",
                     "limit_price": 135.0,
-                    "stop_price": 130.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
                 },
             },
         }
@@ -757,7 +769,8 @@ def test_proxy_hold_for_confirmation_and_out_of_band_confirm_reject(tmp_path: Pa
                     "qty": 50,
                     "type": "limit",
                     "limit_price": 200.0,
-                    "stop_price": 195.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 195.0},
                 },
             },
         }
@@ -892,7 +905,8 @@ def test_cli_proxy_stdio_integration_with_mock_alpaca_subprocess(tmp_path: Path)
                         "qty": 50,
                         "type": "limit",
                         "limit_price": 135.0,
-                        "stop_price": 130.0,
+                        "order_class": "bracket",
+                        "stop_loss": {"stop_price": 130.0},
                     },
                 },
             }
@@ -916,7 +930,8 @@ def test_cli_proxy_stdio_integration_with_mock_alpaca_subprocess(tmp_path: Path)
                         "qty": 100,
                         "type": "limit",
                         "limit_price": 135.0,
-                        "stop_price": 130.0,
+                        "order_class": "bracket",
+                        "stop_loss": {"stop_price": 130.0},
                     },
                 },
             }
@@ -991,7 +1006,6 @@ def test_default_deny_blocked_mutations_and_allowlisted_reads(tmp_path: Path) ->
     blocked_tools = [
         "replace_order",
         "modify_order",
-        "cancel_order",
         "cancel_all_orders",
         "close_position",
         "close_all_positions",
@@ -1000,6 +1014,8 @@ def test_default_deny_blocked_mutations_and_allowlisted_reads(tmp_path: Path) ->
     ]
     for tool in blocked_tools:
         assert adapter.classify_tool(tool) == "blocked"
+    assert adapter.classify_tool("cancel_order") == "cancel"
+    assert adapter.classify_tool("cancel_order_by_id") == "cancel"
 
     # Explicitly allowlisted read-only tools
     for ro_tool in [
@@ -1227,7 +1243,15 @@ def test_partial_hydration_and_margin_buying_power_fail_closed(tmp_path: Path) -
             "method": "tools/call",
             "params": {
                 "name": "place_stock_order",
-                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 10, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 10,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
             },
         }
     )
@@ -1272,7 +1296,8 @@ def test_held_order_store_tamper_detection_and_concurrent_confirm_race(tmp_path:
                     "qty": 100,
                     "type": "limit",
                     "limit_price": 135.0,
-                    "stop_price": 130.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
                 },
             },
         }
@@ -1435,7 +1460,15 @@ def test_observe_shadow_mode_and_report_summary(tmp_path: Path, capsys: pytest.C
             "method": "tools/call",
             "params": {
                 "name": "place_stock_order",
-                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 50, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 50,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
             },
         }
     )
@@ -1586,7 +1619,15 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
             "method": "tools/call",
             "params": {
                 "name": "place_stock_order",
-                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 100,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
             },
         }
     )
@@ -1594,6 +1635,7 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
     assert not resp_ok["result"].get("isError")
     assert resp_ok["result"]["_meta"]["clearfills"]["status"] == "CLOUD_APPROVED_AND_FORWARDED"
     assert resp_ok["result"]["_meta"]["clearfills"]["approval_id"] == "apr_cloud_01"
+    assert http_calls[0][2]["execution_target"] == "local_proxy"
     assert "https://clearfills.com/approvals/apr_cloud_01" in stderr_buf.getvalue()
     assert len(upstream.forwarded_orders) == 1
     assert any(c[0] == "POST" and c[1].endswith("/executed") for c in http_calls)
@@ -1619,6 +1661,7 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
         cloud_api_key="cf_sk_cloud_test",
         cloud_timeout_seconds=1.0,
         cloud_poll_interval_seconds=0.01,
+        trusted_passkey_spki_b64=[spki_b64],
         stderr=io.StringIO(),
     )
     resp_rej = eng_rej.handle_message(
@@ -1628,7 +1671,15 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
             "method": "tools/call",
             "params": {
                 "name": "place_stock_order",
-                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 100,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
             },
         }
     )
@@ -1656,6 +1707,7 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
         cloud_api_key="cf_sk_cloud_test",
         cloud_timeout_seconds=0.06,
         cloud_poll_interval_seconds=0.02,
+        trusted_passkey_spki_b64=[spki_b64],
         stderr=io.StringIO(),
     )
     resp_to = eng_to.handle_message(
@@ -1665,7 +1717,15 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
             "method": "tools/call",
             "params": {
                 "name": "place_stock_order",
-                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 100,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
             },
         }
     )
@@ -1704,6 +1764,7 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
         cloud_api_key="cf_sk_cloud_test",
         cloud_timeout_seconds=1.0,
         cloud_poll_interval_seconds=0.01,
+        trusted_passkey_spki_b64=[spki_b64],
         stderr=io.StringIO(),
     )
     resp_bad = eng_bad.handle_message(
@@ -1713,7 +1774,15 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
             "method": "tools/call",
             "params": {
                 "name": "place_stock_order",
-                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 100,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
             },
         }
     )
@@ -1785,7 +1854,15 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
             "method": "tools/call",
             "params": {
                 "name": "place_stock_order",
-                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 100,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
             },
         }
     )
@@ -1794,3 +1871,471 @@ def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamp
     assert rep_body["clearfills_status"] == "CLOUD_VERIFICATION_FAILED"
     assert "replayed" in rep_body["reasons"][0].lower()
     assert upstream_rep.forwarded_orders == []
+
+
+# ---------------------------------------------------------------------------
+# v0.9.5 Upgrade Tests: Fail-Closed Cloud Pinning, Alpaca Bracket/Cancel, Demo, Config Adapter
+# ---------------------------------------------------------------------------
+
+
+def test_proxy_cloud_fail_closed_unpinned_spki_and_allow_unpinned_flag(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    upstream = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    provider = PassivePortfolioProvider()
+    svc = FirewallService.from_data_dir(tmp_path / "unpinned", policy=RiskPolicy(), initialize_armed=True, portfolio_provider=provider)
+
+    # 1. Fail closed when cloud=True without trusted_passkey_spki_b64
+    with pytest.raises(ValueError, match="CLOUD_PASSKEY_NOT_PINNED: run clearfills link-desk --verify-cloud or pass --passkey-spki"):
+        MCPProxyEngine(
+            service=svc,
+            adapter=AlpacaMCPAdapter(),
+            upstream=upstream,
+            portfolio_provider=provider,
+            confirm_above_usd=5_000.0,
+            cloud=True,
+            cloud_api_key="cf_sk_test",
+        )
+
+    # 2. Explicit paper/dev override allow_unpinned_cloud=True succeeds
+    eng_dev = MCPProxyEngine(
+        service=svc,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream,
+        portfolio_provider=provider,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_test",
+        allow_unpinned_cloud=True,
+    )
+    assert eng_dev.allow_unpinned_cloud is True
+
+    # 3. CLI proxy --cloud without SPKI in policy or --passkey-spki fails with exit code 2
+    policy_path = tmp_path / "no_spki.yaml"
+    RiskPolicy().to_yaml(policy_path)
+    mock_script = tmp_path / "mock.py"
+    mock_script.write_text(_MOCK_ALPACA_SERVER_SCRIPT, encoding="utf-8")
+    rc = cli_main(
+        [
+            "proxy",
+            "--policy",
+            str(policy_path),
+            "--upstream",
+            f'"{sys.executable}" "{mock_script}"',
+            "--state-dir",
+            str(tmp_path / "cli_unpinned"),
+            "--cloud",
+            "--api-key",
+            "cf_sk_test",
+        ]
+    )
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "CLOUD_PASSKEY_NOT_PINNED" in err
+
+
+def test_alpaca_bracket_stop_loss_enforcement_and_safe_cancel_order(tmp_path: Path) -> None:
+    # 1. Bracket enforcement when policy.require_stop_loss=True
+    upstream = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    engine, service = _build_engine(tmp_path / "bracket", upstream, policy=RiskPolicy(require_stop_loss=True))
+
+    # 1a. Bare unbracketed stop_price rejected
+    r_bare = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 10, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+            },
+        }
+    )
+    assert r_bare is not None and r_bare["result"]["isError"] is True
+    assert "UNBRACKETED_STOP_LOSS" in _tool_json(r_bare)["reason_codes"]
+
+    # 1b. Nested stop_loss without order_class="bracket" rejected
+    r_no_cls = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 10, "type": "limit", "limit_price": 135.0, "stop_loss": {"stop_price": 130.0}},
+            },
+        }
+    )
+    assert r_no_cls is not None and r_no_cls["result"]["isError"] is True
+    assert "UNBRACKETED_STOP_LOSS" in _tool_json(r_no_cls)["reason_codes"]
+
+    # 1c. order_class="bracket" without nested stop_loss dict rejected
+    r_no_nested = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 10, "type": "limit", "limit_price": 135.0, "order_class": "bracket", "stop_price": 130.0},
+            },
+        }
+    )
+    assert r_no_nested is not None and r_no_nested["result"]["isError"] is True
+    assert "UNBRACKETED_STOP_LOSS" in _tool_json(r_no_nested)["reason_codes"]
+
+    # 1d. Real Alpaca bracket order passes
+    r_good = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 10,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "order_class": "bracket",
+                    "stop_loss": {"stop_price": 130.0},
+                },
+            },
+        }
+    )
+    assert r_good is not None and not r_good["result"].get("isError")
+    assert len(upstream.forwarded_orders) == 1
+
+    # 2. Safe cancel_order on unfilled order vs protective stop-loss vs filled order
+    class _CancelAwareUpstream(InMemoryUpstreamMock):
+        def __init__(self) -> None:
+            super().__init__(equity="1000000", cash="500000")
+            self.orders_by_id = {
+                "ord_unfilled": {"id": "ord_unfilled", "symbol": "NVDA", "type": "limit", "status": "new"},
+                "ord_stop": {"id": "ord_stop", "symbol": "NVDA", "type": "stop", "status": "held"},
+                "ord_filled": {"id": "ord_filled", "symbol": "NVDA", "type": "limit", "status": "filled"},
+            }
+            self.cancelled_ids: list[str] = []
+
+        def send_request(self, request: dict[str, Any], *, on_notification: Any = None) -> dict[str, Any]:
+            if request.get("method") == "tools/list":
+                base = super().send_request(request, on_notification=on_notification)
+                base["result"]["tools"].extend([{"name": "get_order_by_id"}, {"name": "cancel_order"}, {"name": "cancel_all_orders"}])
+                return base
+            if request.get("method") == "tools/call":
+                name = (request.get("params") or {}).get("name")
+                args = (request.get("params") or {}).get("arguments") or {}
+                if name == "get_order_by_id":
+                    self.requests.append(request)
+                    oid = str(args.get("order_id") or "")
+                    if oid in self.orders_by_id:
+                        return {"jsonrpc": "2.0", "id": request.get("id"), "result": {"content": [{"type": "text", "text": json.dumps(self.orders_by_id[oid])}]}}
+                    return {"jsonrpc": "2.0", "id": request.get("id"), "result": {"isError": True, "content": [{"type": "text", "text": "not found"}]}}
+                if name == "cancel_order":
+                    self.requests.append(request)
+                    oid = str(args.get("order_id") or "")
+                    self.cancelled_ids.append(oid)
+                    return {"jsonrpc": "2.0", "id": request.get("id"), "result": {"content": [{"type": "text", "text": json.dumps({"id": oid, "status": "canceled"})}]}}
+            return super().send_request(request, on_notification=on_notification)
+
+    cancel_up = _CancelAwareUpstream()
+    cancel_eng, cancel_svc = _build_engine(tmp_path / "cancel", cancel_up)
+
+    # Unfilled limit order -> ALLOWED!
+    c_ok = cancel_eng.handle_message(
+        {"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "cancel_order", "arguments": {"order_id": "ord_unfilled"}}}
+    )
+    assert c_ok is not None and not c_ok["result"].get("isError")
+    assert c_ok["result"]["_meta"]["clearfills"]["status"] == "CANCEL_APPROVED_AND_FORWARDED"
+    assert cancel_up.cancelled_ids == ["ord_unfilled"]
+
+    # Protective stop order -> BLOCKED!
+    c_stop = cancel_eng.handle_message(
+        {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "cancel_order", "arguments": {"order_id": "ord_stop"}}}
+    )
+    assert c_stop is not None and c_stop["result"]["isError"] is True
+    assert "PROTECTIVE_STOP_CANCEL_BLOCKED" in _tool_json(c_stop)["reason_codes"]
+
+    # Already filled order -> BLOCKED!
+    c_fill = cancel_eng.handle_message(
+        {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "cancel_order", "arguments": {"order_id": "ord_filled"}}}
+    )
+    assert c_fill is not None and c_fill["result"]["isError"] is True
+    assert "ORDER_NOT_CANCELLABLE" in _tool_json(c_fill)["reason_codes"]
+
+    # cancel_all_orders stays BLOCKED!
+    c_all = cancel_eng.handle_message(
+        {"jsonrpc": "2.0", "id": 13, "method": "tools/call", "params": {"name": "cancel_all_orders", "arguments": {}}}
+    )
+    assert c_all is not None and c_all["result"]["isError"] is True
+    assert "BLOCKED_MUTATION_TOOL" in _tool_json(c_all)["reason_codes"]
+    assert cancel_up.cancelled_ids == ["ord_unfilled"]
+    assert cancel_svc.verify_audit().valid is True
+
+
+def test_proxy_demo_6_scenarios_and_report_exposure(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    state_dir = tmp_path / "demo_state"
+    rc = cli_main(["proxy", "--demo", "--state-dir", str(state_dir)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "6/6 scenarios passed" in out
+    assert "MARKET_ORDER_FORBIDDEN" in out
+    assert "MAX_ORDER_NOTIONAL_EXCEEDED" in out
+    assert "MISSING_STOP_LOSS" in out
+    assert "SYMBOL_BLOCKED" in out
+    assert "BLOCKED_UNKNOWN_TOOL" in out
+    assert "APPROVED_AND_FORWARDED" in out
+    assert "Upstream orders forwarded to mock broker: 1/6" in out
+    assert "$315,000.00 blocked" in out
+    assert "$6,750.00 allowed" in out
+    assert (state_dir / "audit_ledger.jsonl").exists()
+    assert FirewallService.from_data_dir(state_dir).verify_audit().valid is True
+
+    # Also test --demo --json on fresh state dir
+    state_dir_2 = tmp_path / "demo_state_json"
+    assert cli_main(["proxy", "--demo", "--state-dir", str(state_dir_2), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["scenarios_passed"] == 6
+    assert payload["upstream_orders_forwarded"] == 1
+    assert payload["report"]["enforced_vetoed_count"] == 5
+    assert payload["report"]["enforced_dispatched_count"] == 1
+    assert payload["report"]["enforced_vetoed_exposure_usd"] == pytest.approx(315_000.0)
+    assert payload["report"]["enforced_dispatched_exposure_usd"] == pytest.approx(6_750.0)
+
+
+_MOCK_CUSTOM_BROKER_SCRIPT = """\
+import json
+import sys
+
+TOOLS = [
+    {
+        "name": "get_balance",
+        "description": "Account balance",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_positions",
+        "description": "Open positions",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "get_quote",
+        "description": "Get market quote",
+        "inputSchema": {"type": "object", "properties": {"ticker": {"type": "string"}}},
+    },
+    {
+        "name": "place_order",
+        "description": "Place custom order",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "ticker": {"type": "string"},
+                "action": {"type": "string"},
+                "count": {"type": "number"},
+                "price": {"type": "number"},
+                "stop": {"type": "number"},
+                "type": {"type": "string"},
+            },
+        },
+    },
+    {
+        "name": "cancel_order",
+        "description": "Cancel order",
+        "inputSchema": {"type": "object", "properties": {"order_id": {"type": "string"}}},
+    },
+    {
+        "name": "withdraw_funds",
+        "description": "Withdraw funds",
+        "inputSchema": {"type": "object", "properties": {"amount_usd": {"type": "number"}}},
+    },
+]
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+    if method and method.startswith("notifications/"):
+        continue
+    if method == "initialize":
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "custom-kalshi-fastmcp", "version": "1.0"},
+            },
+        }
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+    elif method == "tools/call":
+        name = params.get("name")
+        args = params.get("arguments") or {}
+        if name == "get_balance":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"nav_usd": 200000.0, "cash_usd": 100000.0})}]}}
+        elif name == "get_positions":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": "[]"}]}}
+        elif name == "get_quote":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"symbol": args.get("ticker"), "price": 50.0})}]}}
+        elif name == "place_order":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"id": "cust_ord_1", "status": "accepted", **args})}]}}
+        elif name == "cancel_order":
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"id": args.get("order_id"), "status": "canceled"})}]}}
+        else:
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"ok": True})}]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": "unknown"}}
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+"""
+
+
+def test_proxy_config_adapter_and_cli_inspect(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import yaml
+    from clearfills.proxy import ConfigMCPAdapter
+
+    custom_script = tmp_path / "custom_broker_mcp.py"
+    custom_script.write_text(_MOCK_CUSTOM_BROKER_SCRIPT, encoding="utf-8")
+    cmd = f'"{sys.executable}" "{custom_script}"'
+
+    # 1. `clearfills proxy --inspect <cmd>` emits valid starter YAML
+    rc_inspect = cli_main(["proxy", "--inspect", cmd])
+    assert rc_inspect == 0
+    starter_yaml = capsys.readouterr().out
+    parsed_cfg = yaml.safe_load(starter_yaml)
+    assert parsed_cfg["tools"]["place_order"] == {
+        "symbol": "ticker",
+        "side": "action",
+        "qty": "count",
+        "limit_price": "price",
+        "stop_price": "stop",
+        "order_type": "type",
+    }
+    assert parsed_cfg["read_tools"]["account"] == "get_balance"
+    assert parsed_cfg["read_tools"]["positions"] == "get_positions"
+    assert "get_quote" in parsed_cfg["read_tools"]["passthrough"]
+    assert "cancel_order" in parsed_cfg["cancel_tools"]
+
+    adapter_yaml_path = tmp_path / "custom_adapter.yaml"
+    adapter_yaml_path.write_text(starter_yaml, encoding="utf-8")
+
+    # 2. Missing --adapter-config with --adapter config fails closed
+    with pytest.raises(ValueError, match="--adapter-config"):
+        get_adapter("config")
+
+    # 3. ConfigMCPAdapter enforces firewall & default-deny on unmapped tools
+    cfg_adapter = get_adapter("config", adapter_config=adapter_yaml_path)
+    assert isinstance(cfg_adapter, ConfigMCPAdapter)
+    assert cfg_adapter.classify_tool("place_order") == "order"
+    assert cfg_adapter.classify_tool("get_balance") == "account_read"
+    assert cfg_adapter.classify_tool("get_positions") == "positions_read"
+    assert cfg_adapter.classify_tool("get_quote") == "passthrough"
+    assert cfg_adapter.classify_tool("cancel_order") == "cancel"
+    assert cfg_adapter.classify_tool("withdraw_funds") == "unknown"
+
+    # 4. Run real stdio proxy via subprocess using --adapter config --adapter-config <yaml>
+    policy_path = tmp_path / "policy.yaml"
+    RiskPolicy(max_order_notional_usd=10_000.0, require_stop_loss=True, allow_market_orders=False).to_yaml(policy_path)
+    state_dir = tmp_path / "cfg_proxy_state"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [
+            str(Path(__file__).resolve().parents[1] / "src"),
+            str(Path(__file__).resolve().parents[1] / "packages" / "risk-firewall" / "src"),
+            str(Path(__file__).resolve().parents[1] / "packages" / "clearfills-desk" / "src"),
+        ]
+    )
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "clearfills.cli",
+            "proxy",
+            "--adapter",
+            "config",
+            "--adapter-config",
+            str(adapter_yaml_path),
+            "--policy",
+            str(policy_path),
+            "--upstream",
+            cmd,
+            "--state-dir",
+            str(state_dir),
+        ],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+        env=env,
+    )
+    assert proc.stdin is not None and proc.stdout is not None
+
+    def rpc(msg: dict[str, Any]) -> dict[str, Any]:
+        proc.stdin.write(json.dumps(msg) + "\n")
+        proc.stdin.flush()
+        line = proc.stdout.readline()
+        assert line
+        return json.loads(line)
+
+    try:
+        rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "test", "version": "1.0"}}})
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}}) + "\n")
+        proc.stdin.flush()
+
+        # Unmapped withdraw_funds -> BLOCKED_UNKNOWN_TOOL
+        r_unk = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "withdraw_funds", "arguments": {"amount_usd": 5000}}})
+        assert r_unk["result"]["isError"] is True
+        assert "BLOCKED_UNKNOWN_TOOL" in json.loads(r_unk["result"]["content"][0]["text"])["reason_codes"]
+
+        # Market order on custom schema -> MARKET_ORDER_FORBIDDEN
+        r_mkt = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "place_order", "arguments": {"ticker": "AAPL", "action": "buy", "count": 10, "type": "market"}},
+            }
+        )
+        assert r_mkt["result"]["isError"] is True
+        assert "MARKET_ORDER_FORBIDDEN" in json.loads(r_mkt["result"]["content"][0]["text"])["reason_codes"]
+
+        # Valid limit + stop order on custom schema -> APPROVED_AND_FORWARDED
+        r_ok = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "place_order",
+                    "arguments": {"ticker": "AAPL", "action": "buy", "count": 20, "price": 200.0, "stop": 195.0, "type": "limit"},
+                },
+            }
+        )
+        assert not r_ok["result"].get("isError")
+        assert r_ok["result"]["_meta"]["clearfills"]["status"] == "APPROVED_AND_FORWARDED"
+        assert json.loads(r_ok["result"]["content"][0]["text"])["id"] == "cust_ord_1"
+
+        # Safe cancel_order -> CANCEL_APPROVED_AND_FORWARDED
+        r_can = rpc(
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {"name": "cancel_order", "arguments": {"order_id": "cust_ord_1"}},
+            }
+        )
+        assert not r_can["result"].get("isError")
+        assert r_can["result"]["_meta"]["clearfills"]["status"] == "CANCEL_APPROVED_AND_FORWARDED"
+    finally:
+        proc.stdin.close()
+        assert proc.wait(timeout=5) == 0
+
+    assert FirewallService.from_data_dir(state_dir).verify_audit().valid is True

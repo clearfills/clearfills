@@ -17,7 +17,7 @@ from clearfills.cli import main as cli_main
 
 
 def test_top_level_exports_and_version() -> None:
-    assert clearfills.__version__ == "0.9.4"
+    assert clearfills.__version__ == "0.9.5"
     assert FirewallService is not None
     assert TradeProposal is not None
     assert PortfolioSnapshot is not None
@@ -29,7 +29,7 @@ def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:
         cli_main(["--version"])
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
-    assert "clearfills 0.9.4" in captured.out
+    assert "clearfills 0.9.5" in captured.out
 
 
 def test_cli_init_paper_and_live_and_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -89,7 +89,7 @@ def test_cli_doctor_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
     rc = cli_main(["doctor", "--config", str(cfg), "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["version"] == "0.9.4"
+    assert payload["version"] == "0.9.5"
     assert payload["ok"] is True
     names = [c["name"] for c in payload["checks"]]
     assert names == [
@@ -280,3 +280,79 @@ def test_cli_link_desk_writes_updates_and_validates_fail_closed(
         == 2
     )
     assert not bad_cfg.exists()
+
+
+def test_cli_link_desk_verify_cloud_pins_passkey_spkis_and_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import io
+    from clearfills import cli
+    from clearfills_desk import DeskConfig
+
+    spki_list = _gen_spki_b64()
+    spki_fallback = _gen_spki_b64()
+
+    class _Resp(io.BytesIO):
+        def __enter__(self) -> "_Resp":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.close()
+
+    # 1. passkey_spkis list from GET /api/v1/cloud/me
+    def _urlopen_list(req: Any, timeout: float = 0) -> _Resp:
+        assert req.full_url == "https://cloud.example.test/api/v1/cloud/me"
+        assert req.get_header("Authorization") == "Bearer cf_sk_cloud_sync"
+        return _Resp(json.dumps({"passkey_spkis": [spki_list]}).encode())
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", _urlopen_list)
+    cfg_1 = tmp_path / "cloud1.clearfills.yaml"
+    rc1 = cli_main(
+        [
+            "link-desk",
+            "--config",
+            str(cfg_1),
+            "--api-key",
+            "cf_sk_cloud_sync",
+            "--api-url",
+            "https://cloud.example.test",
+            "--verify-cloud",
+            "--mode",
+            "live",
+            "--port",
+            "4001",
+            "--account-id",
+            "U1234567",
+            "--json",
+        ]
+    )
+    assert rc1 == 0
+    out1 = json.loads(capsys.readouterr().out)
+    assert out1["passkey_count"] == 1
+    assert DeskConfig.from_yaml(cfg_1).operator_passkey_spki_b64 == [spki_list]
+
+    # 2. Fallback singular string `trusted_passkey_spki_b64` from GET /api/v1/cloud/me
+    def _urlopen_fallback(req: Any, timeout: float = 0) -> _Resp:
+        return _Resp(json.dumps({"trusted_passkey_spki_b64": spki_fallback}).encode())
+
+    monkeypatch.setattr(cli.urllib.request, "urlopen", _urlopen_fallback)
+    cfg_2 = tmp_path / "cloud2.clearfills.yaml"
+    rc2 = cli_main(
+        [
+            "link-desk",
+            "--config",
+            str(cfg_2),
+            "--api-key",
+            "cf_sk_cloud_sync",
+            "--api-url",
+            "https://cloud.example.test",
+            "--verify-cloud",
+            "--json",
+        ]
+    )
+    assert rc2 == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert out2["passkey_count"] == 1
+    assert DeskConfig.from_yaml(cfg_2).operator_passkey_spki_b64 == [spki_fallback]

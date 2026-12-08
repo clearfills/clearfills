@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import hmac
+import inspect
+import io
 import json
 import os
 import shlex
@@ -41,6 +43,7 @@ from clearfills_firewall import (
     RiskDecision,
     RiskPolicy,
     TradeProposal,
+    VenueType,
     canonical_order_hash,
 )
 from clearfills_firewall.mcp_server import client_header_value, client_info_from_initialize
@@ -124,9 +127,11 @@ def load_proxy_policy(
         policy = RiskPolicy.model_validate(raw["risk"])
         if raw.get("human_confirm_above_usd") is not None:
             file_confirm = float(raw["human_confirm_above_usd"])
-        raw_spkis = raw.get("operator_passkey_spki_b64")
+        raw_spkis = raw.get("operator_passkey_spki_b64") or raw.get("trusted_passkey_spki_b64")
         if isinstance(raw_spkis, list):
             passkey_spkis = tuple(str(k).strip() for k in raw_spkis if isinstance(k, str) and k.strip())
+        elif isinstance(raw_spkis, str) and raw_spkis.strip():
+            passkey_spkis = (raw_spkis.strip(),)
         if isinstance(raw.get("webauthn_rp_id"), str) and raw["webauthn_rp_id"].strip():
             rp_id = raw["webauthn_rp_id"].strip()
         if isinstance(raw.get("webauthn_origin"), str) and raw["webauthn_origin"].strip():
@@ -188,11 +193,19 @@ class SubprocessMCPClient:
         proc_env = os.environ.copy()
         if env:
             proc_env.update(env)
+        proc_stderr: Any = subprocess.DEVNULL
+        if sys.stderr is not None:
+            try:
+                sys.stderr.fileno()
+            except (AttributeError, ValueError, OSError, io.UnsupportedOperation):
+                proc_stderr = subprocess.DEVNULL
+            else:
+                proc_stderr = sys.stderr
         self._proc = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=sys.stderr,
+            stderr=proc_stderr,
             text=True,
             bufsize=1,
             env=proc_env,
@@ -309,6 +322,7 @@ class MCPProxyEngine:
         cloud_poll_interval_seconds: float = 2.0,
         cloud_transport: Optional[Callable[[str, str, Optional[dict[str, Any]]], Any]] = None,
         trusted_passkey_spki_b64: Optional[list[str]] = None,
+        allow_unpinned_cloud: bool = False,
         webauthn_rp_id: str = DEFAULT_WEBAUTHN_RP_ID,
         webauthn_origin: str = DEFAULT_WEBAUTHN_ORIGIN,
         stderr: TextIO = sys.stderr,
@@ -321,6 +335,15 @@ class MCPProxyEngine:
         ).strip()
         if cloud and not resolved_api_key and cloud_transport is None:
             raise ValueError("CLEARFILLS_API_KEY is required when --cloud is enabled.")
+
+        resolved_spkis = [
+            k.strip() for k in (trusted_passkey_spki_b64 or []) if isinstance(k, str) and k.strip()
+        ]
+        if cloud and not resolved_spkis and not allow_unpinned_cloud:
+            raise ValueError(
+                "CLOUD_PASSKEY_NOT_PINNED: run clearfills link-desk --verify-cloud or pass --passkey-spki "
+                "(or --allow-unpinned-cloud for paper/dev only)."
+            )
 
         self.service = service
         self.adapter = adapter
@@ -339,9 +362,8 @@ class MCPProxyEngine:
         self.cloud_timeout_seconds = max(0.05, float(cloud_timeout_seconds))
         self.cloud_poll_interval_seconds = max(0.01, float(cloud_poll_interval_seconds))
         self._cloud_transport = cloud_transport
-        self.trusted_passkey_spki_b64: list[str] = [
-            k.strip() for k in (trusted_passkey_spki_b64 or []) if isinstance(k, str) and k.strip()
-        ]
+        self.trusted_passkey_spki_b64: list[str] = resolved_spkis
+        self.allow_unpinned_cloud = bool(allow_unpinned_cloud)
         self.webauthn_rp_id = (webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID).strip()
         self.webauthn_origin = (webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN).strip()
         self._stderr = stderr
@@ -431,6 +453,22 @@ class MCPProxyEngine:
                         if pos.current_price > 0:
                             self._last_seen_prices[pos.symbol] = pos.current_price
 
+    def _normalize_order_with_policy(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        agent_id: str,
+    ) -> TradeProposal:
+        if "policy" in inspect.signature(self.adapter.normalize_order).parameters:
+            return self.adapter.normalize_order(
+                tool_name,
+                arguments,
+                agent_id=agent_id,
+                policy=self.service.policy,
+            )
+        return self.adapter.normalize_order(tool_name, arguments, agent_id=agent_id)
+
     @staticmethod
     def _opt_pos_float(raw: Any) -> Optional[float]:
         if raw is None or raw == "" or isinstance(raw, bool):
@@ -474,7 +512,7 @@ class MCPProxyEngine:
         proposal: Optional[TradeProposal] = None,
         decision: Optional[RiskDecision] = None,
     ) -> float:
-        notional_arg = self._opt_pos_float(arguments.get("notional"))
+        notional_arg = self._opt_pos_float(arguments.get("notional")) or self._opt_pos_float(arguments.get("amount_usd"))
         if notional_arg is not None:
             return round(notional_arg, 2)
 
@@ -496,14 +534,26 @@ class MCPProxyEngine:
         qty = (
             proposal.quantity
             if proposal is not None
-            else (self._opt_pos_float(arguments.get("quantity")) or self._opt_pos_float(arguments.get("qty")) or 0.0)
+            else (
+                self._opt_pos_float(arguments.get("quantity"))
+                or self._opt_pos_float(arguments.get("qty"))
+                or self._opt_pos_float(arguments.get("count"))
+                or self._opt_pos_float(arguments.get("size"))
+                or 0.0
+            )
         )
         if qty <= 0:
             return 0.0
 
+        multiplier = (
+            (100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0)
+            if proposal is not None
+            else (100.0 if cleaned_tool == "place_option_order" else 1.0)
+        )
+
         if proposal is not None:
             if proposal.order_type != OrderType.MARKET and proposal.limit_price is not None and proposal.limit_price > 0:
-                return round(qty * proposal.limit_price, 2)
+                return round(qty * proposal.limit_price * multiplier, 2)
             if decision is not None and decision.metrics.get("order_notional_usd"):
                 est = self._opt_pos_float(decision.metrics.get("order_notional_usd"))
                 if est is not None:
@@ -513,21 +563,28 @@ class MCPProxyEngine:
             if raw_type not in {"market", "mkt"}:
                 lmt = self._opt_pos_float(arguments.get("limit_price") or arguments.get("price"))
                 if lmt is not None:
-                    return round(qty * lmt, 2)
+                    return round(qty * lmt * multiplier, 2)
 
         if sym and snap is not None:
             for pos in snap.open_positions:
                 if pos.symbol == sym and pos.current_price > 0:
-                    return round(qty * pos.current_price, 2)
+                    pos_mult = 100.0 if pos.venue_type == VenueType.OPTIONS else 1.0
+                    return round(qty * pos.current_price * pos_mult, 2)
         if sym and sym in self._last_seen_prices:
-            return round(qty * self._last_seen_prices[sym], 2)
+            return round(qty * self._last_seen_prices[sym] * multiplier, 2)
         stop_px = (
             proposal.stop_price
             if proposal is not None
-            else self._opt_pos_float(arguments.get("stop_price") or arguments.get("stop_loss_price"))
+            else self._opt_pos_float(
+                arguments.get("stop_price")
+                or arguments.get("stop_loss_price")
+                or (arguments.get("stop_loss") or {}).get("stop_price")
+                if isinstance(arguments.get("stop_loss"), dict)
+                else None
+            )
         )
         if stop_px is not None:
-            return round(qty * stop_px, 2)
+            return round(qty * stop_px * multiplier, 2)
         return 0.0
 
     def _veto_unhydrated_or_invalid(
@@ -540,21 +597,25 @@ class MCPProxyEngine:
         side: str = "BUY",
         quantity: float = 0.0,
         latency_ms: float = 0.0,
+        estimated_exposure_usd: Optional[float] = None,
     ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "tool_name": tool_name,
+            "venue": self.adapter.venue,
+            "symbol": symbol,
+            "side": side,
+            "quantity": quantity,
+            "approved": False,
+            "reason_codes": [code],
+            "reasons": [reason],
+            **({"principal": dict(self._principal)} if self._principal else {}),
+        }
+        if estimated_exposure_usd is not None and estimated_exposure_usd > 0:
+            payload["estimated_exposure_usd"] = round(estimated_exposure_usd, 2)
         entry = self.service.ledger.append(
             event_type="PROPOSAL_VETOED",
             actor=self._agent_id(),
-            payload={
-                "tool_name": tool_name,
-                "venue": self.adapter.venue,
-                "symbol": symbol,
-                "side": side,
-                "quantity": quantity,
-                "approved": False,
-                "reason_codes": [code],
-                "reasons": [reason],
-                **({"principal": dict(self._principal)} if self._principal else {}),
-            },
+            payload=payload,
         )
         return _tool_result(
             {
@@ -868,6 +929,8 @@ class MCPProxyEngine:
                         save_key = raw_cred_id or res.key_fingerprint or "__default__"
                         sign_counts[save_key] = res.new_sign_count
                         self._write_json_atomic_0600(counts_path, sign_counts)
+        elif not self.allow_unpinned_cloud:
+            return False, "CLOUD_PASSKEY_NOT_PINNED: run clearfills link-desk --verify-cloud or pass --passkey-spki"
 
         return True, "OK"
 
@@ -885,6 +948,7 @@ class MCPProxyEngine:
             "hold_id": held.hold_id,
             "attestation_id": held.attestation_id,
             "proposal_id": proposal.proposal_id,
+            "execution_target": "local_proxy",
             "symbol": proposal.symbol.upper(),
             "side": proposal.side.value,
             "order_type": proposal.order_type.value,
@@ -1203,7 +1267,7 @@ class MCPProxyEngine:
                 except Exception:
                     pass
             try:
-                proposal = self.adapter.normalize_order(tool_name, arguments, agent_id=self._agent_id())
+                proposal = self._normalize_order_with_policy(tool_name, arguments, agent_id=self._agent_id())
             except OrderNormalizationError as exc:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 est_usd = self._estimate_exposure_usd(tool_name, arguments)
@@ -1292,9 +1356,10 @@ class MCPProxyEngine:
         # Measure pure local firewall evaluation latency (< 1ms target)
         t0 = time.perf_counter()
         try:
-            proposal = self.adapter.normalize_order(tool_name, arguments, agent_id=self._agent_id())
+            proposal = self._normalize_order_with_policy(tool_name, arguments, agent_id=self._agent_id())
         except OrderNormalizationError as exc:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            est_usd = self._estimate_exposure_usd(tool_name, arguments)
             return _jsonrpc_result(
                 req_id,
                 self._veto_unhydrated_or_invalid(
@@ -1305,14 +1370,21 @@ class MCPProxyEngine:
                     side=exc.side,
                     quantity=exc.quantity,
                     latency_ms=elapsed_ms,
+                    estimated_exposure_usd=est_usd,
                 ),
             )
 
+        est_proposal_usd = self._estimate_exposure_usd(tool_name, arguments, proposal=proposal)
         decision = self.service.propose(
             proposal=proposal,
             portfolio=None,
             force_server_clock=True,
             principal=self._principal,
+            audit_metadata=(
+                {"estimated_exposure_usd": round(est_proposal_usd, 2)}
+                if est_proposal_usd > 0
+                else None
+            ),
         )
         eval_latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         checkpoint = self.service.ledger.get_checkpoint()
@@ -1329,6 +1401,10 @@ class MCPProxyEngine:
                         "reason_codes": decision.reason_codes,
                         "reasons": decision.reasons,
                         "metrics": decision.metrics,
+                        "estimated_exposure_usd": round(
+                            self._estimate_exposure_usd(tool_name, arguments, proposal=proposal, decision=decision),
+                            2,
+                        ),
                         "latency_ms": eval_latency_ms,
                         "ledger_seq": checkpoint["seq_no"],
                         "ledger_entry_hash": checkpoint["head_hash"],
@@ -1354,9 +1430,11 @@ class MCPProxyEngine:
                         side=proposal.side.value,
                         quantity=proposal.quantity,
                         latency_ms=eval_latency_ms,
+                        estimated_exposure_usd=est_proposal_usd,
                     ),
                 )
-            notional_usd = proposal.quantity * proposal.limit_price
+            multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
+            notional_usd = proposal.quantity * proposal.limit_price * multiplier
             if self.confirm_above_usd == 0.0 or notional_usd > self.confirm_above_usd:
                 args_copy = dict(arguments)
                 held = HeldOrder(
@@ -1452,6 +1530,7 @@ class MCPProxyEngine:
         self.portfolio_provider.mark_dirty()
 
         upstream_err = "error" in upstream_resp or bool((upstream_resp.get("result") or {}).get("isError"))
+        dispatched_notional = self._estimate_exposure_usd(tool_name, arguments, proposal=proposal, decision=decision)
         disp_entry = self.service.ledger.append(
             event_type="UPSTREAM_ORDER_ERROR" if upstream_err else "UPSTREAM_ORDER_DISPATCHED",
             actor=self._agent_id(),
@@ -1463,6 +1542,8 @@ class MCPProxyEngine:
                 "symbol": proposal.symbol,
                 "side": proposal.side.value,
                 "quantity": proposal.quantity,
+                "limit_price": proposal.limit_price,
+                "estimated_exposure_usd": round(dispatched_notional, 2),
                 "upstream_error": upstream_err,
                 **({"principal": dict(self._principal)} if self._principal else {}),
             },
@@ -1490,7 +1571,7 @@ class MCPProxyEngine:
         if self.adapter.classify_tool(held.tool_name) != "order":
             raise ValueError(f"Held order tool_name {held.tool_name!r} is not a valid order tool.")
         try:
-            re_proposal = self.adapter.normalize_order(held.tool_name, held.arguments, agent_id=proposal.agent_id)
+            re_proposal = self._normalize_order_with_policy(held.tool_name, held.arguments, agent_id=proposal.agent_id)
         except OrderNormalizationError as exc:
             raise ValueError(f"Held order raw arguments failed normalization: {exc}") from exc
         re_bound = re_proposal.model_copy(update={"proposal_id": proposal.proposal_id})
@@ -1616,6 +1697,144 @@ class MCPProxyEngine:
         )
         return updated
 
+    def _handle_cancel_tool(
+        self,
+        req_id: Any,
+        request: dict[str, Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        t0 = time.perf_counter()
+        order_id = self.adapter.extract_cancel_order_id(tool_name, arguments)
+        symbol_hint = str(arguments.get("symbol") or "UNKNOWN").strip().upper() or "UNKNOWN"
+
+        blocked_reason: Optional[tuple[str, str]] = None
+        if not order_id:
+            blocked_reason = (
+                "INVALID_CANCEL_REQUEST",
+                f"Cancel tool {tool_name!r} requires a non-empty order_id / id.",
+            )
+        else:
+            raw_type = str(arguments.get("order_type") or arguments.get("type") or "").strip().lower()
+            if (
+                raw_type in {"stop", "stop_limit", "trailing_stop", "stp", "stp_lmt", "trail", "trail_limit"}
+                or arguments.get("is_protective_stop") is True
+            ):
+                blocked_reason = (
+                    "PROTECTIVE_STOP_CANCEL_BLOCKED",
+                    f"Cannot cancel protective stop-loss order {order_id!r}; stop-loss removal is blocked.",
+                )
+
+        if blocked_reason is None and order_id:
+            try:
+                self._discover_tools_if_needed()
+            except Exception:
+                pass
+            lookup_tool = self.adapter.preferred_order_lookup_tool(self._available_tools)
+            list_tool = self.adapter.preferred_orders_list_tool(self._available_tools)
+            if lookup_tool:
+                try:
+                    lookup_resp = self._call_upstream_tool(lookup_tool, {"order_id": order_id})
+                except Exception as exc:
+                    blocked_reason = ("ORDER_NOT_CANCELLABLE", f"Failed to inspect order {order_id!r} before cancel: {exc}")
+                else:
+                    res_obj = lookup_resp.get("result")
+                    if "error" in lookup_resp or not isinstance(res_obj, dict) or res_obj.get("isError"):
+                        blocked_reason = (
+                            "ORDER_NOT_CANCELLABLE",
+                            f"Order {order_id!r} could not be verified as unfilled via {lookup_tool!r} (fail closed).",
+                        )
+                    else:
+                        ok, code, detail = self.adapter.inspect_order_for_cancel(order_id, res_obj)
+                        if not ok:
+                            blocked_reason = (code, detail)
+            elif list_tool:
+                try:
+                    list_resp = self._call_upstream_tool(list_tool, {})
+                except Exception as exc:
+                    blocked_reason = ("ORDER_NOT_CANCELLABLE", f"Failed to list orders before cancel: {exc}")
+                else:
+                    res_obj = list_resp.get("result")
+                    if "error" in list_resp or not isinstance(res_obj, dict) or res_obj.get("isError"):
+                        blocked_reason = (
+                            "ORDER_NOT_CANCELLABLE",
+                            f"Order {order_id!r} could not be verified as unfilled via {list_tool!r} (fail closed).",
+                        )
+                    else:
+                        ok, code, detail = self.adapter.inspect_order_for_cancel(order_id, res_obj)
+                        if not ok:
+                            blocked_reason = (code, detail)
+
+        elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        if blocked_reason is not None:
+            code, reason = blocked_reason
+            if self.observe:
+                return self._observe_and_forward(
+                    req_id=req_id,
+                    request=request,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    would_allow=False,
+                    reason_codes=[code],
+                    reasons=[reason],
+                    estimated_exposure_usd=0.0,
+                    latency_ms=elapsed_ms,
+                    mark_dirty=True,
+                )
+            return _jsonrpc_result(
+                req_id,
+                self._veto_unhydrated_or_invalid(
+                    code=code,
+                    reason=reason,
+                    tool_name=tool_name,
+                    symbol=symbol_hint,
+                    latency_ms=elapsed_ms,
+                ),
+            )
+
+        if self.observe:
+            return self._observe_and_forward(
+                req_id=req_id,
+                request=request,
+                tool_name=tool_name,
+                arguments=arguments,
+                would_allow=True,
+                reason_codes=[],
+                reasons=[],
+                estimated_exposure_usd=0.0,
+                latency_ms=elapsed_ms,
+                mark_dirty=True,
+            )
+
+        upstream_resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+        self.portfolio_provider.mark_dirty()
+        upstream_err = "error" in upstream_resp or bool((upstream_resp.get("result") or {}).get("isError"))
+        cancel_entry = self.service.ledger.append(
+            event_type="UPSTREAM_CANCEL_ERROR" if upstream_err else "ORDER_CANCELLED",
+            actor=self._agent_id(),
+            payload={
+                "tool_name": tool_name,
+                "venue": self.adapter.venue,
+                "order_id": order_id,
+                "symbol": symbol_hint,
+                "risk_reducing": True,
+                "upstream_error": upstream_err,
+                **({"principal": dict(self._principal)} if self._principal else {}),
+            },
+        )
+        if isinstance(upstream_resp.get("result"), dict):
+            meta = dict(upstream_resp["result"].get("_meta") or {})
+            meta["clearfills"] = {
+                "status": "CANCEL_APPROVED_AND_FORWARDED",
+                "order_id": order_id,
+                "risk_reducing": True,
+                "latency_ms": elapsed_ms,
+                "ledger_seq": cancel_entry.seq,
+                "ledger_entry_hash": cancel_entry.entry_hash,
+            }
+            upstream_resp["result"]["_meta"] = meta
+        return upstream_resp
+
     def handle_message(self, request: dict[str, Any]) -> Optional[dict[str, Any]]:
         """Process one incoming JSON-RPC 2.0 MCP message from the downstream client."""
         method = request.get("method")
@@ -1662,6 +1881,8 @@ class MCPProxyEngine:
                 return self._handle_read_tool(req_id, request, tool_name, kind)
             if kind == "order":
                 return self._handle_order_tool(req_id, request, tool_name, arguments)
+            if kind == "cancel":
+                return self._handle_cancel_tool(req_id, request, tool_name, arguments)
             if kind == "blocked":
                 code = (
                     "MULTI_LEG_ORDER_FORBIDDEN"
@@ -1672,8 +1893,8 @@ class MCPProxyEngine:
                     f"Risk-altering tool {tool_name!r} is blocked by ClearFills proxy to prevent uninspected "
                     "stop-loss removal, order resizing, position dumping, or multi-leg bypass."
                 )
+                est_usd = self._estimate_exposure_usd(tool_name, arguments)
                 if self.observe:
-                    est_usd = self._estimate_exposure_usd(tool_name, arguments)
                     return self._observe_and_forward(
                         req_id=req_id,
                         request=request,
@@ -1693,6 +1914,7 @@ class MCPProxyEngine:
                         reason=reason,
                         tool_name=tool_name,
                         symbol=str(arguments.get("symbol") or "UNKNOWN").strip().upper() or "UNKNOWN",
+                        estimated_exposure_usd=est_usd,
                     ),
                 )
             if kind == "unknown":
@@ -1700,8 +1922,8 @@ class MCPProxyEngine:
                     f"Unrecognized tool {tool_name!r} is blocked by default-deny policy; "
                     "pass --allow-passthrough to permit unknown tools."
                 )
+                est_usd = self._estimate_exposure_usd(tool_name, arguments)
                 if self.observe:
-                    est_usd = self._estimate_exposure_usd(tool_name, arguments)
                     return self._observe_and_forward(
                         req_id=req_id,
                         request=request,
@@ -1723,10 +1945,23 @@ class MCPProxyEngine:
                         reason=reason,
                         tool_name=tool_name,
                         symbol=str(arguments.get("symbol") or "UNKNOWN").strip().upper() or "UNKNOWN",
+                        estimated_exposure_usd=est_usd,
                     ),
                 )
 
         return self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+
+
+def _payload_exposure_usd(payload: dict[str, Any]) -> float:
+    for key in ("estimated_exposure_usd", "order_notional_usd"):
+        val = payload.get(key)
+        if isinstance(val, (int, float)) and val > 0:
+            return float(val)
+    qty = payload.get("quantity")
+    px = payload.get("limit_price") or payload.get("stop_price")
+    if isinstance(qty, (int, float)) and isinstance(px, (int, float)) and qty > 0 and px > 0:
+        return float(qty) * float(px)
+    return 0.0
 
 
 def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
@@ -1744,7 +1979,10 @@ def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
             "observe_would_allow_count": 0,
             "observe_would_allow_exposure_usd": 0.0,
             "enforced_vetoed_count": 0,
+            "enforced_vetoed_exposure_usd": 0.0,
             "enforced_dispatched_count": 0,
+            "enforced_dispatched_exposure_usd": 0.0,
+            "enforced_cancelled_count": 0,
             "held_count": 0,
             "confirmed_count": 0,
             "rejected_count": 0,
@@ -1761,7 +1999,10 @@ def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
     observe_allow_count = 0
     observe_allow_exposure = 0.0
     enforced_veto_count = 0
+    enforced_veto_exposure = 0.0
     enforced_dispatched_count = 0
+    enforced_dispatched_exposure = 0.0
+    enforced_cancelled_count = 0
     held_count = 0
     confirmed_count = 0
     rejected_count = 0
@@ -1779,7 +2020,7 @@ def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
         et = entry.event_type
         if et == "OBSERVE_WOULD_VETO":
             observe_veto_count += 1
-            exp = float(p.get("estimated_exposure_usd") or p.get("order_notional_usd") or 0.0)
+            exp = _payload_exposure_usd(p)
             observe_veto_exposure += exp
             codes = list(p.get("reason_codes") or [])
             for code in codes:
@@ -1799,17 +2040,21 @@ def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
             )
         elif et == "OBSERVE_WOULD_ALLOW":
             observe_allow_count += 1
-            exp = float(p.get("estimated_exposure_usd") or p.get("order_notional_usd") or 0.0)
+            exp = _payload_exposure_usd(p)
             observe_allow_exposure += exp
         elif et == "PROPOSAL_VETOED":
             if p.get("decision_id") in observed_decision_ids:
                 continue
             enforced_veto_count += 1
+            enforced_veto_exposure += _payload_exposure_usd(p)
             codes = list(p.get("reason_codes") or [])
             for code in codes:
                 reason_counts[str(code)] = reason_counts.get(str(code), 0) + 1
         elif et == "UPSTREAM_ORDER_DISPATCHED":
             enforced_dispatched_count += 1
+            enforced_dispatched_exposure += _payload_exposure_usd(p)
+        elif et == "ORDER_CANCELLED":
+            enforced_cancelled_count += 1
         elif et == "ORDER_HELD_FOR_CONFIRMATION":
             held_count += 1
         elif et == "HELD_ORDER_CONFIRMED":
@@ -1828,7 +2073,10 @@ def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
         "observe_would_allow_count": observe_allow_count,
         "observe_would_allow_exposure_usd": round(observe_allow_exposure, 2),
         "enforced_vetoed_count": enforced_veto_count,
+        "enforced_vetoed_exposure_usd": round(enforced_veto_exposure, 2),
         "enforced_dispatched_count": enforced_dispatched_count,
+        "enforced_dispatched_exposure_usd": round(enforced_dispatched_exposure, 2),
+        "enforced_cancelled_count": enforced_cancelled_count,
         "held_count": held_count,
         "confirmed_count": confirmed_count,
         "rejected_count": rejected_count,
@@ -1856,8 +2104,10 @@ def format_proxy_report(report: dict[str, Any]) -> str:
         f"(${report.get('observe_would_allow_exposure_usd', 0.0):,.2f})"
     )
     lines.append(
-        f"  Enforced decisions:     {report.get('enforced_vetoed_count', 0)} vetoed | "
-        f"{report.get('enforced_dispatched_count', 0)} dispatched | "
+        f"  Enforced decisions:     {report.get('enforced_vetoed_count', 0)} vetoed "
+        f"(${report.get('enforced_vetoed_exposure_usd', 0.0):,.2f} blocked) | "
+        f"{report.get('enforced_dispatched_count', 0)} dispatched "
+        f"(${report.get('enforced_dispatched_exposure_usd', 0.0):,.2f} allowed) | "
         f"{report.get('held_count', 0)} held ({report.get('confirmed_count', 0)} confirmed, "
         f"{report.get('rejected_count', 0)} rejected)"
     )
@@ -1890,6 +2140,7 @@ def run_stdio_proxy(
     policy_path: Optional[str | Path] = None,
     state_dir: str | Path = ".clearfills_proxy_state",
     adapter_name: str = "alpaca",
+    adapter_config: Optional[str | Path] = None,
     confirm_above_usd: Optional[float] = None,
     disable_confirm: bool = False,
     auto_hydrate: bool = True,
@@ -1902,6 +2153,7 @@ def run_stdio_proxy(
     cloud_timeout_seconds: float = 300.0,
     cloud_poll_interval_seconds: float = 2.0,
     trusted_passkey_spki_b64: Optional[list[str]] = None,
+    allow_unpinned_cloud: bool = False,
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
     stderr: TextIO = sys.stderr,
@@ -1929,8 +2181,13 @@ def run_stdio_proxy(
             ]
         )
     )
+    if cloud and not combined_spkis and not allow_unpinned_cloud:
+        raise ValueError(
+            "CLOUD_PASSKEY_NOT_PINNED: run clearfills link-desk --verify-cloud or pass --passkey-spki "
+            "(or --allow-unpinned-cloud for paper/dev only)."
+        )
 
-    adapter = get_adapter(adapter_name)
+    adapter = get_adapter(adapter_name, adapter_config=adapter_config)
     provider = PassivePortfolioProvider()
     state_path = Path(state_dir)
     service = FirewallService.from_data_dir(
@@ -1963,6 +2220,7 @@ def run_stdio_proxy(
         cloud_timeout_seconds=cloud_timeout_seconds,
         cloud_poll_interval_seconds=cloud_poll_interval_seconds,
         trusted_passkey_spki_b64=combined_spkis,
+        allow_unpinned_cloud=allow_unpinned_cloud,
         webauthn_rp_id=policy_cfg.webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID,
         webauthn_origin=policy_cfg.webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN,
         stderr=stderr,

@@ -39,19 +39,31 @@ _ORDER_TOOLS: frozenset[str] = frozenset(
         "submit_order",
     }
 )
+_CANCEL_TOOLS: frozenset[str] = frozenset(
+    {
+        "cancel_order",
+        "cancel_order_by_id",
+    }
+)
 _BLOCKED_MUTATION_TOOLS: frozenset[str] = frozenset(
     {
         "replace_order",
         "replace_order_by_id",
         "modify_order",
-        "cancel_order",
-        "cancel_order_by_id",
         "cancel_all_orders",
         "close_position",
         "close_all_positions",
         "exercise_options_position",
         "place_multi_leg_option_order",
     }
+)
+_ORDER_LOOKUP_TOOL_PRIORITY: tuple[str, ...] = (
+    "get_order_by_id",
+    "get_order",
+)
+_ORDERS_LIST_TOOL_PRIORITY: tuple[str, ...] = (
+    "get_orders",
+    "list_orders",
 )
 _ACCOUNT_TOOL_PRIORITY: tuple[str, ...] = (
     "get_account_info",
@@ -157,6 +169,7 @@ def _optional_float(raw: Any) -> Optional[float]:
 
 
 def _extract_stop_price(args: dict[str, Any], *, symbol: str, side: str) -> Optional[float]:
+    bare_val: Optional[float] = None
     for key in ("stop_price", "stop_loss_price"):
         if args.get(key) is not None and args.get(key) != "":
             val = _parse_finite_float(args[key], field_name=key, symbol=symbol, side=side)
@@ -167,28 +180,36 @@ def _extract_stop_price(args: dict[str, Any], *, symbol: str, side: str) -> Opti
                     symbol=symbol,
                     side=side,
                 )
-            return val
+            bare_val = val
+            break
 
+    nested_val: Optional[float] = None
     stop_loss = args.get("stop_loss")
-    if stop_loss is None or stop_loss == "":
-        return None
-    if isinstance(stop_loss, dict):
-        raw = stop_loss.get("stop_price")
-        if raw is None:
-            raw = stop_loss.get("limit_price")
-        if raw is None:
-            return None
-        val = _parse_finite_float(raw, field_name="stop_loss.stop_price", symbol=symbol, side=side)
-    else:
-        val = _parse_finite_float(stop_loss, field_name="stop_loss", symbol=symbol, side=side)
-    if val <= 0:
+    if stop_loss is not None and stop_loss != "":
+        if isinstance(stop_loss, dict):
+            raw = stop_loss.get("stop_price")
+            if raw is None:
+                raw = stop_loss.get("limit_price")
+            if raw is not None and raw != "":
+                nested_val = _parse_finite_float(raw, field_name="stop_loss.stop_price", symbol=symbol, side=side)
+        else:
+            nested_val = _parse_finite_float(stop_loss, field_name="stop_loss", symbol=symbol, side=side)
+        if nested_val is not None and nested_val <= 0:
+            raise OrderNormalizationError(
+                "INVALID_STOP_LOSS_DIRECTION",
+                f"stop_loss must be positive (got {nested_val})",
+                symbol=symbol,
+                side=side,
+            )
+
+    if bare_val is not None and nested_val is not None and abs(bare_val - nested_val) > 1e-9:
         raise OrderNormalizationError(
             "INVALID_STOP_LOSS_DIRECTION",
-            f"stop_loss must be positive (got {val})",
+            f"Conflicting bare stop_price ({bare_val}) and nested stop_loss.stop_price ({nested_val}).",
             symbol=symbol,
             side=side,
         )
-    return val
+    return nested_val if nested_val is not None else bare_val
 
 
 def _extract_target_price(args: dict[str, Any], *, symbol: str, side: str) -> Optional[float]:
@@ -262,6 +283,8 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
         cleaned = (tool_name or "").strip().lower()
         if cleaned in _ORDER_TOOLS:
             return "order"
+        if cleaned in _CANCEL_TOOLS:
+            return "cancel"
         if cleaned in _ACCOUNT_TOOL_PRIORITY:
             return "account_read"
         if cleaned in _POSITIONS_TOOL_PRIORITY:
@@ -286,12 +309,78 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                 return by_lower[candidate]
         return None
 
+    def preferred_order_lookup_tool(self, available_tools: set[str]) -> Optional[str]:
+        by_lower = {t.lower(): t for t in available_tools}
+        for candidate in _ORDER_LOOKUP_TOOL_PRIORITY:
+            if candidate in by_lower:
+                return by_lower[candidate]
+        return None
+
+    def preferred_orders_list_tool(self, available_tools: set[str]) -> Optional[str]:
+        by_lower = {t.lower(): t for t in available_tools}
+        for candidate in _ORDERS_LIST_TOOL_PRIORITY:
+            if candidate in by_lower:
+                return by_lower[candidate]
+        return None
+
+    def inspect_order_for_cancel(
+        self,
+        order_id: str,
+        lookup_result: dict[str, Any],
+    ) -> tuple[bool, str, str]:
+        payload = extract_mcp_payload(lookup_result)
+        target: Optional[dict[str, Any]] = None
+        items_seen = False
+        if isinstance(payload, dict):
+            if isinstance(payload.get("orders"), list):
+                items_seen = True
+                for item in payload["orders"]:
+                    if isinstance(item, dict) and str(item.get("id") or item.get("order_id") or "") == order_id:
+                        target = item
+                        break
+            elif "id" in payload or "order_id" in payload or "status" in payload or "type" in payload or "order_type" in payload:
+                target = payload
+        elif isinstance(payload, list):
+            items_seen = True
+            for item in payload:
+                if isinstance(item, dict) and str(item.get("id") or item.get("order_id") or "") == order_id:
+                    target = item
+                    break
+
+        if target is None:
+            if items_seen:
+                return False, "ORDER_NOT_CANCELLABLE", f"Order {order_id!r} was not found among open/cancellable orders."
+            return False, "ORDER_NOT_CANCELLABLE", f"Could not verify status of order {order_id!r} before cancellation (fail closed)."
+
+        otype = str(target.get("order_type") or target.get("type") or "").strip().lower()
+        oclass = str(target.get("order_class") or "").strip().lower()
+        if (
+            otype in {"stop", "stop_limit", "trailing_stop", "stp", "stp_lmt", "trail", "trail_limit"}
+            or oclass == "oco"
+            or target.get("is_protective_stop") is True
+        ):
+            return (
+                False,
+                "PROTECTIVE_STOP_CANCEL_BLOCKED",
+                f"Cannot cancel protective stop-loss order {order_id!r} (type={otype or oclass}); stop-loss removal is blocked.",
+            )
+
+        status = str(target.get("status") or "").strip().lower()
+        if status in {"filled", "canceled", "cancelled", "expired", "rejected", "done_for_day"}:
+            return (
+                False,
+                "ORDER_NOT_CANCELLABLE",
+                f"Order {order_id!r} is already {status!r} and is not an unfilled open order.",
+            )
+        return True, "OK", "Unfilled non-stop order eligible for risk-reducing cancellation."
+
     def normalize_order(
         self,
         tool_name: str,
         arguments: dict[str, Any],
         *,
         agent_id: str,
+        policy: Optional[RiskPolicy] = None,
     ) -> TradeProposal:
         if not isinstance(arguments, dict):
             raise OrderNormalizationError("INVALID_ORDER_PAYLOAD", "Order tool arguments must be a JSON object.")
@@ -492,6 +581,34 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
             venue_type = VenueType.OPTIONS
         else:
             venue_type = VenueType.EQUITY
+
+        if policy is not None:
+            _, sleeve = policy.resolve_sleeve(symbol)
+            eff_require_stop = (
+                sleeve.require_stop_loss
+                if (sleeve is not None and sleeve.require_stop_loss is not None)
+                else policy.require_stop_loss
+            )
+            if eff_require_stop and stop_price is not None:
+                stop_loss_obj = arguments.get("stop_loss")
+                has_nested_bracket_stop = (
+                    order_class == "bracket"
+                    and isinstance(stop_loss_obj, dict)
+                    and stop_loss_obj.get("stop_price") is not None
+                    and stop_loss_obj.get("stop_price") != ""
+                )
+                if not has_nested_bracket_stop:
+                    raise OrderNormalizationError(
+                        "UNBRACKETED_STOP_LOSS",
+                        (
+                            "When policy.require_stop_loss is True, Alpaca requires order_class='bracket' "
+                            "with nested stop_loss={'stop_price': ...}; bare or unbracketed stop_price args "
+                            "are ignored by Alpaca and rejected by ClearFills."
+                        ),
+                        symbol=symbol,
+                        side=side.value,
+                        quantity=quantity,
+                    )
 
         tif_raw = arguments.get("time_in_force")
         time_in_force = str(tif_raw).strip().upper() if isinstance(tif_raw, str) and tif_raw.strip() else None

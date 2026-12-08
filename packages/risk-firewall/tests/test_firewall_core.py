@@ -315,3 +315,78 @@ def test_policy_yaml_roundtrip(tmp_path: Path) -> None:
     original.to_yaml(yaml_path)
     loaded = RiskPolicy.from_yaml(yaml_path)
     assert loaded == original
+
+
+def test_options_100x_contract_multiplier_notional_risk_and_caps(tmp_path: Path) -> None:
+    from clearfills_firewall import FirewallService, Position, VenueType
+
+    ks = KillSwitch(tmp_path / "ks.json")
+    ks.initialize_armed(actor="test", reason="init")
+    policy = RiskPolicy(
+        max_order_notional_usd=4_000.0,
+        max_risk_per_trade_pct=1.0,
+        max_total_heat_pct=8.0,
+        require_stop_loss=True,
+        enforce_kelly_sizing=False,
+    )
+    portfolio = _make_portfolio(nav_usd=100_000.0, cash_usd=100_000.0)
+
+    # qty=10 contracts @ limit_price=5.00 -> 10 * 5.00 * 100 = $5,000 notional (NOT $50!)
+    opt_over_cap = TradeProposal(
+        agent_id="opt-bot",
+        venue="ibkr",
+        venue_type=VenueType.OPTIONS,
+        symbol="AAPL260116C00220000",
+        side=Side.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=10.0,
+        limit_price=5.00,
+        stop_price=4.00,  # $1.00 * 10 * 100 = $1,000 risk (1.0% of $100k NAV)
+    )
+    dec_over = evaluate_proposal(opt_over_cap, portfolio, policy, ks)
+    assert dec_over.approved is False
+    assert dec_over.metrics["order_notional_usd"] == pytest.approx(5_000.0)
+    assert dec_over.metrics["contract_multiplier"] == 100.0
+    assert dec_over.metrics["trade_risk_usd"] == pytest.approx(1_000.0)
+    assert "MAX_ORDER_NOTIONAL_EXCEEDED" in dec_over.reason_codes
+
+    # Verify insufficient cash catches $5,000 options order against $2,000 cash (would pass if $50!)
+    low_cash_portfolio = _make_portfolio(nav_usd=100_000.0, cash_usd=2_000.0)
+    dec_cash = evaluate_proposal(
+        opt_over_cap,
+        low_cash_portfolio,
+        RiskPolicy(max_order_notional_usd=50_000.0, enforce_kelly_sizing=False),
+        ks,
+    )
+    assert dec_cash.approved is False
+    assert "INSUFFICIENT_CASH" in dec_cash.reason_codes
+
+    # Verify Position market_value_usd & FirewallService.record_approved_order also apply 100x
+    opt_pos = Position(
+        symbol="AAPL260116C00220000",
+        venue="ibkr",
+        venue_type=VenueType.OPTIONS,
+        quantity=10.0,
+        avg_entry_price=5.00,
+        current_price=5.00,
+        stop_price=4.00,
+    )
+    assert opt_pos.market_value_usd == pytest.approx(5_000.0)
+    assert opt_pos.risk_usd == pytest.approx(1_000.0)
+
+    svc = FirewallService.from_data_dir(
+        tmp_path / "fw_opt",
+        policy=RiskPolicy(
+            max_order_notional_usd=50_000.0,
+            max_daily_cumulative_notional_usd=6_000.0,
+            enforce_kelly_sizing=False,
+        ),
+        initialize_armed=True,
+    )
+    dec_first = svc.propose(opt_over_cap, portfolio)
+    assert dec_first.approved is True
+    assert dec_first.metrics["order_notional_usd"] == pytest.approx(5_000.0)
+    # Second identical $5,000 options order pushes daily cumulative notional to $10,000 > $6,000!
+    dec_second = svc.propose(opt_over_cap, portfolio)
+    assert dec_second.approved is False
+    assert "MAX_DAILY_CUMULATIVE_NOTIONAL_EXCEEDED" in dec_second.reason_codes

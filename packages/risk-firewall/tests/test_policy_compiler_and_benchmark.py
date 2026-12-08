@@ -253,3 +253,43 @@ def test_cli_compile_policy_text_json_and_output(tmp_path: Path, capsys) -> None
     loaded = RiskPolicy.from_yaml(out_yaml)
     assert loaded.max_order_notional_usd == 25_000.0
     assert loaded.blocked_symbols == ["TQQQ", "SQQQ"]
+
+
+def test_compile_policy_limit_only_no_market_and_clean_minimal_yaml(tmp_path: Path, capsys) -> None:
+    # 1. "limit only" and "no market" both match allow_market_orders=False
+    res_1 = compile_natural_language_policy("Cap orders at $15k, limit only")
+    assert res_1.policy.allow_market_orders is False
+    assert any(r.field == "allow_market_orders" and r.value is False for r in res_1.extracted_rules)
+    assert res_1.self_test_passed is True
+
+    res_2 = compile_natural_language_policy("Cap orders at $15k; no market; require stop loss")
+    assert res_2.policy.allow_market_orders is False
+    assert any(r.field == "allow_market_orders" and r.value is False for r in res_2.extracted_rules)
+    assert res_2.self_test_passed is True
+
+    # 2. Standard compiled YAML does NOT emit Canadian CRA/CCPC/PFIC defaults (VEQT/XEQT/pfic_symbols)
+    assert "pfic_symbols" not in res_1.yaml_text
+    assert "VEQT" not in res_1.yaml_text
+    assert "XEQT" not in res_1.yaml_text
+    assert "is_us_tax_person" not in res_1.yaml_text
+
+    # Minimal YAML round-trips cleanly via RiskPolicy.from_yaml
+    clean_yaml_path = tmp_path / "clean.yaml"
+    clean_yaml_path.write_text(res_1.yaml_text, encoding="utf-8")
+    loaded = RiskPolicy.from_yaml(clean_yaml_path)
+    assert loaded.max_order_notional_usd == 15_000.0
+    assert loaded.allow_market_orders is False
+
+    # 3. Canadian HoldCo / PFIC keywords OR --pack ca-holdco DO emit pfic_symbols
+    res_kw = compile_natural_language_policy("Cap orders at $25k; Canadian HoldCo CCPC PFIC restrictions")
+    assert "pfic_symbols" in res_kw.yaml_text
+    assert "VEQT" in res_kw.yaml_text
+    assert res_kw.policy.is_us_tax_person is True
+
+    cli_main = pytest.importorskip("clearfills.cli").main
+    pack_yaml = tmp_path / "holdco.yaml"
+    assert cli_main(["compile-policy", "Cap orders at $25k; limit only", "--pack", "ca-holdco", "--output", str(pack_yaml)]) == 0
+    capsys.readouterr()
+    pack_text = pack_yaml.read_text(encoding="utf-8")
+    assert "pfic_symbols" in pack_text
+    assert "VEQT" in pack_text

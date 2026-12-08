@@ -9,6 +9,16 @@ from .adapters import (
     register_adapter,
 )
 from .alpaca import AlpacaMCPAdapter
+from .config_adapter import (
+    ConfigMCPAdapter,
+    generate_starter_adapter_yaml,
+    inspect_upstream_mcp,
+)
+from .demo import (
+    DemoBrokerUpstream,
+    format_demo_output,
+    run_proxy_demo,
+)
 from .engine import (
     DEFAULT_CLOUD_API_URL,
     CloudBridgeHTTPError,
@@ -32,7 +42,9 @@ from .store import (
 __all__ = [
     "AlpacaMCPAdapter",
     "CloudBridgeHTTPError",
+    "ConfigMCPAdapter",
     "DEFAULT_CLOUD_API_URL",
+    "DemoBrokerUpstream",
     "HeldOrder",
     "HeldOrderStore",
     "MCPProxyEngine",
@@ -46,10 +58,14 @@ __all__ = [
     "build_proxy_report",
     "compute_arguments_hash",
     "extract_mcp_payload",
+    "format_demo_output",
     "format_proxy_report",
+    "generate_starter_adapter_yaml",
     "get_adapter",
+    "inspect_upstream_mcp",
     "load_proxy_policy",
     "register_adapter",
+    "run_proxy_demo",
     "run_stdio_proxy",
     "verify_held_order_integrity",
 ]

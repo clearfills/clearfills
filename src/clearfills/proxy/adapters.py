@@ -7,11 +7,12 @@ import json
 import re
 from abc import ABC, abstractmethod
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal, Optional
 
 from clearfills_firewall import PortfolioSnapshot, RiskPolicy, TradeProposal
 
-ToolKind = Literal["order", "account_read", "positions_read", "passthrough", "blocked", "unknown"]
+ToolKind = Literal["order", "cancel", "account_read", "positions_read", "passthrough", "blocked", "unknown"]
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
@@ -98,6 +99,7 @@ class UpstreamMCPAdapter(ABC):
         arguments: dict[str, Any],
         *,
         agent_id: str,
+        policy: Optional[RiskPolicy] = None,
     ) -> TradeProposal:
         """Normalize an upstream order tool call into a `TradeProposal` or raise `OrderNormalizationError`."""
 
@@ -132,6 +134,39 @@ class UpstreamMCPAdapter(ABC):
     def preferred_positions_tool(self, available_tools: set[str]) -> Optional[str]:
         """Select the best available upstream positions-read tool name."""
 
+    def preferred_order_lookup_tool(self, available_tools: set[str]) -> Optional[str]:
+        """Optional upstream single-order lookup tool used to verify cancel safety."""
+        del available_tools
+        return None
+
+    def preferred_orders_list_tool(self, available_tools: set[str]) -> Optional[str]:
+        """Optional upstream orders-list tool used to verify cancel safety."""
+        del available_tools
+        return None
+
+    def extract_cancel_order_id(self, tool_name: str, arguments: dict[str, Any]) -> Optional[str]:
+        """Extract the target order identifier from a cancel tool call."""
+        del tool_name
+        if not isinstance(arguments, dict):
+            return None
+        for key in ("order_id", "id", "orderId", "client_order_id"):
+            val = arguments.get(key)
+            if val is not None and str(val).strip():
+                return str(val).strip()
+        return None
+
+    def inspect_order_for_cancel(
+        self,
+        order_id: str,
+        lookup_result: dict[str, Any],
+    ) -> tuple[bool, str, str]:
+        """Verify an order lookup result is an unfilled non-protective-stop order safe to cancel.
+
+        Returns `(allowed, reason_code, detail)`.
+        """
+        del order_id, lookup_result
+        return True, "OK", "Cancel eligible."
+
 
 _ADAPTER_REGISTRY: dict[str, type[UpstreamMCPAdapter]] = {}
 
@@ -144,10 +179,16 @@ def register_adapter(name: str, adapter_cls: type[UpstreamMCPAdapter]) -> None:
     _ADAPTER_REGISTRY[key] = adapter_cls
 
 
-def get_adapter(name: str) -> UpstreamMCPAdapter:
-    """Instantiate a registered upstream MCP adapter by name."""
+def get_adapter(name: str, *, adapter_config: Optional[str | Path] = None) -> UpstreamMCPAdapter:
+    """Instantiate a registered upstream MCP adapter by name (or `config` from YAML)."""
     key = name.strip().lower()
+    if key == "config":
+        if adapter_config is None:
+            raise ValueError("--adapter config requires --adapter-config <yaml>.")
+        from .config_adapter import ConfigMCPAdapter
+
+        return ConfigMCPAdapter.from_yaml(adapter_config)
     if key not in _ADAPTER_REGISTRY:
-        available = ", ".join(sorted(_ADAPTER_REGISTRY)) or "(none)"
+        available = ", ".join(sorted([*_ADAPTER_REGISTRY, "config"])) or "(none)"
         raise ValueError(f"Unknown proxy adapter {name!r}. Available adapters: {available}")
     return _ADAPTER_REGISTRY[key]()

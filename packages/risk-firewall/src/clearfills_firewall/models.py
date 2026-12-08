@@ -154,14 +154,18 @@ class Position(_OmitUnsetOptionalFields):
         return v.strip().upper()
 
     @property
+    def contract_multiplier(self) -> float:
+        return 100.0 if self.venue_type == VenueType.OPTIONS else 1.0
+
+    @property
     def market_value_usd(self) -> float:
-        return abs(self.quantity) * self.current_price
+        return abs(self.quantity) * self.current_price * self.contract_multiplier
 
     @property
     def risk_usd(self) -> float:
         """Open position risk to stop (or full notional for unstopped/binary positions)."""
         if self.stop_price is not None:
-            return abs(self.current_price - self.stop_price) * abs(self.quantity)
+            return abs(self.current_price - self.stop_price) * abs(self.quantity) * self.contract_multiplier
         if self.venue_type == VenueType.PREDICTION_MARKET:
             return abs(self.quantity) * self.current_price
         # Conservative fallback: 10% of position value if no stop recorded

@@ -3,7 +3,7 @@
   "name": "com.clearfills/clearfills",
   "title": "ClearFills",
   "description": "Deterministic pre-trade risk firewall and passkey clearing MCP server for AI trading agents (IBKR, Alpaca).",
-  "version": "0.9.4",
+  "version": "0.9.5",
   "websiteUrl": "https://clearfills.com",
   "repository": {
     "url": "https://github.com/clearfills/clearfills",
@@ -13,7 +13,7 @@
     {
       "registryType": "pypi",
       "identifier": "clearfills",
-      "version": "0.9.4",
+      "version": "0.9.5",
       "transport": {
         "type": "stdio"
       }

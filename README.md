@@ -79,9 +79,12 @@ pip install 'clearfills[ibkr]'
 pip install 'clearfills[server]'
 ```
 
-Verify the firewall, policy vetoes, and single-use replay protection 100% offline with zero broker credentials:
+Verify the firewall, MCP proxy, policy vetoes, and single-use replay protection 100% offline with zero broker credentials:
 
 ```bash
+# Zero-dependency 6-scenario MCP proxy walkthrough + SHA-256 audit report (<1s)
+clearfills proxy --demo
+
 # 3-step adversarial check (rogue market order, missing stop-loss, attestation replay)
 clearfills redteam --local
 
@@ -90,6 +93,27 @@ clearfills benchmark
 
 # Or red-team the public zero-auth $1M paper MCP server
 claude mcp add clearfills-redteam --transport http https://clearfills-api.fly.dev/mcp/challenge
+```
+
+### Universal MCP Policy Proxy (`clearfills proxy`)
+
+Drop ClearFills in front of `uvx alpaca-mcp-server` or any custom broker MCP server (IBKR, Kalshi, Polymarket, Coinbase, FastMCP):
+
+```bash
+# 1. Zero-dependency adversarial demo + SHA-256 report
+clearfills proxy --demo
+
+# 2. Shadow audit mode (--observe): log what ClearFills would veto, then print exposure caught
+clearfills proxy --observe --upstream "uvx alpaca-mcp-server"
+clearfills proxy --report
+
+# 3. Enforce mode with local Touch ID / WebAuthn SPKI pinning (--cloud)
+clearfills link-desk --verify-cloud --api-key cf_sk_...
+clearfills proxy --policy .clearfills.yaml --cloud --upstream "uvx alpaca-mcp-server"
+
+# 4. Wrap ANY broker MCP server via declarative YAML (--adapter config)
+clearfills proxy --inspect "python my_broker_mcp.py" > adapter.yaml
+clearfills proxy --adapter config --adapter-config adapter.yaml --upstream "python my_broker_mcp.py"
 ```
 
 ### Python SDK
@@ -126,7 +150,7 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 | `clearfills link-desk` | Write or update `.clearfills.yaml` (`0600`) with pinned WebAuthn passkey SPKI keys, paper/live mode, and IBKR port (fail-closed). |
 | `clearfills doctor` | Run 6 environment diagnostics: Python version, config validity, IBKR extra, IB Gateway TCP, Cloud auth, and SHA-256 ledger integrity. |
 | `clearfills mcp` | Start the local stdio MCP server (`clearfills_firewall` by default; pass `--ibkr` to enable IBKR execution tools). |
-| `clearfills proxy` | Wrap any upstream broker MCP server (e.g. `alpaca-mcp-server`) over stdio with default-deny tool classification, passive hydration, `<1ms` local policy vetoes, `--observe` shadow audit / `--report`, and `--cloud` Touch ID confirmation bridge (`--policy <yaml> --upstream "<cmd>"`). |
+| `clearfills proxy` | Wrap `uvx alpaca-mcp-server` or any broker MCP server (`--adapter config --adapter-config <yaml>`, `--inspect <cmd>`) with default-deny tool classification, `<1ms` local policy vetoes, `--demo`, `--observe` shadow audit / `--report`, and fail-closed `--cloud` Touch ID passkey confirmation. |
 | `clearfills watch` | Local execution worker: claims approved orders, verifies Ed25519 ticket + optional `py_webauthn` passkey, checks 50 bps slippage guard, and routes to IBKR (`--dry-run` supported). |
 | `clearfills rules` | Inspect active ClearFills Cloud risk policy limits (`--json` supported). |
 | `clearfills audit` | Inspect recent ClearFills Cloud audit decisions and verify the SHA-256 hash chain. |
@@ -164,8 +188,9 @@ Connect Claude Code, Cursor, or Codex to either the local offline stdio MCP serv
 # Local offline firewall MCP via uvx (zero cloud dependency)
 claude mcp add clearfills -- uvx clearfills mcp
 
-# Wrap an existing broker MCP server such as alpaca-mcp-server
+# Wrap an existing broker MCP server such as alpaca-mcp-server (or any server via --adapter config)
 clearfills proxy --policy .clearfills.yaml --upstream "uvx alpaca-mcp-server"
+clearfills proxy --adapter config --adapter-config adapter.yaml --upstream "python my_broker_mcp.py"
 
 # Public zero-auth Red-Team MCP ($1M paper desk)
 claude mcp add clearfills-redteam --transport http https://clearfills-api.fly.dev/mcp/challenge
@@ -222,6 +247,6 @@ python examples/ai_hedge_fund_safe_execution.py
 
 ## Security Status & Scope
 
-- **Beta & audit status:** `v0.9.4 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
+- **Beta & audit status:** `v0.9.5 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
 - **Threat model:** Read [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) before deploying with live funds, especially the sections on same-UID coding-agent isolation and ledger tail truncation.
 - **Software only:** ClearFills is self-directed risk engineering and execution software, not an investment advisor, custodian, or broker-dealer.

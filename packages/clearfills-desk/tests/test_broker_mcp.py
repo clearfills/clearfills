@@ -193,8 +193,53 @@ def test_get_portfolio_and_get_quote_sanitized(tmp_path: Path) -> None:
     assert q["vwap"] == 100.25
 
 
-def test_large_cash_equivalent_sleeve_requires_human_confirmation_then_executes(tmp_path: Path) -> None:
-    server, fake_ib = _make_live_server(tmp_path)
+def test_large_cash_equivalent_sleeve_blocks_llm_confirm_and_requires_out_of_band_approval(tmp_path: Path) -> None:
+    import base64
+    import hashlib
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from clearfills_desk.webauthn_verifier import canonical_order_digest
+
+    def _b64u(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    priv = ec.generate_private_key(ec.SECP256R1())
+    spki_b64 = _b64u(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+    cfg = DeskConfig(
+        desk_id="live-desk",
+        desk_name="ClearFills Live Desk",
+        execution_mode="live",
+        human_confirm_above_usd=25_000.0,
+        operator_passkey_spki_b64=[spki_b64],
+        ibkr=IBKRConnectionConfig(
+            host="clearfills-ib-live.example.ts.net",
+            port=4001,
+            account_id="U0000001",
+            allow_live=True,
+            allow_tailnet_relay=True,
+        ),
+        risk=RiskPolicy(
+            max_risk_per_trade_pct=1.0,
+            max_total_heat_pct=12.0,
+            max_daily_loss_pct=2.0,
+            max_order_notional_usd=50_000.0,
+            require_stop_loss=True,
+            max_entries_per_session=4,
+            block_last_session_of_week=True,
+            sleeves=default_allocation_sleeves(),
+        ),
+    )
+    runtime = DeskRuntime(cfg, state_dir=tmp_path / "desk")
+    fake_ib = _FakeIB(accounts=["U0000001"])
+    adapter = IBKRExecutionAdapter(runtime, ib_client=fake_ib, env={"CLEARFILLS_ALLOW_LIVE": "1"})
+    server = BrokerMCPServer(adapter)
+
     proposal = {
         "agent_id": "allocator-agent",
         "venue": "ibkr",
@@ -208,27 +253,54 @@ def test_large_cash_equivalent_sleeve_requires_human_confirmation_then_executes(
     preview, p_err = _call_tool(server, "preview_order", {"proposal": proposal})
     assert not p_err
     assert preview["approved"] is True
+    assert preview["simulation_only"] is False
     assert preview["metrics"]["sleeve"] == "cash_equivalent"
     assert preview["requires_human_confirmation"] is True
     assert preview["what_if"]["available"] is True
     assert preview["what_if"]["commission"] == 1.05
     att_id = preview["attestation_id"]
 
-    # Blocked without human_confirmed=True
+    # Blocked without out-of-band approval
     blocked, b_err = _call_tool(
         server,
         "execute_attested_order",
         {"proposal": proposal, "attestation_id": att_id, "human_confirmed": False},
     )
     assert b_err is True
-    assert blocked["error"] == "HUMAN_CONFIRMATION_REQUIRED"
+    assert blocked["error"] == "HOLD_FOR_HUMAN_APPROVAL"
     assert len(fake_ib.placed) == 0
 
-    # Succeeds once human_confirmed=True
-    receipt, r_err = _call_tool(
+    # LLM passing human_confirmed=True MUST STILL BE BLOCKED (trust-boundary bypass closed!)
+    bypass_blocked, bb_err = _call_tool(
         server,
         "execute_attested_order",
         {"proposal": proposal, "attestation_id": att_id, "human_confirmed": True},
+    )
+    assert bb_err is True
+    assert bypass_blocked["error"] == "HOLD_FOR_HUMAN_APPROVAL"
+    assert len(fake_ib.placed) == 0
+
+    # Succeeds once backed by a real Touch ID / WebAuthn passkey assertion signed with the pinned key
+    order_hash = canonical_order_digest({**proposal, "venue": "ibkr"})
+    nonce = "passkey_nonce_001"
+    challenge = _b64u(hashlib.sha256(f"{nonce}:{order_hash}".encode("utf-8")).digest())
+    auth_data = hashlib.sha256(b"clearfills.com").digest() + bytes([0x05]) + (1).to_bytes(4, "big")
+    client_data = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": "https://clearfills.com"}).encode("utf-8")
+    sig = priv.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+    assertion = {
+        "credential_id": "cred_broker_1",
+        "challenge": challenge,
+        "challenge_nonce": nonce,
+        "approval_hash": order_hash,
+        "authenticator_data": _b64u(auth_data),
+        "client_data_json": _b64u(client_data),
+        "signature": _b64u(sig),
+    }
+
+    receipt, r_err = _call_tool(
+        server,
+        "execute_attested_order",
+        {"proposal": proposal, "attestation_id": att_id, "passkey_assertion": assertion},
     )
     assert not r_err
     assert receipt["execution_mode"] == "live"
@@ -239,10 +311,71 @@ def test_large_cash_equivalent_sleeve_requires_human_confirmation_then_executes(
     replay, rep_err = _call_tool(
         server,
         "execute_attested_order",
-        {"proposal": proposal, "attestation_id": att_id, "human_confirmed": True},
+        {"proposal": proposal, "attestation_id": att_id, "passkey_assertion": assertion},
     )
     assert rep_err is True
     assert replay["error"] == "UNKNOWN_ATTESTATION_ID"
+
+
+def test_preview_order_blocks_portfolio_override_and_refuses_simulation_attestation(tmp_path: Path) -> None:
+    # 1. Connected broker adapter MUST ignore caller-supplied arguments["portfolio"]
+    server, fake_ib = _make_live_server(tmp_path / "connected")
+    # Real _FakeIB settled cash is $225,000; attacker tries to spoof $100M cash/NAV to buy $300k SGOV
+    oversized_proposal = {
+        "agent_id": "injected-agent",
+        "venue": "ibkr",
+        "symbol": "SGOV",
+        "side": "BUY",
+        "order_type": "LIMIT",
+        "quantity": 3000,
+        "limit_price": 100.0,  # $300,000 > $225,000 real settled cash!
+        "created_at": _FRIDAY_ET,
+    }
+    spoofed_portfolio = {
+        "account_id": "SPOOFED-WHALE",
+        "nav_usd": 100_000_000.0,
+        "cash_usd": 100_000_000.0,
+    }
+    res, is_err = _call_tool(
+        server,
+        "preview_order",
+        {"proposal": oversized_proposal, "portfolio": spoofed_portfolio},
+    )
+    assert not is_err
+    assert res["approved"] is False
+    assert res["simulation_only"] is False
+    assert "INSUFFICIENT_CASH" in res["reason_codes"]
+    assert res["metrics"]["nav_usd"] == pytest.approx(500_000.0)
+    assert len(fake_ib.placed) == 0
+
+    # 2. Disconnected / None adapter runs simulation_only=True and refuses to mint live attestation
+    cfg = DeskConfig(
+        desk_id="sim-desk",
+        desk_name="Sim Desk",
+        execution_mode="paper",
+        risk=RiskPolicy(sleeves=default_allocation_sleeves()),
+    )
+    sim_runtime = DeskRuntime(cfg, state_dir=tmp_path / "sim")
+    sim_server = BrokerMCPServer(adapter=None, runtime=sim_runtime)
+
+    # Without portfolio when disconnected -> fails closed
+    no_pf, no_pf_err = _call_tool(sim_server, "preview_order", {"proposal": oversized_proposal})
+    assert no_pf_err is True
+    assert no_pf["error"] == "BROKER_NOT_CONNECTED"
+    assert no_pf["simulation_only"] is True
+
+    # With portfolio when disconnected -> simulation_only=True, NO attestation minted!
+    sim_ok, sim_ok_err = _call_tool(
+        sim_server,
+        "preview_order",
+        {"proposal": oversized_proposal, "portfolio": spoofed_portfolio},
+    )
+    assert not sim_ok_err
+    assert sim_ok["approved"] is True
+    assert sim_ok["simulation_only"] is True
+    assert sim_ok["attestation_minted"] is False
+    assert sim_ok["attestation_id"] is None
+    assert len(sim_server._attestation_cache) == 0
 
 
 def test_active_swing_under_threshold_executes_without_human_gate(tmp_path: Path) -> None:

@@ -1201,7 +1201,7 @@ def _cmd_benchmark(args: argparse.Namespace) -> int:
 def _cmd_compile_policy(args: argparse.Namespace) -> int:
     from clearfills_firewall import compile_natural_language_policy
 
-    result = compile_natural_language_policy(args.rules)
+    result = compile_natural_language_policy(args.rules, pack=args.pack)
 
     if args.output is not None:
         out_path: Path = args.output
@@ -1347,6 +1347,70 @@ def _mask_secret(secret: str) -> str:
     return f"{cleaned[:4]}...{cleaned[-4:]}"
 
 
+def _parse_cli_passkey_spkis(raw_items: list[str] | None, parse_fn: Any) -> list[str]:
+    """Resolve and cryptographically validate --passkey-spki CLI arguments (base64/b64url DER or PEM files)."""
+    resolved: list[str] = []
+    for item in raw_items or []:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if not cleaned:
+                continue
+            maybe_path = Path(cleaned)
+            if not cleaned.startswith("-----BEGIN") and len(cleaned) < 256 and maybe_path.is_file():
+                cleaned = maybe_path.read_text(encoding="utf-8").strip()
+            if not parse_fn([cleaned]):
+                raise ValueError(
+                    "Invalid --passkey-spki public key (expected base64/base64url DER SPKI or PEM ECDSA P-256/RSA public key)."
+                )
+            resolved.append(cleaned)
+    return resolved
+
+
+def _extract_spkis_from_cloud_me(me_body: Any, parse_fn: Any) -> list[str]:
+    """Extract and validate pinned passkey SPKI public keys from ClearFills Cloud /api/v1/cloud/me payload."""
+    if not isinstance(me_body, dict):
+        return []
+    containers: list[dict[str, Any]] = [me_body]
+    for subkey in ("user", "account", "data", "desk"):
+        sub = me_body.get(subkey)
+        if isinstance(sub, dict):
+            containers.append(sub)
+
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add_candidate(raw: Any) -> None:
+        if not isinstance(raw, str):
+            return
+        cleaned = raw.strip()
+        if not cleaned or cleaned in seen:
+            return
+        if parse_fn([cleaned]):
+            seen.add(cleaned)
+            found.append(cleaned)
+
+    for container in containers:
+        for key_field in ("passkey_spkis", "trusted_passkey_spki_b64", "operator_passkey_spki_b64", "passkeys"):
+            raw_val = container.get(key_field)
+            if isinstance(raw_val, str):
+                _add_candidate(raw_val)
+            elif isinstance(raw_val, list):
+                for item in raw_val:
+                    if isinstance(item, str):
+                        _add_candidate(item)
+                    elif isinstance(item, dict):
+                        for dict_key in (
+                            "spki_b64",
+                            "public_key_spki_b64",
+                            "trusted_passkey_spki_b64",
+                            "passkey_spki",
+                            "public_key",
+                            "spki",
+                        ):
+                            _add_candidate(item.get(dict_key))
+    return found
+
+
 def _cmd_link_desk(args: argparse.Namespace) -> int:
     import yaml
     from clearfills_desk.ibkr import LIVE_PORTS, PAPER_PORTS, LiveExecutionSafetyError, validate_ibkr_connection
@@ -1368,23 +1432,11 @@ def _cmd_link_desk(args: argparse.Namespace) -> int:
             return 2
 
     # Collect & cryptographically validate SPKI passkeys before touching disk
-    candidate_spkis: list[str] = []
-    for item in args.passkey_spki or []:
-        for part in str(item).split(","):
-            cleaned = part.strip()
-            if not cleaned:
-                continue
-            maybe_path = Path(cleaned)
-            if not cleaned.startswith("-----BEGIN") and len(cleaned) < 256 and maybe_path.is_file():
-                cleaned = maybe_path.read_text(encoding="utf-8").strip()
-            parsed = _parse_pinned_spki_cose_keys([cleaned])
-            if not parsed:
-                print(
-                    "Error: Invalid --passkey-spki public key (expected base64/base64url DER SPKI or PEM ECDSA P-256/RSA public key).",
-                    file=sys.stderr,
-                )
-                return 2
-            candidate_spkis.append(cleaned)
+    try:
+        candidate_spkis = _parse_cli_passkey_spkis(args.passkey_spki, _parse_pinned_spki_cose_keys)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
 
     # Optional explicit Cloud verification / passkey fetch
     if args.verify_cloud:
@@ -1400,12 +1452,7 @@ def _cmd_link_desk(args: argparse.Namespace) -> int:
         try:
             with urllib.request.urlopen(req, timeout=8.0) as resp:
                 me_body = json.loads(resp.read().decode("utf-8") or "{}")
-            for key_field in ("operator_passkey_spki_b64", "passkey_spkis", "trusted_passkey_spki_b64"):
-                cloud_keys = me_body.get(key_field)
-                if isinstance(cloud_keys, list):
-                    for ck in cloud_keys:
-                        if isinstance(ck, str) and ck.strip() and _parse_pinned_spki_cose_keys([ck.strip()]):
-                            candidate_spkis.append(ck.strip())
+            candidate_spkis.extend(_extract_spkis_from_cloud_me(me_body, _parse_pinned_spki_cose_keys))
         except Exception as exc:
             print(f"Error: Cloud verification failed: {sanitize_text(str(exc))}", file=sys.stderr)
             return 2
@@ -1573,13 +1620,50 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         PassivePortfolioProvider,
         SubprocessMCPClient,
         build_proxy_report,
+        format_demo_output,
         format_proxy_report,
         get_adapter,
+        inspect_upstream_mcp,
         load_proxy_policy,
+        run_proxy_demo,
         run_stdio_proxy,
     )
 
     state_dir: Path = args.state_dir
+
+    if args.demo:
+        try:
+            demo_result = run_proxy_demo(state_dir=state_dir, policy_path=args.policy)
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(demo_result, indent=2, default=str))
+        else:
+            print(format_demo_output(demo_result))
+        return 0 if demo_result.get("ok") else 1
+
+    if args.inspect:
+        try:
+            tools, server_info, starter_yaml = inspect_upstream_mcp(args.inspect)
+        except (ValueError, RuntimeError, OSError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "server_info": server_info,
+                        "tools": tools,
+                        "starter_yaml": starter_yaml,
+                    },
+                    indent=2,
+                    default=str,
+                )
+            )
+        else:
+            print(starter_yaml, end="" if starter_yaml.endswith("\n") else "\n")
+        return 0
 
     if args.report:
         report = build_proxy_report(state_dir)
@@ -1608,7 +1692,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
                 initialize_armed=True,
             )
             store = HeldOrderStore(state_dir / "held_orders.json")
-            adapter = get_adapter(args.adapter)
+            adapter = get_adapter(args.adapter, adapter_config=args.adapter_config)
             engine = MCPProxyEngine(
                 service=service,
                 adapter=adapter,
@@ -1622,7 +1706,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
             return 2
 
     if not args.upstream or not str(args.upstream).strip():
-        print("Error: --upstream \"<command>\" is required.", file=sys.stderr)
+        print("Error: --upstream \"<command>\" is required (or pass --demo / --inspect / --report).", file=sys.stderr)
         return 2
 
     if args.confirm:
@@ -1640,7 +1724,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
                 portfolio_provider=provider,
             )
             store = HeldOrderStore(state_dir / "held_orders.json")
-            adapter = get_adapter(args.adapter)
+            adapter = get_adapter(args.adapter, adapter_config=args.adapter_config)
             upstream = SubprocessMCPClient(args.upstream)
             engine = MCPProxyEngine(
                 service=service,
@@ -1664,11 +1748,15 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
             return 2
 
     try:
+        from clearfills_desk.webauthn_verifier import _parse_pinned_spki_cose_keys
+
+        resolved_spkis = _parse_cli_passkey_spkis(args.passkey_spki, _parse_pinned_spki_cose_keys)
         return run_stdio_proxy(
             upstream_cmd=args.upstream,
             policy_path=args.policy,
             state_dir=state_dir,
             adapter_name=args.adapter,
+            adapter_config=args.adapter_config,
             confirm_above_usd=args.confirm_above_usd,
             disable_confirm=args.no_confirm,
             auto_hydrate=not args.no_auto_hydrate,
@@ -1680,7 +1768,8 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
             cloud_api_key=args.api_key,
             cloud_timeout_seconds=args.cloud_timeout,
             cloud_poll_interval_seconds=args.cloud_poll_interval,
-            trusted_passkey_spki_b64=args.passkey_spki,
+            trusted_passkey_spki_b64=resolved_spkis,
+            allow_unpinned_cloud=args.allow_unpinned_cloud,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1715,7 +1804,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_link.add_argument("--config", type=Path, default=None, help="Path to .clearfills.yaml (default: .clearfills.yaml).")
     p_link.add_argument("--output", type=Path, default=None, help="Alias for --config.")
     p_link.add_argument("--api-key", default=None, help="ClearFills Cloud API key (validated & masked; never saved in YAML).")
-    p_link.add_argument("--api-url", default=DEFAULT_API_URL, help=f"ClearFills Cloud API URL (default: {DEFAULT_API_URL}).")
+    p_link.add_argument(
+        "--api-url",
+        default=os.environ.get("CLEARFILLS_API_URL") or DEFAULT_API_URL,
+        help=f"ClearFills Cloud API URL (default: {DEFAULT_API_URL}).",
+    )
     p_link.add_argument(
         "--passkey-spki",
         action="append",
@@ -1774,9 +1867,26 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_proxy.add_argument(
         "--adapter",
-        choices=["alpaca", "auto"],
+        choices=["alpaca", "auto", "config"],
         default="alpaca",
-        help="Upstream MCP tool schema adapter (default: alpaca).",
+        help="Upstream MCP tool schema adapter (default: alpaca; use 'config' with --adapter-config).",
+    )
+    p_proxy.add_argument(
+        "--adapter-config",
+        type=Path,
+        default=None,
+        help="YAML mapping file when --adapter config is used.",
+    )
+    p_proxy.add_argument(
+        "--demo",
+        action="store_true",
+        help="Run a zero-dependency 6-scenario adversarial proxy walkthrough and print the SHA-256 report.",
+    )
+    p_proxy.add_argument(
+        "--inspect",
+        default=None,
+        metavar="CMD",
+        help="Connect to an upstream MCP command, call tools/list, and print a starter YAML adapter mapping.",
     )
     p_proxy.add_argument(
         "--state-dir",
@@ -1843,7 +1953,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--passkey-spki",
         action="append",
         default=[],
-        help="Optional pinned WebAuthn SPKI public key for local --cloud WebAuthn verification.",
+        help="Pinned WebAuthn SPKI public key for local --cloud WebAuthn verification (repeatable).",
+    )
+    p_proxy.add_argument(
+        "--allow-unpinned-cloud",
+        action="store_true",
+        help="Allow --cloud without pinned passkey SPKIs (paper/dev only; unsafe for live funds).",
     )
     p_proxy.add_argument("--list-held", action="store_true", help="List held orders in --state-dir and exit.")
     p_proxy.add_argument("--confirm", default=None, metavar="HOLD_ID", help="Confirm a held order ID and forward to --upstream.")
@@ -1907,6 +2022,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Deterministically compile plain-English risk rules into a verified RiskPolicy YAML.",
     )
     p_cp.add_argument("rules", help="Plain-English trading and risk constraints to compile.")
+    p_cp.add_argument(
+        "--pack",
+        choices=["default", "ca-holdco"],
+        default=None,
+        help="Optional compliance pack (e.g. ca-holdco for Canadian HoldCo/CCPC/PFIC rules).",
+    )
     p_cp.add_argument("--json", action="store_true", help="Output structured JSON result.")
     p_cp.add_argument("--output", type=Path, default=None, help="Optional path to write compiled policy YAML.")
 
