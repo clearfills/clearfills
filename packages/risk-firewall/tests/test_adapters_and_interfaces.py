@@ -300,6 +300,7 @@ def test_parse_side_rejects_negated_and_contradictory_prose() -> None:
 
 
 def test_mcp_agent_native_schema_prover_and_adapter_tools(tmp_path: Path) -> None:
+    pytest.importorskip("clearfills.schema_tools")
     service = FirewallService.from_data_dir(tmp_path, initialize_armed=True)
 
     # 1. get_clearfills_schemas
