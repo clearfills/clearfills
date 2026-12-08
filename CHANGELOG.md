@@ -1,6 +1,11 @@
 # Changelog
 
-All notable changes to `clearfills` (and the bundled `clearfills-firewall` / `clearfills-desk` packages).
+All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
+
+## [Unreleased]
+
+### Added
+- **`clearfills proxy --policy <yaml> --upstream "<cmd>"` (`clearfills.proxy`)**: 1-command stdio MCP policy wrapper for upstream broker MCP servers (starting with `AlpacaMCPAdapter` for `alpacahq/alpaca-mcp-server`). Passively hydrates `PortfolioSnapshot` from `get_account_info` / `get_account` and `get_all_positions` / `get_positions` (with optional auto-hydration and fail-closed checks when unhydrated), normalizes `place_stock_order` / `place_order` / `place_crypto_order` / `place_option_order` / `submit_order` to `TradeProposal`, vetoes policy violations locally in `<1ms` with exact reason codes and SHA-256 ledger entries without hitting upstream, consumes single-use Ed25519 attestations before forwarding compliant orders, and supports out-of-band confirmation holds (`--confirm-above-usd`, `--list-held`, `--confirm`, `--reject`).
 
 ## 0.9.3 (2026-11-30)
 

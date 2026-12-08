@@ -7,9 +7,9 @@
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
 [![Glama MCP Server](https://glama.ai/mcp/servers/clearfills/clearfills/badge)](https://glama.ai/mcp/servers/clearfills/clearfills)
 
-**Deterministic pre-trade risk firewall, cryptographic order attestation, and isolated broker execution guard for AI trading agents.**
+**The deterministic risk firewall and passkey clearing layer for AI trading agents.**
 
-ClearFills sits between untrusted LLM trading agents (Claude, Claude Code, Cursor, Codex, `TradingAgents`, `ai-hedge-fund`) and your brokerage execution gateway (Interactive Brokers Gateway). Agents never receive broker credentials and cannot execute orders without passing deterministic math checks, single-use split-key Ed25519 ticket verification, and optional hardware WebAuthn passkey co-signing.
+ClearFills sits between untrusted LLM trading agents (Claude, Claude Code, Cursor, Codex, `TradingAgents`, `ai-hedge-fund`) and your brokerage execution gateway (Interactive Brokers Gateway or upstream broker MCP servers such as `alpaca-mcp-server`). Agents never receive broker credentials and cannot execute orders without passing deterministic math checks, single-use split-key Ed25519 ticket verification, and optional hardware WebAuthn passkey co-signing.
 
 - **Threat Model & Disclosure:** [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) · [`SECURITY.md`](SECURITY.md)
 - **Isolated Docker Worker (UID 10001):** [`deploy/isolated-worker/`](deploy/isolated-worker/)
@@ -85,8 +85,11 @@ Verify the firewall, policy vetoes, and single-use replay protection 100% offlin
 # 3-step adversarial check (rogue market order, missing stop-loss, attestation replay)
 clearfills redteam --local
 
-# 25-scenario adversarial safety benchmark against local FirewallService
+# 29-scenario adversarial safety benchmark against local FirewallService (24/24 attacks blocked, 5/5 legit approved)
 clearfills benchmark
+
+# Or red-team the public zero-auth $1M paper MCP server
+claude mcp add clearfills-redteam --transport http https://clearfills-api.fly.dev/mcp/challenge
 ```
 
 ### Python SDK
@@ -122,11 +125,14 @@ docker compose -f deploy/isolated-worker/docker-compose.isolated.yml up -d --bui
 | `clearfills init` | Generate a commented `.clearfills.yaml` with paper defaults (`port 4002`, `allow_live: false`) and per-sleeve caps. |
 | `clearfills doctor` | Run 6 environment diagnostics: Python version, config validity, IBKR extra, IB Gateway TCP, Cloud auth, and SHA-256 ledger integrity. |
 | `clearfills mcp` | Start the local stdio MCP server (`clearfills_firewall` by default; pass `--ibkr` to enable IBKR execution tools). |
+| `clearfills proxy` | *(Source / post-0.9.3)* Wrap any upstream broker MCP server (e.g. `alpaca-mcp-server`) over stdio with passive portfolio hydration, `<1ms` local policy vetoes, SHA-256 audit logging, and optional confirmation holds (`--policy <yaml> --upstream "<cmd>"`). |
 | `clearfills watch` | Local execution worker: claims approved orders, verifies Ed25519 ticket + optional `py_webauthn` passkey, checks 50 bps slippage guard, and routes to IBKR (`--dry-run` supported). |
+| `clearfills rules` | Inspect active ClearFills Cloud risk policy limits (`--json` supported). |
+| `clearfills audit` | Inspect recent ClearFills Cloud audit decisions and verify the SHA-256 hash chain. |
 | `clearfills sync` | Sync read-only balances and positions from IBKR, EVM wallets, or a local snapshot to ClearFills Cloud. |
 | `clearfills validate` | Validate `.clearfills.yaml` and enforce fail-closed paper/live IBKR safety gates (`allow_live` + `CLEARFILLS_ALLOW_LIVE=1`). With `--returns`, `--trial-ledger` or `--forward-log`: offline Deflated Sharpe, trial-ledger and forward-call checks ([docs/EVIDENCE.md](docs/EVIDENCE.md)). |
 | `clearfills redteam` | Run a 3-step live or `--local` offline firewall test (rogue market order, missing stop-loss, attestation replay). |
-| `clearfills benchmark` | Run the 25-scenario adversarial safety benchmark against the local `FirewallService` (`--json` supported). |
+| `clearfills benchmark` | Run the 29-scenario adversarial safety benchmark against the local `FirewallService` (`--json` supported). |
 | `clearfills compile-policy` | Deterministically compile plain-English risk rules into a verified `RiskPolicy` YAML (`--output`, `--json`). |
 | `clearfills serve` | Start the local FastAPI HTTP firewall server on `127.0.0.1:8080` (requires `clearfills[server]`). |
 | `clearfills prove` | Generate a TLSNotary MPC-TLS fill proof (`.presentation.tlsn`) or byte-range redaction plan (`--plan-only`) for a broker fill. |
@@ -156,6 +162,12 @@ Connect Claude Code, Cursor, or Codex to either the local offline stdio MCP serv
 ```bash
 # Local offline firewall MCP via uvx (zero cloud dependency)
 claude mcp add clearfills -- uvx clearfills mcp
+
+# Wrap an existing broker MCP server such as alpaca-mcp-server (source / post-0.9.3)
+clearfills proxy --policy .clearfills.yaml --upstream "uvx alpaca-mcp-server"
+
+# Public zero-auth Red-Team MCP ($1M paper desk)
+claude mcp add clearfills-redteam --transport http https://clearfills-api.fly.dev/mcp/challenge
 
 # Hosted Remote MCP (OAuth 2.1 + Bearer)
 claude mcp add --transport http clearfills https://clearfills-api.fly.dev/mcp \
@@ -197,7 +209,7 @@ python examples/ai_hedge_fund_safe_execution.py
 
 ## Repository Layout
 
-- [`src/clearfills/`](src/clearfills/): Unified `clearfills` Python package and 12-command CLI.
+- [`src/clearfills/`](src/clearfills/): Unified `clearfills` Python package, CLI, offline `evidence` engines, and `proxy` MCP wrapper.
 - [`packages/risk-firewall/`](packages/risk-firewall/): Apache-2.0 `clearfills_firewall`: deterministic policy engine, per-sleeve rules, RFC 8785 JCS canonicalization (`canonical.py`), Ed25519 attestation authority (`attestation.py`), fail-closed `KillSwitch` (`killswitch.py`), `StrategyEnvelope` (`envelopes.py`), SHA-256 + Ed25519 audit ledger (`ledger.py`), stdio MCP and FastAPI server.
 - [`packages/clearfills-desk/`](packages/clearfills-desk/): Apache-2.0 `clearfills_desk`: `SplitKeyTicketVerifier` (`runtime.py`), `py_webauthn` passkey verifier with monotonic `signCount` (`webauthn_verifier.py`), IBKR execution adapter (`ibkr.py`), `AF_UNIX` signer client (`enclave_client.py`), `clearfills watch`, and `clearfills sync`.
 - [`deploy/gateway/`](deploy/gateway/): Open IB Gateway (paper) + firewall Docker recipe, loopback only ([docs/GATEWAY_DOCKER.md](docs/GATEWAY_DOCKER.md)).
@@ -209,6 +221,6 @@ python examples/ai_hedge_fund_safe_execution.py
 
 ## Security Status & Scope
 
-- **Beta & audit status:** `v0.8.x Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
+- **Beta & audit status:** `v0.9.3 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
 - **Threat model:** Read [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) before deploying with live funds, especially the sections on same-UID coding-agent isolation and ledger tail truncation.
 - **Software only:** ClearFills is self-directed risk engineering and execution software, not an investment advisor, custodian, or broker-dealer.

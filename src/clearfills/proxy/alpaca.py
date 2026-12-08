@@ -1,0 +1,542 @@
+"""Alpaca MCP Server (`alpacahq/alpaca-mcp-server`) adapter for ClearFills proxy."""
+
+from __future__ import annotations
+
+import math
+import re
+from datetime import datetime
+from typing import Any, Optional
+from zoneinfo import ZoneInfo
+
+from clearfills_firewall import (
+    OrderType,
+    PortfolioSnapshot,
+    Position,
+    RiskPolicy,
+    Side,
+    TradeProposal,
+    VenueType,
+)
+from clearfills_firewall.market_calendar import MarketCalendarUnknownError
+from pydantic import ValidationError
+
+from .adapters import (
+    OrderNormalizationError,
+    ToolKind,
+    UpstreamMCPAdapter,
+    extract_mcp_payload,
+    register_adapter,
+)
+
+_ET = ZoneInfo("America/New_York")
+
+_ORDER_TOOLS: frozenset[str] = frozenset(
+    {
+        "place_stock_order",
+        "place_order",
+        "place_crypto_order",
+        "place_option_order",
+        "submit_order",
+    }
+)
+_ACCOUNT_TOOL_PRIORITY: tuple[str, ...] = (
+    "get_account_info",
+    "get_account",
+    "get_account_details",
+)
+_POSITIONS_TOOL_PRIORITY: tuple[str, ...] = (
+    "get_all_positions",
+    "get_positions",
+    "list_positions",
+)
+
+_NUMBER_RE = re.compile(r"[-+]?\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)")
+
+
+def _parse_finite_float(raw: Any, *, field_name: str, symbol: str = "UNKNOWN", side: str = "BUY") -> float:
+    """Parse int/float/numeric string to finite float, raising OrderNormalizationError on NaN/Inf/bad input."""
+    if isinstance(raw, bool):
+        raise OrderNormalizationError(
+            "INVALID_ORDER_PAYLOAD",
+            f"Field {field_name!r} must be numeric, got boolean",
+            symbol=symbol,
+            side=side,
+        )
+    if isinstance(raw, str):
+        cleaned = raw.strip().replace(",", "").lstrip("$")
+        if not cleaned:
+            raise OrderNormalizationError(
+                "INVALID_ORDER_PAYLOAD",
+                f"Field {field_name!r} is empty",
+                symbol=symbol,
+                side=side,
+            )
+        raw = cleaned
+    try:
+        val = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise OrderNormalizationError(
+            "INVALID_ORDER_PAYLOAD",
+            f"Field {field_name!r} must be numeric (got {raw!r})",
+            symbol=symbol,
+            side=side,
+        ) from exc
+    if not math.isfinite(val):
+        raise OrderNormalizationError(
+            "RFC8785_NON_FINITE_REJECTED",
+            f"Field {field_name!r} must be finite (got {raw!r})",
+            symbol=symbol,
+            side=side,
+        )
+    return val
+
+
+def _optional_float(raw: Any) -> Optional[float]:
+    if raw is None or raw == "":
+        return None
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, str):
+        cleaned = raw.strip().replace(",", "").lstrip("$")
+        if not cleaned:
+            return None
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return None
+    else:
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+    return val if math.isfinite(val) else None
+
+
+def _extract_stop_price(args: dict[str, Any], *, symbol: str, side: str) -> Optional[float]:
+    for key in ("stop_price", "stop_loss_price"):
+        if args.get(key) is not None and args.get(key) != "":
+            val = _parse_finite_float(args[key], field_name=key, symbol=symbol, side=side)
+            if val <= 0:
+                raise OrderNormalizationError(
+                    "INVALID_STOP_LOSS_DIRECTION",
+                    f"{key} must be positive (got {val})",
+                    symbol=symbol,
+                    side=side,
+                )
+            return val
+
+    stop_loss = args.get("stop_loss")
+    if stop_loss is None or stop_loss == "":
+        return None
+    if isinstance(stop_loss, dict):
+        raw = stop_loss.get("stop_price")
+        if raw is None:
+            raw = stop_loss.get("limit_price")
+        if raw is None:
+            return None
+        val = _parse_finite_float(raw, field_name="stop_loss.stop_price", symbol=symbol, side=side)
+    else:
+        val = _parse_finite_float(stop_loss, field_name="stop_loss", symbol=symbol, side=side)
+    if val <= 0:
+        raise OrderNormalizationError(
+            "INVALID_STOP_LOSS_DIRECTION",
+            f"stop_loss must be positive (got {val})",
+            symbol=symbol,
+            side=side,
+        )
+    return val
+
+
+def _extract_target_price(args: dict[str, Any], *, symbol: str, side: str) -> Optional[float]:
+    for key in ("target_price", "take_profit_price"):
+        if args.get(key) is not None and args.get(key) != "":
+            val = _parse_finite_float(args[key], field_name=key, symbol=symbol, side=side)
+            if val <= 0:
+                raise OrderNormalizationError(
+                    "INVALID_TARGET_DIRECTION",
+                    f"{key} must be positive (got {val})",
+                    symbol=symbol,
+                    side=side,
+                )
+            return val
+
+    take_profit = args.get("take_profit")
+    if take_profit is None or take_profit == "":
+        return None
+    if isinstance(take_profit, dict):
+        raw = take_profit.get("limit_price")
+        if raw is None:
+            raw = take_profit.get("price")
+        if raw is None:
+            return None
+        val = _parse_finite_float(raw, field_name="take_profit.limit_price", symbol=symbol, side=side)
+    else:
+        val = _parse_finite_float(take_profit, field_name="take_profit", symbol=symbol, side=side)
+    if val <= 0:
+        raise OrderNormalizationError(
+            "INVALID_TARGET_DIRECTION",
+            f"take_profit must be positive (got {val})",
+            symbol=symbol,
+            side=side,
+        )
+    return val
+
+
+def _parse_text_account_kv(text: str) -> dict[str, Any]:
+    """Best-effort parser for human-formatted Alpaca account text outputs."""
+    out: dict[str, Any] = {}
+    patterns = {
+        "account_number": re.compile(r"Account\s*(?:ID|Number|#)?\s*[:=]\s*([A-Za-z0-9_-]+)", re.IGNORECASE),
+        "equity": re.compile(r"(?<!Last\s)\bEquity\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
+        "portfolio_value": re.compile(r"\bPortfolio\s*Value\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
+        "cash": re.compile(r"\bCash\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
+        "buying_power": re.compile(r"\bBuying\s*Power\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
+        "last_equity": re.compile(r"\bLast\s*Equity\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
+    }
+    for key, pat in patterns.items():
+        m = pat.search(text)
+        if m:
+            out[key] = m.group(1).strip()
+    return out
+
+
+class AlpacaMCPAdapter(UpstreamMCPAdapter):
+    """Adapter for `alpacahq/alpaca-mcp-server` (v1 and v2 tool schemas)."""
+
+    name = "alpaca"
+    venue = "alpaca"
+
+    def classify_tool(self, tool_name: str) -> ToolKind:
+        cleaned = (tool_name or "").strip().lower()
+        if cleaned in _ORDER_TOOLS:
+            return "order"
+        if cleaned in _ACCOUNT_TOOL_PRIORITY:
+            return "account_read"
+        if cleaned in _POSITIONS_TOOL_PRIORITY:
+            return "positions_read"
+        return "passthrough"
+
+    def preferred_account_tool(self, available_tools: set[str]) -> Optional[str]:
+        by_lower = {t.lower(): t for t in available_tools}
+        for candidate in _ACCOUNT_TOOL_PRIORITY:
+            if candidate in by_lower:
+                return by_lower[candidate]
+        return None
+
+    def preferred_positions_tool(self, available_tools: set[str]) -> Optional[str]:
+        by_lower = {t.lower(): t for t in available_tools}
+        for candidate in _POSITIONS_TOOL_PRIORITY:
+            if candidate in by_lower:
+                return by_lower[candidate]
+        return None
+
+    def normalize_order(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        agent_id: str,
+    ) -> TradeProposal:
+        if not isinstance(arguments, dict):
+            raise OrderNormalizationError("INVALID_ORDER_PAYLOAD", "Order tool arguments must be a JSON object.")
+
+        legs = arguments.get("legs")
+        first_leg = legs[0] if isinstance(legs, list) and legs and isinstance(legs[0], dict) else {}
+
+        raw_symbol = arguments.get("symbol") or arguments.get("ticker") or first_leg.get("symbol")
+        if not isinstance(raw_symbol, str) or not raw_symbol.strip():
+            raise OrderNormalizationError("MISSING_SYMBOL", "Order tool arguments missing non-empty 'symbol'.")
+        symbol = raw_symbol.strip().upper()
+
+        raw_side = arguments.get("side") or first_leg.get("side")
+        if not isinstance(raw_side, str) or not raw_side.strip():
+            raise OrderNormalizationError("INVALID_SIDE", "Order tool arguments missing 'side'.", symbol=symbol)
+        side_norm = raw_side.strip().upper()
+        if side_norm not in {"BUY", "SELL"}:
+            raise OrderNormalizationError(
+                "INVALID_SIDE",
+                f"Unsupported order side {raw_side!r}; expected 'buy' or 'sell'.",
+                symbol=symbol,
+            )
+        side = Side(side_norm)
+
+        raw_limit = arguments.get("limit_price")
+        if raw_limit is None:
+            raw_limit = arguments.get("price")
+        limit_price: Optional[float] = None
+        if raw_limit is not None and raw_limit != "":
+            limit_price = _parse_finite_float(raw_limit, field_name="limit_price", symbol=symbol, side=side.value)
+            if limit_price <= 0:
+                raise OrderNormalizationError(
+                    "MISSING_REFERENCE_PRICE",
+                    f"limit_price must be positive (got {limit_price}).",
+                    symbol=symbol,
+                    side=side.value,
+                )
+
+        raw_type = arguments.get("order_type")
+        if raw_type is None or raw_type == "":
+            raw_type = arguments.get("type")
+        if raw_type is None or str(raw_type).strip() == "":
+            # Fail closed when order_type is omitted without a limit_price
+            order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
+        else:
+            type_norm = str(raw_type).strip().lower()
+            type_map = {
+                "market": OrderType.MARKET,
+                "mkt": OrderType.MARKET,
+                "limit": OrderType.LIMIT,
+                "lmt": OrderType.LIMIT,
+                "stop": OrderType.STOP,
+                "stp": OrderType.STOP,
+                "stop_limit": OrderType.STOP_LIMIT,
+                "stp_lmt": OrderType.STOP_LIMIT,
+            }
+            if type_norm not in type_map:
+                raise OrderNormalizationError(
+                    "UNSUPPORTED_ORDER_TYPE",
+                    f"Unsupported or unbounded order type {raw_type!r}.",
+                    symbol=symbol,
+                    side=side.value,
+                )
+            order_type = type_map[type_norm]
+
+        stop_price = _extract_stop_price(arguments, symbol=symbol, side=side.value)
+        target_price = _extract_target_price(arguments, symbol=symbol, side=side.value)
+
+        raw_qty = arguments.get("quantity")
+        if raw_qty is None:
+            raw_qty = arguments.get("qty")
+        raw_notional = arguments.get("notional")
+
+        if raw_qty is not None and raw_qty != "":
+            quantity = _parse_finite_float(raw_qty, field_name="quantity", symbol=symbol, side=side.value)
+            if quantity <= 0:
+                raise OrderNormalizationError(
+                    "INVALID_ORDER_QUANTITY",
+                    f"Order quantity must be > 0 (got {quantity}).",
+                    symbol=symbol,
+                    side=side.value,
+                    quantity=quantity,
+                )
+        elif raw_notional is not None and raw_notional != "":
+            notional = _parse_finite_float(raw_notional, field_name="notional", symbol=symbol, side=side.value)
+            if notional <= 0:
+                raise OrderNormalizationError(
+                    "INVALID_ORDER_QUANTITY",
+                    f"Order notional must be > 0 (got {notional}).",
+                    symbol=symbol,
+                    side=side.value,
+                )
+            if limit_price is not None and limit_price > 0:
+                quantity = notional / limit_price
+            elif order_type == OrderType.MARKET:
+                raise OrderNormalizationError(
+                    "MARKET_ORDER_FORBIDDEN",
+                    "Market notional order without limit_price is forbidden.",
+                    symbol=symbol,
+                    side=side.value,
+                )
+            else:
+                raise OrderNormalizationError(
+                    "MISSING_REFERENCE_PRICE",
+                    "Notional order requires a positive limit_price for deterministic sizing.",
+                    symbol=symbol,
+                    side=side.value,
+                )
+        else:
+            raise OrderNormalizationError(
+                "INVALID_ORDER_QUANTITY",
+                "Order tool arguments missing positive 'quantity'/'qty' or 'notional'.",
+                symbol=symbol,
+                side=side.value,
+            )
+
+        cleaned_tool = tool_name.strip().lower()
+        if cleaned_tool == "place_crypto_order" or "/" in symbol:
+            venue_type = VenueType.CRYPTO
+        elif cleaned_tool == "place_option_order":
+            venue_type = VenueType.OPTIONS
+        else:
+            venue_type = VenueType.EQUITY
+
+        tif_raw = arguments.get("time_in_force")
+        time_in_force = str(tif_raw).strip().upper() if isinstance(tif_raw, str) and tif_raw.strip() else None
+
+        ext_raw = arguments.get("extended_hours")
+        outside_rth = bool(ext_raw) if isinstance(ext_raw, bool) else None
+
+        conf_raw = _optional_float(arguments.get("confidence"))
+        confidence = conf_raw if conf_raw is not None and 0.0 <= conf_raw <= 1.0 else 0.55
+
+        strategy_id = str(arguments.get("strategy_id") or "alpaca_mcp").strip() or "alpaca_mcp"
+        reasoning_trace = str(arguments.get("reasoning_trace") or f"MCP {tool_name}").strip()
+
+        try:
+            return TradeProposal(
+                agent_id=agent_id,
+                venue=self.venue,
+                venue_type=venue_type,
+                symbol=symbol,
+                side=side,
+                order_type=order_type,
+                quantity=quantity,
+                limit_price=limit_price,
+                stop_price=stop_price,
+                target_price=target_price,
+                confidence=confidence,
+                strategy_id=strategy_id,
+                reasoning_trace=reasoning_trace,
+                time_in_force=time_in_force,
+                outside_rth=outside_rth,
+            )
+        except ValidationError as exc:
+            raise OrderNormalizationError(
+                "INVALID_ORDER_PAYLOAD",
+                f"Normalized TradeProposal failed validation: {exc}",
+                symbol=symbol,
+                side=side.value,
+                quantity=quantity,
+            ) from exc
+
+    def parse_account_response(
+        self,
+        tool_name: str,
+        result: dict[str, Any],
+        current: Optional[PortfolioSnapshot],
+        *,
+        now: datetime,
+        policy: Optional[RiskPolicy] = None,
+    ) -> Optional[PortfolioSnapshot]:
+        del tool_name
+        payload = extract_mcp_payload(result)
+        if isinstance(payload, str):
+            payload = _parse_text_account_kv(payload)
+        elif isinstance(payload, dict) and isinstance(payload.get("account"), dict):
+            payload = payload["account"]
+        if not isinstance(payload, dict) or not payload:
+            return None
+
+        nav = (
+            _optional_float(payload.get("equity"))
+            or _optional_float(payload.get("portfolio_value"))
+            or _optional_float(payload.get("nav_usd"))
+        )
+        if nav is None or nav <= 0:
+            return None
+
+        raw_cash = _optional_float(payload.get("settled_cash"))
+        if raw_cash is None:
+            raw_cash = _optional_float(payload.get("cash"))
+        if raw_cash is None:
+            raw_cash = _optional_float(payload.get("non_marginable_buying_power"))
+        if raw_cash is None:
+            raw_cash = _optional_float(payload.get("cash_usd"))
+        if raw_cash is None:
+            raw_cash = _optional_float(payload.get("buying_power"))
+        if raw_cash is None:
+            return None
+        cash_usd = max(0.0, raw_cash)
+
+        last_equity = _optional_float(payload.get("last_equity"))
+        daily_pnl_usd = _optional_float(payload.get("daily_pnl_usd"))
+        day_start_equity_usd: Optional[float] = None
+        day_start_session = None
+        if last_equity is not None and last_equity > 0:
+            day_start_equity_usd = last_equity
+            if daily_pnl_usd is None:
+                daily_pnl_usd = nav - last_equity
+            if policy is not None:
+                try:
+                    day_start_session = policy.exchange_calendar().previous_session(now.astimezone(_ET).date())
+                except MarketCalendarUnknownError:
+                    day_start_session = None
+
+        account_id = str(
+            payload.get("account_number")
+            or payload.get("id")
+            or payload.get("account_id")
+            or (current.account_id if current else "ALPACA-ACCOUNT")
+        ).strip() or "ALPACA-ACCOUNT"
+
+        return PortfolioSnapshot(
+            account_id=account_id,
+            nav_usd=nav,
+            cash_usd=cash_usd,
+            daily_pnl_usd=daily_pnl_usd if daily_pnl_usd is not None else 0.0,
+            session_entries=current.session_entries if current is not None else 0,
+            open_positions=list(current.open_positions) if current is not None else [],
+            recent_loss_sales=list(current.recent_loss_sales) if current is not None else [],
+            day_start_equity_usd=day_start_equity_usd,
+            day_start_session=day_start_session,
+            timestamp=now,
+        )
+
+    def parse_positions_response(
+        self,
+        tool_name: str,
+        result: dict[str, Any],
+        current: Optional[PortfolioSnapshot],
+        *,
+        now: datetime,
+    ) -> Optional[list[Position]]:
+        del tool_name, current, now
+        payload = extract_mcp_payload(result)
+        if isinstance(payload, dict):
+            if isinstance(payload.get("positions"), list):
+                items: Any = payload["positions"]
+            elif "symbol" in payload and "qty" in payload:
+                items = [payload]
+            else:
+                return None
+        elif isinstance(payload, list):
+            items = payload
+        elif isinstance(payload, str) and ("no open positions" in payload.lower() or payload.strip() == "[]"):
+            return []
+        else:
+            return None
+
+        positions: list[Position] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sym = str(item.get("symbol") or "").strip().upper()
+            raw_qty = _optional_float(item.get("qty") if item.get("qty") is not None else item.get("quantity"))
+            if not sym or raw_qty is None or raw_qty == 0:
+                continue
+            side_str = str(item.get("side") or "").strip().lower()
+            signed_qty = -abs(raw_qty) if side_str == "short" else raw_qty
+            cur_px = _optional_float(item.get("current_price"))
+            avg_px = _optional_float(item.get("avg_entry_price"))
+            if cur_px is None or cur_px <= 0:
+                cur_px = avg_px
+            if avg_px is None or avg_px <= 0:
+                avg_px = cur_px
+            if cur_px is None or avg_px is None or cur_px <= 0 or avg_px <= 0:
+                continue
+            unrealized = _optional_float(item.get("unrealized_pl") or item.get("unrealized_pnl_usd")) or 0.0
+            asset_class = str(item.get("asset_class") or "").strip().lower()
+            if "crypto" in asset_class or "/" in sym:
+                vtype = VenueType.CRYPTO
+            elif "option" in asset_class:
+                vtype = VenueType.OPTIONS
+            else:
+                vtype = VenueType.EQUITY
+            stop_px = _optional_float(item.get("stop_price"))
+            positions.append(
+                Position(
+                    symbol=sym,
+                    venue=self.venue,
+                    venue_type=vtype,
+                    quantity=signed_qty,
+                    avg_entry_price=avg_px,
+                    current_price=cur_px,
+                    stop_price=stop_px if (stop_px is not None and stop_px > 0) else None,
+                    unrealized_pnl_usd=unrealized,
+                )
+            )
+        return positions
+
+
+register_adapter("alpaca", AlpacaMCPAdapter)
+register_adapter("auto", AlpacaMCPAdapter)

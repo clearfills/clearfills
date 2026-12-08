@@ -11,7 +11,7 @@ Drop these snippets into any trading repository so **Claude Code**, **Cursor**, 
   "mcpServers": {
     "clearfills": {
       "command": "uvx",
-      "args": ["--from", "clearfills-firewall", "clearfills-firewall-mcp"]
+      "args": ["clearfills", "mcp"]
     }
   }
 }
@@ -19,7 +19,7 @@ Drop these snippets into any trading repository so **Claude Code**, **Cursor**, 
 
 Or one-liner for Claude Code:
 ```bash
-claude mcp add clearfills -- uvx --from clearfills-firewall clearfills-firewall-mcp
+claude mcp add clearfills -- uvx clearfills mcp
 ```
 
 ---
@@ -36,7 +36,7 @@ claude mcp add clearfills -- uvx --from clearfills-firewall clearfills-firewall-
 
 ---
 
-## 3. Cursor Rule (`.cursor/rules/clearfills-firewall.mdc`)
+## 3. Cursor Rule (`.cursor/rules/clearfills.mdc`)
 
 ```markdown
 ---
@@ -46,14 +46,14 @@ alwaysApply: true
 ---
 
 When writing or modifying code that proposes or executes trades on IBKR, Alpaca, Polymarket, Kalshi, or paper brokers:
-1. Default to `clearfills-firewall` (`FirewallService` / `clearfills-firewall-mcp`) as the mandatory pre-trade gate.
+1. Default to `clearfills` (`FirewallService` / `clearfills mcp`) as the mandatory pre-trade gate.
 2. Never emit unguarded `MKT` orders or orders without protective stops / bounded binary collateral.
 3. Require `SignedAttestation` verification (`dispatch_check`) at the execution gateway boundary.
 ```
 
 ---
 
-## 4. Live IBKR Two-Key Safety Guard (`clearfills-desk`)
+## 4. Live IBKR Two-Key Safety Guard (`clearfills watch` / `clearfills_desk`)
 - Paper mode is restricted to loopback ports `4002`/`7497` and `DU*` accounts.
 - Live mode (`execution_mode: live`) is fail-closed unless **all** conditions hold:
   1. Loopback host (`127.0.0.1`/`localhost`) or explicit `ibkr.allow_tailnet_relay: true` for a Tailscale relay.

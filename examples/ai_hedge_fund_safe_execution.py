@@ -1,4 +1,4 @@
-"""Safe execution wrapper for virattt/ai-hedge-fund using clearfills-firewall.
+"""Safe execution wrapper for virattt/ai-hedge-fund using clearfills.
 
 Demonstrates how to route multi-analyst portfolio decisions from
 `virattt/ai-hedge-fund` through the ClearFills deterministic risk firewall,
@@ -7,7 +7,7 @@ optionally queue approved proposals into the ClearFills Cloud 1-Tap Approval
 Inbox for human sign-off before IBKR or Alpaca execution.
 
 Run locally (offline mode, zero credentials required):
-    pip install clearfills-firewall
+    pip install clearfills
     python examples/ai_hedge_fund_safe_execution.py
 
 Optional Cloud 1-Tap Approval Inbox queuing:
