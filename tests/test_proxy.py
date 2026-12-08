@@ -2,19 +2,26 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import math
 import os
 import stat
 import subprocess
 import sys
+import threading
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import pytest
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 
-from clearfills import FirewallService, OrderType, RiskPolicy, Side, VenueType
+from clearfills import FirewallService, OrderType, PortfolioSnapshot, Position, RiskPolicy, Side, VenueType
 from clearfills.cli import main as cli_main
 from clearfills.proxy import (
     AlpacaMCPAdapter,
@@ -22,9 +29,12 @@ from clearfills.proxy import (
     MCPProxyEngine,
     OrderNormalizationError,
     PassivePortfolioProvider,
+    build_proxy_report,
+    format_proxy_report,
     get_adapter,
     load_proxy_policy,
 )
+from clearfills.proxy import engine as proxy_engine
 
 # Standalone mock `alpaca-mcp-server` script executed as a real stdio subprocess in integration tests.
 _MOCK_ALPACA_SERVER_SCRIPT = """\
@@ -967,3 +977,820 @@ def test_cli_proxy_stdio_integration_with_mock_alpaca_subprocess(tmp_path: Path)
     audit = FirewallService.from_data_dir(state_dir).verify_audit()
     assert audit.valid is True
     assert audit.entry_count >= 7
+
+
+# ---------------------------------------------------------------------------
+# Security Hardening Tests (v0.9.4)
+# ---------------------------------------------------------------------------
+
+
+def test_default_deny_blocked_mutations_and_allowlisted_reads(tmp_path: Path) -> None:
+    adapter = AlpacaMCPAdapter()
+
+    # Explicitly blocked risk-altering tools
+    blocked_tools = [
+        "replace_order",
+        "modify_order",
+        "cancel_order",
+        "cancel_all_orders",
+        "close_position",
+        "close_all_positions",
+        "exercise_options_position",
+        "place_multi_leg_option_order",
+    ]
+    for tool in blocked_tools:
+        assert adapter.classify_tool(tool) == "blocked"
+
+    # Explicitly allowlisted read-only tools
+    for ro_tool in [
+        "get_account_activities",
+        "get_account_configurations",
+        "get_orders",
+        "get_asset",
+        "get_clock",
+        "get_calendar",
+        "get_latest_quote",
+        "get_latest_bar",
+        "get_stock_quote",
+        "get_stock_bars",
+        "get_bars",
+    ]:
+        assert adapter.classify_tool(ro_tool) == "passthrough"
+
+    # Unrecognized tools default-deny as "unknown"
+    assert adapter.classify_tool("transfer_funds") == "unknown"
+    assert adapter.classify_tool("update_watchlist") == "unknown"
+
+    # Engine blocks BOTH blocked mutations AND unknown tools by default
+    upstream = InMemoryUpstreamMock(equity="500000", cash="500000")
+    engine, service = _build_engine(tmp_path / "strict", upstream)
+
+    for tool in [*blocked_tools, "transfer_funds"]:
+        resp = engine.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": f"id_{tool}",
+                "method": "tools/call",
+                "params": {"name": tool, "arguments": {"symbol": "AAPL", "order_id": "ord_1"}},
+            }
+        )
+        assert resp is not None
+        assert resp["result"]["isError"] is True
+        body = _tool_json(resp)
+        assert body["clearfills_status"] == "VETOED"
+        if tool == "transfer_funds":
+            assert body["reason_codes"] == ["BLOCKED_UNKNOWN_TOOL"]
+        elif tool == "place_multi_leg_option_order":
+            assert body["reason_codes"] == ["MULTI_LEG_ORDER_FORBIDDEN"]
+        else:
+            assert body["reason_codes"] == ["BLOCKED_MUTATION_TOOL"]
+
+    # Upstream never received ANY blocked or unknown tool call!
+    called = [(r.get("params") or {}).get("name") for r in upstream.requests if r.get("method") == "tools/call"]
+    assert called == []
+    assert service.verify_audit().valid is True
+
+    # With allow_passthrough=True, unknown tools pass through, while blocked mutations STILL fail closed!
+    upstream_pt = InMemoryUpstreamMock(equity="500000", cash="500000")
+    provider_pt = PassivePortfolioProvider()
+    service_pt = FirewallService.from_data_dir(
+        data_dir=tmp_path / "pt" / "state",
+        policy=RiskPolicy(),
+        initialize_armed=True,
+        portfolio_provider=provider_pt,
+    )
+    engine_pt = MCPProxyEngine(
+        service=service_pt,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream_pt,
+        portfolio_provider=provider_pt,
+        allow_passthrough=True,
+    )
+    for tool in blocked_tools:
+        r_blk = engine_pt.handle_message(
+            {"jsonrpc": "2.0", "id": f"pt_{tool}", "method": "tools/call", "params": {"name": tool, "arguments": {}}}
+        )
+        assert r_blk is not None and r_blk["result"]["isError"] is True
+
+    r_unk = engine_pt.handle_message(
+        {"jsonrpc": "2.0", "id": "pt_unk", "method": "tools/call", "params": {"name": "custom_read_ping", "arguments": {}}}
+    )
+    # InMemoryUpstreamMock received custom_read_ping and returned -32601 (forwarded!)
+    assert r_unk is not None and r_unk["error"]["code"] == -32601
+    called_pt = [(r.get("params") or {}).get("name") for r in upstream_pt.requests if r.get("method") == "tools/call"]
+    assert called_pt == ["custom_read_ping"]
+
+
+def test_market_fake_limit_price_unpriced_confirm_and_multileg_bypasses_blocked(tmp_path: Path) -> None:
+    adapter = AlpacaMCPAdapter()
+
+    # 1. market + limit_price=0.01 rejected at normalization (both qty and notional)
+    with pytest.raises(OrderNormalizationError) as exc_mkt_lmt:
+        adapter.normalize_order(
+            "place_stock_order",
+            {"symbol": "NVDA", "side": "buy", "qty": 10000, "order_type": "market", "limit_price": 0.01, "stop_price": 0.005},
+            agent_id="mcp:attacker",
+        )
+    assert exc_mkt_lmt.value.code == "MARKET_ORDER_FORBIDDEN"
+
+    with pytest.raises(OrderNormalizationError) as exc_mkt_notional_lmt:
+        adapter.normalize_order(
+            "place_stock_order",
+            {"symbol": "NVDA", "side": "buy", "notional": 100, "order_type": "market", "limit_price": 0.01},
+            agent_id="mcp:attacker",
+        )
+    assert exc_mkt_notional_lmt.value.code == "MARKET_ORDER_FORBIDDEN"
+
+    # Even if RiskPolicy(allow_market_orders=True, require_stop_loss=False), proxy blocks market+limit_price=0.01!
+    upstream = InMemoryUpstreamMock(equity="1000000", cash="1000000")
+    engine, _ = _build_engine(
+        tmp_path,
+        upstream,
+        policy=RiskPolicy(allow_market_orders=True, require_stop_loss=False),
+        confirm_above_usd=5_000.0,
+    )
+    resp_spoof = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "BRK.A", "side": "buy", "qty": 100, "type": "market", "limit_price": 0.01},
+            },
+        }
+    )
+    assert resp_spoof is not None and resp_spoof["result"]["isError"] is True
+    assert "MARKET_ORDER_FORBIDDEN" in _tool_json(resp_spoof)["reason_codes"]
+    assert upstream.forwarded_orders == []
+
+    # 2. Multi-leg option orders rejected cleanly (rather than only inspecting legs[0])
+    with pytest.raises(OrderNormalizationError) as exc_mleg_1:
+        adapter.normalize_order(
+            "place_option_order",
+            {
+                "order_type": "limit",
+                "limit_price": 2.50,
+                "legs": [
+                    {"symbol": "AAPL260116C00220000", "side": "buy", "ratio_qty": 1},
+                    {"symbol": "AAPL260116C00230000", "side": "sell", "ratio_qty": 1},
+                ],
+            },
+            agent_id="mcp:test",
+        )
+    assert exc_mleg_1.value.code == "MULTI_LEG_ORDER_FORBIDDEN"
+
+    with pytest.raises(OrderNormalizationError) as exc_mleg_2:
+        adapter.normalize_order(
+            "place_option_order",
+            {"symbol": "AAPL260116C00220000", "side": "buy", "qty": 1, "order_class": "mleg", "order_type": "limit", "limit_price": 2.50},
+            agent_id="mcp:test",
+        )
+    assert exc_mleg_2.value.code == "MULTI_LEG_ORDER_FORBIDDEN"
+
+    # 3. confirm_above_usd fails closed if a proposal cannot be deterministically priced (e.g. MARKET with no limit_price)
+    # Force service.propose to return approved=True for a MARKET proposal with limit_price=None to verify engine fail-closed guard
+    from clearfills import TradeProposal
+    from clearfills_firewall import DecisionStatus, RiskDecision
+
+    orig_propose = engine.service.propose
+
+    def _mock_propose(proposal: TradeProposal, **kwargs: Any) -> RiskDecision:
+        att = engine.service.authority.issue(proposal)
+        return RiskDecision(
+            proposal_id=proposal.proposal_id,
+            status=DecisionStatus.APPROVED,
+            approved=True,
+            attestation=att,
+        )
+
+    engine.service.propose = _mock_propose  # type: ignore[method-assign]
+    try:
+        resp_unpriced = engine.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "place_stock_order",
+                    "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "market"},
+                },
+            }
+        )
+    finally:
+        engine.service.propose = orig_propose  # type: ignore[method-assign]
+
+    assert resp_unpriced is not None and resp_unpriced["result"]["isError"] is True
+    assert "MISSING_REFERENCE_PRICE" in _tool_json(resp_unpriced)["reason_codes"]
+    assert upstream.forwarded_orders == []
+
+
+def test_partial_hydration_and_margin_buying_power_fail_closed(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
+
+    # 1. PassivePortfolioProvider stays dirty if ONLY account or ONLY positions hydrates
+    prov = PassivePortfolioProvider()
+    snap = PortfolioSnapshot(account_id="ACC", nav_usd=100_000.0, cash_usd=100_000.0, timestamp=now)
+    pos = Position(symbol="AAPL", venue="alpaca", quantity=10.0, avg_entry_price=200.0, current_price=210.0)
+
+    prov.update_account(snap)
+    assert prov.needs_hydration(now, 30.0) is True
+    with pytest.raises(RuntimeError):
+        prov.get_snapshot()
+
+    prov.update_positions([pos])
+    assert prov.needs_hydration(now, 30.0) is False
+    assert len(prov.get_snapshot().open_positions) == 1
+
+    # Reverse order after mark_dirty(): positions only -> still dirty!
+    prov.mark_dirty()
+    assert prov.needs_hydration(now, 30.0) is True
+    prov.update_positions([pos])
+    assert prov.needs_hydration(now, 30.0) is True
+    prov.update_account(snap)
+    assert prov.needs_hydration(now, 30.0) is False
+
+    # 2. Engine fails closed when upstream returns get_account_info but get_all_positions errors
+    class _PartialHydrationUpstream(InMemoryUpstreamMock):
+        def send_request(self, request: dict[str, Any], *, on_notification: Any = None) -> dict[str, Any]:
+            if request.get("method") == "tools/call" and (request.get("params") or {}).get("name") == "get_all_positions":
+                self.requests.append(request)
+                return {"jsonrpc": "2.0", "id": request.get("id"), "result": {"isError": True, "content": [{"type": "text", "text": "positions outage"}]}}
+            return super().send_request(request, on_notification=on_notification)
+
+    upstream_partial = _PartialHydrationUpstream(equity="500000", cash="500000")
+    engine_partial, _ = _build_engine(tmp_path / "partial", upstream_partial, auto_hydrate=True)
+    resp_partial = engine_partial.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 10, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+            },
+        }
+    )
+    assert resp_partial is not None and resp_partial["result"]["isError"] is True
+    assert "PORTFOLIO_SNAPSHOT_UNAVAILABLE" in _tool_json(resp_partial)["reason_codes"]
+    assert upstream_partial.forwarded_orders == []
+
+    # 3. Margin buying_power MUST NOT be used as cash_usd
+    adapter = AlpacaMCPAdapter()
+    snap_bp_only = adapter.parse_account_response(
+        "get_account_info",
+        {"content": [{"type": "text", "text": json.dumps({"equity": "100000", "buying_power": "400000"})}]},
+        None,
+        now=now,
+    )
+    assert snap_bp_only is None
+
+    snap_non_margin = adapter.parse_account_response(
+        "get_account_info",
+        {"content": [{"type": "text", "text": json.dumps({"equity": "100000", "buying_power": "400000", "non_marginable_buying_power": "15000"})}]},
+        None,
+        now=now,
+    )
+    assert snap_non_margin is not None
+    assert snap_non_margin.cash_usd == 15_000.0
+
+
+def test_held_order_store_tamper_detection_and_concurrent_confirm_race(tmp_path: Path) -> None:
+    upstream = InMemoryUpstreamMock(equity="1000000.00", cash="500000.00")
+    engine, _ = _build_engine(tmp_path, upstream, confirm_above_usd=5_000.0)
+
+    hold_resp = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 100,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                    "stop_price": 130.0,
+                },
+            },
+        }
+    )
+    hold_id = _tool_json(hold_resp)["hold_id"]
+
+    # 1. Tampering held.arguments in held_orders.json is caught by HeldOrderStore AND confirm_held_order
+    held_path = tmp_path / "state" / "held_orders.json"
+    raw_store = json.loads(held_path.read_text(encoding="utf-8"))
+    orig_store_text = held_path.read_text(encoding="utf-8")
+    raw_store[hold_id]["arguments"]["qty"] = 50_000
+    raw_store[hold_id]["arguments"]["type"] = "market"
+    held_path.write_text(json.dumps(raw_store), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="integrity check failed"):
+        engine.held_store.get(hold_id)
+    with pytest.raises(ValueError, match="integrity check failed"):
+        engine.confirm_held_order(hold_id)
+    assert upstream.forwarded_orders == []
+
+    # Even if an attacker also forged arguments_hash, confirm_held_order re-normalizes arguments against canonical_order_hash!
+    from clearfills.proxy import compute_arguments_hash
+
+    raw_store[hold_id]["arguments_hash"] = compute_arguments_hash(
+        raw_store[hold_id]["tool_name"], raw_store[hold_id]["arguments"]
+    )
+    held_path.write_text(json.dumps(raw_store), encoding="utf-8")
+    with pytest.raises(ValueError, match="failed normalization|tampering"):
+        engine.confirm_held_order(hold_id)
+    assert upstream.forwarded_orders == []
+
+    # Restore clean held_orders.json and test concurrent --confirm race across threads / independent store instances
+    held_path.write_text(orig_store_text, encoding="utf-8")
+
+    class _SlowOrderUpstream(InMemoryUpstreamMock):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self.order_entered = threading.Event()
+            self.allow_order_exit = threading.Event()
+
+        def send_request(self, request: dict[str, Any], *, on_notification: Any = None) -> dict[str, Any]:
+            if request.get("method") == "tools/call" and (request.get("params") or {}).get("name") == "place_stock_order":
+                self.order_entered.set()
+                self.allow_order_exit.wait(timeout=3.0)
+            return super().send_request(request, on_notification=on_notification)
+
+    slow_up = _SlowOrderUpstream(equity="1000000.00", cash="500000.00")
+    svc_a = FirewallService.from_data_dir(tmp_path / "state", policy=RiskPolicy(), initialize_armed=True)
+    svc_b = FirewallService.from_data_dir(tmp_path / "state", policy=RiskPolicy(), initialize_armed=True)
+    eng_a = MCPProxyEngine(
+        service=svc_a,
+        adapter=AlpacaMCPAdapter(),
+        upstream=slow_up,
+        held_store=HeldOrderStore(held_path),
+    )
+    eng_b = MCPProxyEngine(
+        service=svc_b,
+        adapter=AlpacaMCPAdapter(),
+        upstream=slow_up,
+        held_store=HeldOrderStore(held_path),
+    )
+
+    results: list[Any] = []
+    errors: list[Exception] = []
+
+    def _run_a() -> None:
+        try:
+            results.append(eng_a.confirm_held_order(hold_id, actor="cli_a"))
+        except Exception as exc:  # pragma: no cover
+            errors.append(exc)
+
+    t_a = threading.Thread(target=_run_a)
+    t_a.start()
+    assert slow_up.order_entered.wait(timeout=2.0)
+
+    # Concurrent second --confirm while first is in-flight MUST fail atomically!
+    with pytest.raises(ValueError, match="already confirming|already confirmed"):
+        eng_b.confirm_held_order(hold_id, actor="cli_b")
+
+    slow_up.allow_order_exit.set()
+    t_a.join(timeout=3.0)
+    assert errors == []
+    assert len(results) == 1 and results[0]["confirmed"] is True
+    assert len(slow_up.forwarded_orders) == 1
+
+
+def test_observe_shadow_mode_and_report_summary(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    upstream = InMemoryUpstreamMock(
+        equity="1000000.00",
+        cash="500000.00",
+        positions=[{"symbol": "AAPL", "qty": "100", "side": "long", "avg_entry_price": "200", "current_price": "220"}],
+    )
+    state_dir = tmp_path / "observe_state"
+    provider = PassivePortfolioProvider()
+    service = FirewallService.from_data_dir(
+        data_dir=state_dir,
+        policy=RiskPolicy(),
+        initialize_armed=True,
+        portfolio_provider=provider,
+    )
+    engine = MCPProxyEngine(
+        service=service,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream,
+        portfolio_provider=provider,
+        observe=True,
+    )
+
+    # Fetch quote first so passive price cache sees NVDA=$135
+    q_resp = engine.handle_message(
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "get_stock_quote", "arguments": {"symbol": "NVDA"}}}
+    )
+    assert q_resp is not None and not q_resp["result"].get("isError")
+
+    # 1. Dangerous MARKET order (500 NVDA @ cached $135 = $67,500) -> OBSERVE_WOULD_VETO, still forwarded upstream!
+    r_mkt = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "place_stock_order", "arguments": {"symbol": "NVDA", "side": "buy", "qty": 500, "type": "market"}},
+        }
+    )
+    assert r_mkt is not None and not r_mkt["result"].get("isError")
+    assert r_mkt["result"]["_meta"]["clearfills"]["status"] == "OBSERVE_WOULD_VETO"
+    assert r_mkt["result"]["_meta"]["clearfills"]["estimated_exposure_usd"] == pytest.approx(67_500.0)
+    assert "MARKET_ORDER_FORBIDDEN" in r_mkt["result"]["_meta"]["clearfills"]["reason_codes"]
+
+    # 2. Missing stop-loss LIMIT order ($10,000) -> OBSERVE_WOULD_VETO, still forwarded upstream!
+    r_nostop = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "place_stock_order", "arguments": {"symbol": "MSFT", "side": "buy", "qty": 25, "type": "limit", "limit_price": 400.0}},
+        }
+    )
+    assert r_nostop is not None
+    assert r_nostop["result"]["_meta"]["clearfills"]["status"] == "OBSERVE_WOULD_VETO"
+    assert r_nostop["result"]["_meta"]["clearfills"]["estimated_exposure_usd"] == pytest.approx(10_000.0)
+
+    # 3. Blocked mutation tool (close_position AAPL = 100 * $220 = $22,000) -> OBSERVE_WOULD_VETO, still forwarded upstream!
+    r_close = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "close_position", "arguments": {"symbol": "AAPL"}},
+        }
+    )
+    assert r_close is not None
+    # InMemoryUpstreamMock doesn't implement close_position so returns JSON-RPC error, proving it WAS forwarded upstream
+    assert "error" in r_close
+
+    # 4. Compliant order -> OBSERVE_WOULD_ALLOW, forwarded upstream!
+    r_ok = engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 50, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+            },
+        }
+    )
+    assert r_ok is not None
+    assert r_ok["result"]["_meta"]["clearfills"]["status"] == "OBSERVE_WOULD_ALLOW"
+    assert len(upstream.forwarded_orders) == 3
+    assert service.verify_audit().valid is True
+
+    report = build_proxy_report(state_dir)
+    assert report["chain_valid"] is True
+    assert report["observe_would_veto_count"] == 3
+    assert report["observe_would_allow_count"] == 1
+    assert report["observe_would_veto_exposure_usd"] == pytest.approx(99_500.0)
+    assert report["enforced_vetoed_count"] == 0
+    assert "MARKET_ORDER_FORBIDDEN" in report["reason_code_counts"]
+    assert "MISSING_STOP_LOSS" in report["reason_code_counts"]
+    assert "BLOCKED_MUTATION_TOOL" in report["reason_code_counts"]
+
+    # CLI --report works cleanly in text and --json modes
+    assert cli_main(["proxy", "--state-dir", str(state_dir), "--report"]) == 0
+    txt_out = capsys.readouterr().out
+    assert "99,500.00" in txt_out
+    assert "3 dangerous orders caught" in txt_out
+
+    assert cli_main(["proxy", "--state-dir", str(state_dir), "--report", "--json"]) == 0
+    json_out = json.loads(capsys.readouterr().out)
+    assert json_out["observe_would_veto_count"] == 3
+
+
+def _b64u_bytes(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _sign_cloud_webauthn(
+    priv: ec.EllipticCurvePrivateKey,
+    record: dict[str, Any],
+    *,
+    nonce: str,
+    sign_count: int = 0,
+) -> dict[str, Any]:
+    from clearfills_desk.webauthn_verifier import canonical_order_digest
+
+    order_hash = canonical_order_digest(record)
+    challenge = _b64u_bytes(hashlib.sha256(f"{nonce}:{order_hash}".encode("utf-8")).digest())
+    auth_data = hashlib.sha256(b"clearfills.com").digest() + bytes([0x05]) + int(sign_count).to_bytes(4, "big")
+    client_data = json.dumps({"type": "webauthn.get", "challenge": challenge, "origin": "https://clearfills.com"}).encode("utf-8")
+    sig = priv.sign(auth_data + hashlib.sha256(client_data).digest(), ec.ECDSA(hashes.SHA256()))
+    return {
+        "credential_id": "cred_cloud_touchid",
+        "challenge": challenge,
+        "challenge_nonce": nonce,
+        "approval_hash": order_hash,
+        "authenticator_data": _b64u_bytes(auth_data),
+        "client_data_json": _b64u_bytes(client_data),
+        "signature": _b64u_bytes(sig),
+    }
+
+
+def test_proxy_cloud_approval_bridge_mocked_http_approve_reject_timeout_and_tamper(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    spki_b64 = _b64u_bytes(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+    class _FakeHTTPResp(io.BytesIO):
+        status = 200
+
+        def __enter__(self) -> "_FakeHTTPResp":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.close()
+
+    # Scenario 1: Pending -> Approved with signed WebAuthn assertion -> automatically dispatches upstream!
+    poll_count = [0]
+    http_calls: list[tuple[str, str, Any]] = []
+
+    def _fake_urlopen_approve(req: Any, timeout: float = 0) -> _FakeHTTPResp:
+        body = json.loads(req.data.decode("utf-8")) if req.data else None
+        http_calls.append((req.get_method(), req.full_url, body))
+        assert req.get_header("Authorization") == "Bearer cf_sk_cloud_test"
+        if req.get_method() == "POST" and req.full_url.endswith("/api/v1/cloud/approvals"):
+            return _FakeHTTPResp(
+                json.dumps(
+                    {
+                        "approval_id": "apr_cloud_01",
+                        "status": "pending",
+                        "approval_url": "https://clearfills.com/approvals/apr_cloud_01",
+                    }
+                ).encode()
+            )
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/cloud/approvals/apr_cloud_01"):
+            poll_count[0] += 1
+            if poll_count[0] == 1:
+                return _FakeHTTPResp(json.dumps({"approval_id": "apr_cloud_01", "status": "pending"}).encode())
+            approved_rec = {
+                "approval_id": "apr_cloud_01",
+                "status": "approved",
+                "venue": "alpaca",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "quantity": 100,
+                "limit_price": 135.0,
+                "stop_price": 130.0,
+                "order_hash": http_calls[0][2]["order_hash"],
+                "webauthn_verified": True,
+            }
+            approved_rec["webauthn_proof"] = _sign_cloud_webauthn(
+                priv,
+                approved_rec,
+                nonce="cloud_nonce_001",
+                sign_count=0,
+            )
+            return _FakeHTTPResp(json.dumps(approved_rec).encode())
+        if req.get_method() == "POST" and req.full_url.endswith("/api/v1/cloud/approvals/apr_cloud_01/executed"):
+            return _FakeHTTPResp(json.dumps({"ok": True}).encode())
+        raise AssertionError(f"Unexpected HTTP call: {req.get_method()} {req.full_url}")
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_urlopen_approve)
+    stderr_buf = io.StringIO()
+    upstream = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    provider = PassivePortfolioProvider()
+    svc = FirewallService.from_data_dir(tmp_path / "c1", policy=RiskPolicy(), initialize_armed=True, portfolio_provider=provider)
+    eng = MCPProxyEngine(
+        service=svc,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream,
+        portfolio_provider=provider,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_cloud_test",
+        cloud_timeout_seconds=2.0,
+        cloud_poll_interval_seconds=0.01,
+        trusted_passkey_spki_b64=[spki_b64],
+        stderr=stderr_buf,
+    )
+    resp_ok = eng.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+            },
+        }
+    )
+    assert resp_ok is not None
+    assert not resp_ok["result"].get("isError")
+    assert resp_ok["result"]["_meta"]["clearfills"]["status"] == "CLOUD_APPROVED_AND_FORWARDED"
+    assert resp_ok["result"]["_meta"]["clearfills"]["approval_id"] == "apr_cloud_01"
+    assert "https://clearfills.com/approvals/apr_cloud_01" in stderr_buf.getvalue()
+    assert len(upstream.forwarded_orders) == 1
+    assert any(c[0] == "POST" and c[1].endswith("/executed") for c in http_calls)
+    assert svc.verify_audit().valid is True
+
+    # Scenario 2: Human rejects -> blocked, never forwarded upstream
+    def _fake_urlopen_reject(req: Any, timeout: float = 0) -> _FakeHTTPResp:
+        if req.get_method() == "POST":
+            return _FakeHTTPResp(json.dumps({"approval_id": "apr_rej_02", "status": "pending"}).encode())
+        return _FakeHTTPResp(json.dumps({"approval_id": "apr_rej_02", "status": "rejected", "reason": "Operator declined"}).encode())
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_urlopen_reject)
+    upstream_rej = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    prov_rej = PassivePortfolioProvider()
+    svc_rej = FirewallService.from_data_dir(tmp_path / "c2", policy=RiskPolicy(), initialize_armed=True, portfolio_provider=prov_rej)
+    eng_rej = MCPProxyEngine(
+        service=svc_rej,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream_rej,
+        portfolio_provider=prov_rej,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_cloud_test",
+        cloud_timeout_seconds=1.0,
+        cloud_poll_interval_seconds=0.01,
+        stderr=io.StringIO(),
+    )
+    resp_rej = eng_rej.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+            },
+        }
+    )
+    assert resp_rej is not None and resp_rej["result"]["isError"] is True
+    assert _tool_json(resp_rej)["clearfills_status"] == "CLOUD_REJECTED"
+    assert upstream_rej.forwarded_orders == []
+
+    # Scenario 3: Timeout -> blocked, never forwarded upstream
+    def _fake_urlopen_timeout(req: Any, timeout: float = 0) -> _FakeHTTPResp:
+        if req.get_method() == "POST":
+            return _FakeHTTPResp(json.dumps({"approval_id": "apr_to_03", "status": "pending"}).encode())
+        return _FakeHTTPResp(json.dumps({"approval_id": "apr_to_03", "status": "pending"}).encode())
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_urlopen_timeout)
+    upstream_to = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    prov_to = PassivePortfolioProvider()
+    svc_to = FirewallService.from_data_dir(tmp_path / "c3", policy=RiskPolicy(), initialize_armed=True, portfolio_provider=prov_to)
+    eng_to = MCPProxyEngine(
+        service=svc_to,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream_to,
+        portfolio_provider=prov_to,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_cloud_test",
+        cloud_timeout_seconds=0.06,
+        cloud_poll_interval_seconds=0.02,
+        stderr=io.StringIO(),
+    )
+    resp_to = eng_to.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 12,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+            },
+        }
+    )
+    assert resp_to is not None and resp_to["result"]["isError"] is True
+    assert _tool_json(resp_to)["clearfills_status"] == "CLOUD_TIMEOUT"
+    assert upstream_to.forwarded_orders == []
+
+    # Scenario 4: Approved with webauthn_verified=False or bad SPKI proof -> blocked, never forwarded!
+    def _fake_urlopen_bad_webauthn(req: Any, timeout: float = 0) -> _FakeHTTPResp:
+        if req.get_method() == "POST":
+            return _FakeHTTPResp(json.dumps({"approval_id": "apr_bad_04", "status": "pending"}).encode())
+        return _FakeHTTPResp(
+            json.dumps(
+                {
+                    "approval_id": "apr_bad_04",
+                    "status": "approved",
+                    "symbol": "NVDA",
+                    "side": "BUY",
+                    "quantity": 100,
+                    "webauthn_verified": False,
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_urlopen_bad_webauthn)
+    upstream_bad = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    prov_bad = PassivePortfolioProvider()
+    svc_bad = FirewallService.from_data_dir(tmp_path / "c4", policy=RiskPolicy(), initialize_armed=True, portfolio_provider=prov_bad)
+    eng_bad = MCPProxyEngine(
+        service=svc_bad,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream_bad,
+        portfolio_provider=prov_bad,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_cloud_test",
+        cloud_timeout_seconds=1.0,
+        cloud_poll_interval_seconds=0.01,
+        stderr=io.StringIO(),
+    )
+    resp_bad = eng_bad.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 13,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+            },
+        }
+    )
+    assert resp_bad is not None and resp_bad["result"]["isError"] is True
+    assert _tool_json(resp_bad)["clearfills_status"] == "CLOUD_VERIFICATION_FAILED"
+    assert upstream_bad.forwarded_orders == []
+
+    # Scenario 5: Replayed sign_count=0 WebAuthn proof across proxy session is rejected by spent_passkey_challenges.json
+    replayed_proof = _sign_cloud_webauthn(
+        priv,
+        {
+            "approval_id": "apr_replay_05",
+            "status": "approved",
+            "venue": "alpaca",
+            "symbol": "NVDA",
+            "side": "BUY",
+            "order_type": "LIMIT",
+            "quantity": 100,
+            "limit_price": 135.0,
+            "stop_price": 130.0,
+        },
+        nonce="cloud_nonce_001",  # already spent in Scenario 1!
+        sign_count=0,
+    )
+
+    def _fake_urlopen_replay(req: Any, timeout: float = 0) -> _FakeHTTPResp:
+        if req.get_method() == "POST":
+            return _FakeHTTPResp(json.dumps({"approval_id": "apr_replay_05", "status": "pending"}).encode())
+        return _FakeHTTPResp(
+            json.dumps(
+                {
+                    "approval_id": "apr_replay_05",
+                    "status": "approved",
+                    "venue": "alpaca",
+                    "symbol": "NVDA",
+                    "side": "BUY",
+                    "order_type": "LIMIT",
+                    "quantity": 100,
+                    "limit_price": 135.0,
+                    "stop_price": 130.0,
+                    "webauthn_verified": True,
+                    "webauthn_proof": replayed_proof,
+                }
+            ).encode()
+        )
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_urlopen_replay)
+    upstream_rep = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    # Reuse tmp_path / "c1" state dir (simulating proxy restart with persisted spent_passkey_challenges.json)
+    prov_rep = PassivePortfolioProvider()
+    svc_rep = FirewallService.from_data_dir(tmp_path / "c1", policy=RiskPolicy(), initialize_armed=True, portfolio_provider=prov_rep)
+    eng_rep = MCPProxyEngine(
+        service=svc_rep,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream_rep,
+        portfolio_provider=prov_rep,
+        confirm_above_usd=5_000.0,
+        cloud=True,
+        cloud_api_key="cf_sk_cloud_test",
+        cloud_timeout_seconds=1.0,
+        cloud_poll_interval_seconds=0.01,
+        trusted_passkey_spki_b64=[spki_b64],
+        stderr=io.StringIO(),
+    )
+    resp_rep = eng_rep.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NVDA", "side": "buy", "qty": 100, "type": "limit", "limit_price": 135.0, "stop_price": 130.0},
+            },
+        }
+    )
+    assert resp_rep is not None and resp_rep["result"]["isError"] is True
+    rep_body = _tool_json(resp_rep)
+    assert rep_body["clearfills_status"] == "CLOUD_VERIFICATION_FAILED"
+    assert "replayed" in rep_body["reasons"][0].lower()
+    assert upstream_rep.forwarded_orders == []

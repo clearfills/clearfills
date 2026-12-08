@@ -2,10 +2,23 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
-## [Unreleased]
+## 0.9.4 (2026-12-08)
+
+### Security
+- **Hardened `clearfills proxy` (`clearfills.proxy`) — default-deny tool classification & bypass fixes:**
+  - `AlpacaMCPAdapter` now explicitly blocks mutation/risk-altering tools (`replace_order`, `replace_order_by_id`, `modify_order`, `cancel_order`, `cancel_order_by_id`, `cancel_all_orders`, `close_position`, `close_all_positions`, `exercise_options_position`, `place_multi_leg_option_order`) so agents cannot silently strip protective stop-losses, resize orders, or dump positions.
+  - Only explicitly allowlisted read-only tools (`get_account*`, `get_all_positions`, `get_positions`, `list_positions`, `get_orders`, `get_asset`, `get_clock`, `get_calendar`, `get_latest_*`, `get_stock_*`, `get_bars`, etc.) pass through; unrecognized tools fail closed with `BLOCKED_UNKNOWN_TOOL` unless `--allow-passthrough` is explicitly set (and explicitly blocked mutation tools never pass through).
+  - Closed `market` / `stop` order fake `limit_price=0.01` notional spoofing in `AlpacaMCPAdapter`, failed closed in `MCPProxyEngine` if order notional cannot be deterministically priced for `--confirm-above-usd`, and rejected multi-leg option orders (`legs` > 1 or `order_class="mleg"` or `place_multi_leg_option_order`) instead of only inspecting `legs[0]`.
+  - Fixed `PassivePortfolioProvider` partial hydration so `_dirty=False` is only cleared after BOTH account AND positions hydrate successfully, and removed the margin `buying_power` fallback for `cash_usd` in `AlpacaMCPAdapter` (uses `settled_cash` / `cash` / `non_marginable_buying_power` / `cash_usd` or fails closed).
+  - Hardened `HeldOrderStore` with `fcntl.flock` cross-process locking, atomic `"pending" -> "confirming"` claim transitions (`claim_for_confirmation`), and RFC 8785 JCS `arguments_hash` + `canonical_order_hash` re-normalization checks so concurrent CLI `--confirm` calls cannot race or execute tampered raw arguments.
+- **Persistent Touch ID passkey replay defense (`clearfills_desk.worker`):**
+  - `ApprovalWorker` now persists `_used_passkey_challenges` to an atomic `0600` JSON file (`spent_passkey_challenges.json` protected with `fcntl.flock`) alongside `spent_nonces.json`, preventing cross-restart challenge replay for `sign_count=0` Apple Touch ID passkeys.
 
 ### Added
-- **`clearfills proxy --policy <yaml> --upstream "<cmd>"` (`clearfills.proxy`)**: 1-command stdio MCP policy wrapper for upstream broker MCP servers (starting with `AlpacaMCPAdapter` for `alpacahq/alpaca-mcp-server`). Passively hydrates `PortfolioSnapshot` from `get_account_info` / `get_account` and `get_all_positions` / `get_positions` (with optional auto-hydration and fail-closed checks when unhydrated), normalizes `place_stock_order` / `place_order` / `place_crypto_order` / `place_option_order` / `submit_order` to `TradeProposal`, vetoes policy violations locally in `<1ms` with exact reason codes and SHA-256 ledger entries without hitting upstream, consumes single-use Ed25519 attestations before forwarding compliant orders, and supports out-of-band confirmation holds (`--confirm-above-usd`, `--list-held`, `--confirm`, `--reject`).
+- **`clearfills proxy --observe` & `--report`:** Shadow audit mode evaluates every order through `FirewallService` and logs `OBSERVE_WOULD_VETO` / `OBSERVE_WOULD_ALLOW` with estimated dollar exposure to the SHA-256 hash-chained ledger while still forwarding upstream; `clearfills proxy --report` summarizes dangerous orders and total exposure caught.
+- **`clearfills proxy --cloud`:** Optional Touch ID / ClearFills Cloud approval bridge (`--cloud-url`, `--cloud-timeout`, `--cloud-poll-interval`, `--passkey-spki`) that posts held orders above `--confirm-above-usd` to `/api/v1/cloud/approvals`, prints the approval URL to stderr, polls for human approval, verifies order binding and WebAuthn/passkey status, and automatically dispatches upstream upon approval (blocking on rejection or timeout).
+- **`clearfills link-desk`:** Writes or updates `.clearfills.yaml` (`0600`) with `--api-key` (masked, never persisted in YAML), `--passkey-spki`, `--mode paper|live`, `--port`, `--account-id`, and fail-closed IBKR/passkey constraints so operators never hand-edit SPKI YAML.
+- **`clearfills proxy --policy <yaml> --upstream "<cmd>"` (`clearfills.proxy`)**: 1-command stdio MCP policy wrapper for upstream broker MCP servers (`AlpacaMCPAdapter` for `alpacahq/alpaca-mcp-server`). Passively hydrates `PortfolioSnapshot`, normalizes orders to `TradeProposal`, vetoes policy violations locally in `<1ms` with SHA-256 ledger entries, consumes single-use Ed25519 attestations before forwarding compliant orders, and supports out-of-band confirmation holds (`--confirm-above-usd`, `--list-held`, `--confirm`, `--reject`).
 
 ## 0.9.3 (2026-11-30)
 

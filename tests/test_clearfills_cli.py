@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import stat
 from pathlib import Path
 
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 import pytest
 
 import clearfills
@@ -13,7 +17,7 @@ from clearfills.cli import main as cli_main
 
 
 def test_top_level_exports_and_version() -> None:
-    assert clearfills.__version__ == "0.9.3"
+    assert clearfills.__version__ == "0.9.4"
     assert FirewallService is not None
     assert TradeProposal is not None
     assert PortfolioSnapshot is not None
@@ -25,7 +29,7 @@ def test_cli_version(capsys: pytest.CaptureFixture[str]) -> None:
         cli_main(["--version"])
     assert exc_info.value.code == 0
     captured = capsys.readouterr()
-    assert "clearfills 0.9.3" in captured.out
+    assert "clearfills 0.9.4" in captured.out
 
 
 def test_cli_init_paper_and_live_and_force(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -85,7 +89,7 @@ def test_cli_doctor_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
     rc = cli_main(["doctor", "--config", str(cfg), "--json"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["version"] == "0.9.3"
+    assert payload["version"] == "0.9.4"
     assert payload["ok"] is True
     names = [c["name"] for c in payload["checks"]]
     assert names == [
@@ -122,3 +126,157 @@ def test_cli_desk_passthrough_init_and_check_config(tmp_path: Path, capsys: pyte
     assert out["valid"] is True
     assert out["schema"] == "clearfills.desk/v1"
     assert out["defaulted_risk_fields"] == []
+
+
+def _gen_spki_b64() -> str:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    der = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.DER,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    return base64.urlsafe_b64encode(der).rstrip(b"=").decode("ascii")
+
+
+def test_cli_link_desk_writes_updates_and_validates_fail_closed(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from clearfills_desk import DeskConfig
+
+    cfg_path = tmp_path / ".clearfills.yaml"
+    spki_1 = _gen_spki_b64()
+    spki_2 = _gen_spki_b64()
+
+    # 1. Create paper config with --api-key (never written to YAML, masked in output) & --passkey-spki
+    rc = cli_main(
+        [
+            "link-desk",
+            "--config",
+            str(cfg_path),
+            "--api-key",
+            "cf_sk_secret_operator_key_9999",
+            "--passkey-spki",
+            spki_1,
+            "--mode",
+            "paper",
+            "--port",
+            "4002",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["valid"] is True
+    assert out["execution_mode"] == "paper"
+    assert out["ibkr_port"] == 4002
+    assert out["allow_live"] is False
+    assert out["passkey_count"] == 1
+    assert out["api_key_configured"] is True
+    assert "cf_sk_secret_operator_key_9999" not in json.dumps(out)
+    assert stat.S_IMODE(cfg_path.stat().st_mode) == 0o600
+
+    raw_text = cfg_path.read_text(encoding="utf-8")
+    assert "cf_sk_secret_operator_key_9999" not in raw_text
+    loaded = DeskConfig.from_yaml(cfg_path)
+    assert loaded.operator_passkey_spki_b64 == [spki_1]
+    assert loaded.ibkr.port == 4002
+    assert "cash_equivalent" in loaded.risk.sleeves
+
+    # 2. Update existing config to live mode + merge second passkey + live account U1234567
+    rc_live = cli_main(
+        [
+            "link-desk",
+            "--config",
+            str(cfg_path),
+            "--passkey-spki",
+            spki_2,
+            "--mode",
+            "live",
+            "--port",
+            "4001",
+            "--account-id",
+            "U1234567",
+        ]
+    )
+    assert rc_live == 0
+    capsys.readouterr()
+    loaded_live = DeskConfig.from_yaml(cfg_path)
+    assert loaded_live.execution_mode == "live"
+    assert loaded_live.ibkr.allow_live is True
+    assert loaded_live.ibkr.port == 4001
+    assert loaded_live.ibkr.account_id == "U1234567"
+    assert loaded_live.operator_passkey_spki_b64 == [spki_1, spki_2]
+    assert "cash_equivalent" in loaded_live.risk.sleeves
+
+    # 3. Fail-closed rejections never overwrite valid config
+    bad_cfg = tmp_path / "bad.clearfills.yaml"
+    assert cli_main(["link-desk", "--config", str(bad_cfg), "--passkey-spki", "not-valid-spki"]) == 2
+    assert not bad_cfg.exists()
+    capsys.readouterr()
+
+    # Live without passkey fails closed
+    assert (
+        cli_main(["link-desk", "--config", str(bad_cfg), "--mode", "live", "--port", "4001", "--account-id", "U1234567"])
+        == 2
+    )
+    assert not bad_cfg.exists()
+    capsys.readouterr()
+
+    # Live with paper port 4002 fails closed
+    assert (
+        cli_main(
+            [
+                "link-desk",
+                "--config",
+                str(bad_cfg),
+                "--mode",
+                "live",
+                "--port",
+                "4002",
+                "--account-id",
+                "U1234567",
+                "--passkey-spki",
+                spki_1,
+            ]
+        )
+        == 2
+    )
+    assert not bad_cfg.exists()
+    capsys.readouterr()
+
+    # Paper with live port 4001 fails closed
+    assert (
+        cli_main(["link-desk", "--config", str(bad_cfg), "--mode", "paper", "--port", "4001", "--passkey-spki", spki_1])
+        == 2
+    )
+    assert not bad_cfg.exists()
+    capsys.readouterr()
+
+    # Live with DU paper account fails closed
+    assert (
+        cli_main(
+            [
+                "link-desk",
+                "--config",
+                str(bad_cfg),
+                "--mode",
+                "live",
+                "--port",
+                "4001",
+                "--account-id",
+                "DU1234567",
+                "--passkey-spki",
+                spki_1,
+            ]
+        )
+        == 2
+    )
+    assert not bad_cfg.exists()
+    capsys.readouterr()
+
+    # Non-loopback host fails closed
+    assert (
+        cli_main(["link-desk", "--config", str(bad_cfg), "--mode", "paper", "--port", "4002", "--host", "8.8.8.8"])
+        == 2
+    )
+    assert not bad_cfg.exists()

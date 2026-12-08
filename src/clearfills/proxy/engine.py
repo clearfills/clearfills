@@ -2,39 +2,80 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional, Protocol, TextIO
+from typing import Any, Callable, Iterator, Optional, Protocol, TextIO
 from uuid import uuid4
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover (Windows fallback)
+    fcntl = None  # type: ignore[assignment]
+
 import yaml
+from clearfills_desk.webauthn_verifier import (
+    DEFAULT_WEBAUTHN_ORIGIN,
+    DEFAULT_WEBAUTHN_RP_ID,
+    extract_client_challenge,
+    extract_credential_id,
+    extract_webauthn_assertion,
+    verify_webauthn_assertion,
+)
 from clearfills_firewall import (
+    AuditLedger,
     FirewallService,
+    OrderType,
     PortfolioSnapshot,
+    RiskDecision,
     RiskPolicy,
     TradeProposal,
     canonical_order_hash,
 )
-from clearfills_firewall.mcp_server import client_info_from_initialize
+from clearfills_firewall.mcp_server import client_header_value, client_info_from_initialize
 from pydantic import BaseModel
 
-from .adapters import OrderNormalizationError, UpstreamMCPAdapter, get_adapter
-from .store import HeldOrder, HeldOrderStore, PassivePortfolioProvider
+from .adapters import OrderNormalizationError, UpstreamMCPAdapter, extract_mcp_payload, get_adapter
+from .store import (
+    HeldOrder,
+    HeldOrderStore,
+    PassivePortfolioProvider,
+    compute_arguments_hash,
+)
+
+DEFAULT_CLOUD_API_URL = "https://clearfills-api.fly.dev"
+
+
+class CloudBridgeHTTPError(RuntimeError):
+    """Raised when ClearFills Cloud returns a non-2xx HTTP response."""
+
+    def __init__(self, status_code: int, detail: str = "") -> None:
+        self.status_code = int(status_code)
+        self.detail = detail
+        super().__init__(f"HTTP {self.status_code}: {detail}" if detail else f"HTTP {self.status_code}")
 
 
 @dataclass(frozen=True)
 class ProxyPolicyConfig:
-    """Loaded risk policy plus optional confirmation threshold for `clearfills proxy`."""
+    """Loaded risk policy plus optional confirmation threshold and passkey pinning for `clearfills proxy`."""
 
     policy: RiskPolicy
     human_confirm_above_usd: Optional[float] = None
     source_format: str = "default"
+    operator_passkey_spki_b64: tuple[str, ...] = ()
+    webauthn_rp_id: Optional[str] = None
+    webauthn_origin: Optional[str] = None
 
 
 def load_proxy_policy(
@@ -65,17 +106,31 @@ def load_proxy_policy(
         raise ValueError(f"Policy YAML must be a mapping at top level: {resolved_path}")
 
     file_confirm: Optional[float] = None
+    passkey_spkis: tuple[str, ...] = ()
+    rp_id: Optional[str] = None
+    origin: Optional[str] = None
+
     if raw.get("schema") == "clearfills.desk/v1":
         from clearfills_desk.spec import load_desk_spec
 
         compiled = load_desk_spec(resolved_path)
         policy = compiled.policy
         file_confirm = compiled.desk_config.human_confirm_above_usd
+        passkey_spkis = tuple(compiled.desk_config.operator_passkey_spki_b64)
+        rp_id = compiled.desk_config.webauthn_rp_id
+        origin = compiled.desk_config.webauthn_origin
         source_fmt = "desk_spec_v1"
     elif "risk" in raw and isinstance(raw["risk"], dict):
         policy = RiskPolicy.model_validate(raw["risk"])
         if raw.get("human_confirm_above_usd") is not None:
             file_confirm = float(raw["human_confirm_above_usd"])
+        raw_spkis = raw.get("operator_passkey_spki_b64")
+        if isinstance(raw_spkis, list):
+            passkey_spkis = tuple(str(k).strip() for k in raw_spkis if isinstance(k, str) and k.strip())
+        if isinstance(raw.get("webauthn_rp_id"), str) and raw["webauthn_rp_id"].strip():
+            rp_id = raw["webauthn_rp_id"].strip()
+        if isinstance(raw.get("webauthn_origin"), str) and raw["webauthn_origin"].strip():
+            origin = raw["webauthn_origin"].strip()
         source_fmt = "desk_config"
     else:
         policy = RiskPolicy.model_validate(raw)
@@ -94,6 +149,9 @@ def load_proxy_policy(
         policy=policy,
         human_confirm_above_usd=effective_confirm,
         source_format=source_fmt,
+        operator_passkey_spki_b64=passkey_spkis,
+        webauthn_rp_id=rp_id,
+        webauthn_origin=origin,
     )
 
 
@@ -242,8 +300,28 @@ class MCPProxyEngine:
         confirm_above_usd: Optional[float] = None,
         auto_hydrate: bool = True,
         allow_unhydrated: bool = False,
+        allow_passthrough: bool = False,
+        observe: bool = False,
+        cloud: bool = False,
+        cloud_url: str = DEFAULT_CLOUD_API_URL,
+        cloud_api_key: Optional[str] = None,
+        cloud_timeout_seconds: float = 300.0,
+        cloud_poll_interval_seconds: float = 2.0,
+        cloud_transport: Optional[Callable[[str, str, Optional[dict[str, Any]]], Any]] = None,
+        trusted_passkey_spki_b64: Optional[list[str]] = None,
+        webauthn_rp_id: str = DEFAULT_WEBAUTHN_RP_ID,
+        webauthn_origin: str = DEFAULT_WEBAUTHN_ORIGIN,
+        stderr: TextIO = sys.stderr,
         on_upstream_notification: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> None:
+        if cloud and observe:
+            raise ValueError("--cloud cannot be combined with --observe.")
+        resolved_api_key = (
+            cloud_api_key if cloud_api_key is not None else os.environ.get("CLEARFILLS_API_KEY", "")
+        ).strip()
+        if cloud and not resolved_api_key and cloud_transport is None:
+            raise ValueError("CLEARFILLS_API_KEY is required when --cloud is enabled.")
+
         self.service = service
         self.adapter = adapter
         self.upstream = upstream
@@ -253,10 +331,25 @@ class MCPProxyEngine:
         self.confirm_above_usd = confirm_above_usd
         self.auto_hydrate = auto_hydrate
         self.allow_unhydrated = allow_unhydrated
+        self.allow_passthrough = allow_passthrough
+        self.observe = observe
+        self.cloud = cloud
+        self.cloud_url = (cloud_url or DEFAULT_CLOUD_API_URL).strip().rstrip("/")
+        self.cloud_api_key = resolved_api_key
+        self.cloud_timeout_seconds = max(0.05, float(cloud_timeout_seconds))
+        self.cloud_poll_interval_seconds = max(0.01, float(cloud_poll_interval_seconds))
+        self._cloud_transport = cloud_transport
+        self.trusted_passkey_spki_b64: list[str] = [
+            k.strip() for k in (trusted_passkey_spki_b64 or []) if isinstance(k, str) and k.strip()
+        ]
+        self.webauthn_rp_id = (webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID).strip()
+        self.webauthn_origin = (webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN).strip()
+        self._stderr = stderr
         self._on_upstream_notification = on_upstream_notification
         self._available_tools: set[str] = set()
         self._principal: Optional[dict[str, Any]] = None
         self._upstream_initialized: bool = False
+        self._last_seen_prices: dict[str, float] = {}
 
     def _agent_id(self) -> str:
         if self._principal and isinstance(self._principal.get("client"), dict):
@@ -269,6 +362,18 @@ class MCPProxyEngine:
         if self.upstream is None:
             raise RuntimeError("Upstream MCP transport is not connected.")
         return self.upstream
+
+    def _hydrate_unhydrated_fallback(self) -> None:
+        now = self.service.now()
+        self.portfolio_provider.update_positions([])
+        self.portfolio_provider.update_account(
+            PortfolioSnapshot(
+                account_id="UNHYDRATED-ALLOW-FLAG",
+                nav_usd=100_000.0,
+                cash_usd=100_000.0,
+                timestamp=now,
+            )
+        )
 
     def _call_upstream_tool(self, tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         req = {
@@ -322,6 +427,108 @@ class MCPProxyEngine:
                 )
                 if positions is not None:
                     self.portfolio_provider.update_positions(positions)
+                    for pos in positions:
+                        if pos.current_price > 0:
+                            self._last_seen_prices[pos.symbol] = pos.current_price
+
+    @staticmethod
+    def _opt_pos_float(raw: Any) -> Optional[float]:
+        if raw is None or raw == "" or isinstance(raw, bool):
+            return None
+        try:
+            val = float(str(raw).replace(",", "").lstrip("$"))
+        except (TypeError, ValueError):
+            return None
+        if val != val or val in (float("inf"), float("-inf")) or val <= 0:
+            return None
+        return val
+
+    def _cache_market_price_from_response(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        resp: dict[str, Any],
+    ) -> None:
+        del tool_name
+        result = resp.get("result")
+        if not isinstance(result, dict) or result.get("isError") or "error" in resp:
+            return
+        payload = extract_mcp_payload(result)
+        if not isinstance(payload, dict):
+            return
+        raw_sym = payload.get("symbol") or arguments.get("symbol") or arguments.get("ticker")
+        if not isinstance(raw_sym, str) or not raw_sym.strip():
+            return
+        sym = raw_sym.strip().upper()
+        for key in ("price", "ask", "ap", "last", "close", "c", "bid", "bp", "p"):
+            px = self._opt_pos_float(payload.get(key))
+            if px is not None:
+                self._last_seen_prices[sym] = px
+                return
+
+    def _estimate_exposure_usd(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        proposal: Optional[TradeProposal] = None,
+        decision: Optional[RiskDecision] = None,
+    ) -> float:
+        notional_arg = self._opt_pos_float(arguments.get("notional"))
+        if notional_arg is not None:
+            return round(notional_arg, 2)
+
+        snap = self.portfolio_provider.current_snapshot()
+        cleaned_tool = (tool_name or "").strip().lower()
+        if cleaned_tool == "close_all_positions" and snap is not None:
+            return round(snap.gross_exposure_usd, 2)
+
+        sym = (
+            proposal.symbol
+            if proposal is not None
+            else str(arguments.get("symbol") or arguments.get("ticker") or "").strip().upper()
+        )
+        if cleaned_tool == "close_position" and sym and snap is not None:
+            held_notional = snap.held_notional_usd(sym)
+            if held_notional > 0:
+                return round(held_notional, 2)
+
+        qty = (
+            proposal.quantity
+            if proposal is not None
+            else (self._opt_pos_float(arguments.get("quantity")) or self._opt_pos_float(arguments.get("qty")) or 0.0)
+        )
+        if qty <= 0:
+            return 0.0
+
+        if proposal is not None:
+            if proposal.order_type != OrderType.MARKET and proposal.limit_price is not None and proposal.limit_price > 0:
+                return round(qty * proposal.limit_price, 2)
+            if decision is not None and decision.metrics.get("order_notional_usd"):
+                est = self._opt_pos_float(decision.metrics.get("order_notional_usd"))
+                if est is not None:
+                    return round(est, 2)
+        else:
+            raw_type = str(arguments.get("order_type") or arguments.get("type") or "").strip().lower()
+            if raw_type not in {"market", "mkt"}:
+                lmt = self._opt_pos_float(arguments.get("limit_price") or arguments.get("price"))
+                if lmt is not None:
+                    return round(qty * lmt, 2)
+
+        if sym and snap is not None:
+            for pos in snap.open_positions:
+                if pos.symbol == sym and pos.current_price > 0:
+                    return round(qty * pos.current_price, 2)
+        if sym and sym in self._last_seen_prices:
+            return round(qty * self._last_seen_prices[sym], 2)
+        stop_px = (
+            proposal.stop_price
+            if proposal is not None
+            else self._opt_pos_float(arguments.get("stop_price") or arguments.get("stop_loss_price"))
+        )
+        if stop_px is not None:
+            return round(qty * stop_px, 2)
+        return 0.0
 
     def _veto_unhydrated_or_invalid(
         self,
@@ -387,7 +594,596 @@ class MCPProxyEngine:
                 )
                 if positions is not None:
                     self.portfolio_provider.update_positions(positions)
+                    for pos in positions:
+                        if pos.current_price > 0:
+                            self._last_seen_prices[pos.symbol] = pos.current_price
         return resp if "id" in resp else _jsonrpc_result(req_id, result)
+
+    def _observe_and_forward(
+        self,
+        *,
+        req_id: Any,
+        request: dict[str, Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+        would_allow: bool,
+        reason_codes: list[str],
+        reasons: list[str],
+        estimated_exposure_usd: float,
+        latency_ms: float,
+        proposal: Optional[TradeProposal] = None,
+        decision: Optional[RiskDecision] = None,
+        mark_dirty: bool = True,
+    ) -> dict[str, Any]:
+        del req_id
+        event_type = "OBSERVE_WOULD_ALLOW" if would_allow else "OBSERVE_WOULD_VETO"
+        sym = proposal.symbol if proposal is not None else (str(arguments.get("symbol") or "UNKNOWN").strip().upper() or "UNKNOWN")
+        side_val = proposal.side.value if proposal is not None else (str(arguments.get("side") or "UNKNOWN").strip().upper() or "UNKNOWN")
+        qty_val = proposal.quantity if proposal is not None else (
+            self._opt_pos_float(arguments.get("quantity")) or self._opt_pos_float(arguments.get("qty")) or 0.0
+        )
+
+        obs_entry = self.service.ledger.append(
+            event_type=event_type,
+            actor=self._agent_id(),
+            payload={
+                "tool_name": tool_name,
+                "venue": self.adapter.venue,
+                "symbol": sym,
+                "side": side_val,
+                "quantity": qty_val,
+                "limit_price": proposal.limit_price if proposal is not None else None,
+                "stop_price": proposal.stop_price if proposal is not None else None,
+                "target_price": proposal.target_price if proposal is not None else None,
+                "estimated_exposure_usd": round(estimated_exposure_usd, 2),
+                "order_notional_usd": round(estimated_exposure_usd, 2),
+                "would_allow": would_allow,
+                "observe_only": True,
+                "forwarded": True,
+                "decision_id": decision.decision_id if decision is not None else None,
+                "proposal_id": proposal.proposal_id if proposal is not None else None,
+                "reason_codes": list(reason_codes),
+                "reasons": list(reasons),
+                **({"principal": dict(self._principal)} if self._principal else {}),
+            },
+        )
+        upstream_resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+        if mark_dirty:
+            self.portfolio_provider.mark_dirty()
+        if isinstance(upstream_resp.get("result"), dict):
+            meta = dict(upstream_resp["result"].get("_meta") or {})
+            meta["clearfills"] = {
+                "status": event_type,
+                "observe_only": True,
+                "would_allow": would_allow,
+                "reason_codes": list(reason_codes),
+                "estimated_exposure_usd": round(estimated_exposure_usd, 2),
+                "latency_ms": round(latency_ms, 3),
+                "ledger_seq": obs_entry.seq,
+                "ledger_entry_hash": obs_entry.entry_hash,
+            }
+            upstream_resp["result"]["_meta"] = meta
+        return upstream_resp
+
+    # ------------------------------------------------------------------
+    # Cloud Approval Bridge + Persistent Passkey Challenge Replay Guard
+    # ------------------------------------------------------------------
+
+    @contextmanager
+    def _state_file_lock(self, target_path: Path) -> Iterator[None]:
+        if fcntl is None:
+            yield
+            return
+        lock_path = target_path.parent / f".{target_path.name}.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def _spent_challenges_path(self) -> Path:
+        return self.service.ledger.ledger_path.parent / "spent_passkey_challenges.json"
+
+    def _sign_counts_path(self) -> Path:
+        return self.service.ledger.ledger_path.parent / "passkey_sign_counts.json"
+
+    @staticmethod
+    def _read_json_atomic(path: Path, default: Any) -> Any:
+        if not path.exists():
+            return default
+        raw = path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return default
+        return json.loads(raw)
+
+    @staticmethod
+    def _write_json_atomic_0600(path: Path, data: Any) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, sort_keys=True, indent=2) + "\n"
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}_", suffix=".tmp", dir=str(path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp_name, 0o600)
+            os.replace(tmp_name, path)
+            os.chmod(path, 0o600)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
+
+    def _cloud_request(
+        self,
+        method: str,
+        path: str,
+        body: Optional[dict[str, Any]] = None,
+        *,
+        timeout: float = 10.0,
+    ) -> Any:
+        if self._cloud_transport is not None:
+            return self._cloud_transport(method, path, body)
+        if not self.cloud_api_key:
+            raise RuntimeError("CLEARFILLS_API_KEY is not configured")
+        url = f"{self.cloud_url}{path}"
+        headers = {
+            "Authorization": f"Bearer {self.cloud_api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        client_info = (self._principal or {}).get("client") if isinstance(self._principal, dict) else None
+        client = client_header_value(client_info) if isinstance(client_info, dict) else ""
+        if client:
+            headers["X-ClearFills-Client"] = client
+        data = json.dumps(body, default=str).encode("utf-8") if body is not None else None
+        req = urllib.request.Request(url, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                return json.loads(raw) if raw else {}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")
+            raise CloudBridgeHTTPError(exc.code, detail) from exc
+
+    def _poll_cloud_approval_record(self, approval_id: str) -> Optional[dict[str, Any]]:
+        quoted = urllib.parse.quote(approval_id, safe="")
+        raw: Any = None
+        try:
+            raw = self._cloud_request("GET", f"/api/v1/cloud/approvals/{quoted}")
+        except CloudBridgeHTTPError as exc:
+            if exc.status_code not in {404, 405}:
+                raise
+            raw = self._cloud_request("GET", "/api/v1/cloud/approvals")
+
+        if isinstance(raw, dict) and ("status" in raw or "approval_id" in raw or "id" in raw) and "approvals" not in raw and "items" not in raw:
+            rec_id = str(raw.get("approval_id") or raw.get("id") or approval_id)
+            if rec_id == approval_id:
+                return raw
+
+        items: list[Any]
+        if isinstance(raw, list):
+            items = raw
+        elif isinstance(raw, dict):
+            cand = raw.get("approvals")
+            if cand is None:
+                cand = raw.get("items")
+            items = cand if isinstance(cand, list) else []
+        else:
+            items = []
+
+        for item in items:
+            if isinstance(item, dict) and str(item.get("approval_id") or item.get("id") or "") == approval_id:
+                return item
+        return None
+
+    def _verify_cloud_approval_record(
+        self,
+        record: dict[str, Any],
+        proposal: TradeProposal,
+        held: HeldOrder,
+    ) -> tuple[bool, str]:
+        nested = (
+            record.get("order_summary")
+            if isinstance(record.get("order_summary"), dict)
+            else (record.get("proposal") if isinstance(record.get("proposal"), dict) else {})
+        )
+        ap_sym = str(record.get("symbol") or nested.get("symbol") or "").strip().upper()
+        ap_side = str(record.get("side") or nested.get("side") or "").strip().upper()
+        ap_qty = self._opt_pos_float(record.get("quantity") if record.get("quantity") is not None else nested.get("quantity"))
+
+        if ap_sym and ap_sym != proposal.symbol.upper():
+            return False, f"Cloud approval symbol mismatch: expected {proposal.symbol}, got {ap_sym}"
+        if ap_side and ap_side != proposal.side.value.upper():
+            return False, f"Cloud approval side mismatch: expected {proposal.side.value}, got {ap_side}"
+        if ap_qty is not None and abs(ap_qty - float(proposal.quantity)) > 1e-6:
+            return False, f"Cloud approval quantity mismatch: expected {proposal.quantity}, got {ap_qty}"
+
+        ap_lmt = self._opt_pos_float(
+            record.get("limit_price") if record.get("limit_price") is not None else nested.get("limit_price")
+        )
+        if ap_lmt is not None and proposal.limit_price is not None and abs(ap_lmt - proposal.limit_price) > 1e-6:
+            return False, f"Cloud approval limit_price mismatch: expected {proposal.limit_price}, got {ap_lmt}"
+
+        ap_hash = str(record.get("order_hash") or nested.get("order_hash") or "").strip()
+        if ap_hash and not hmac.compare_digest(ap_hash, held.order_hash):
+            return False, "Cloud approval order_hash mismatch against held order."
+
+        # Explicit WebAuthn rejection signals fail closed immediately
+        if record.get("webauthn_verified") is False or record.get("passkey_verified") is False:
+            return False, "Cloud approval failed WebAuthn / passkey verification."
+        webauthn_status = str(record.get("webauthn_status") or "").strip().lower()
+        if webauthn_status in {"failed", "rejected", "unverified", "pending", "missing"}:
+            return False, f"Cloud approval WebAuthn status is {webauthn_status!r}."
+        if record.get("require_webauthn") is True and not (
+            record.get("webauthn_verified") is True
+            or record.get("passkey_verified") is True
+            or webauthn_status == "verified"
+            or extract_webauthn_assertion(record) is not None
+        ):
+            return False, "Cloud approval requires WebAuthn verification but none was confirmed."
+
+        assertion = extract_webauthn_assertion(record)
+        if self.trusted_passkey_spki_b64:
+            if assertion is None:
+                return False, "Local SPKI passkeys pinned, but cloud approval missing WebAuthn assertion."
+            ch = extract_client_challenge(assertion)
+            challenges_path = self._spent_challenges_path()
+            counts_path = self._sign_counts_path()
+            with self._state_file_lock(challenges_path):
+                raw_ch = self._read_json_atomic(challenges_path, [])
+                if not isinstance(raw_ch, list) or not all(isinstance(x, str) and x for x in raw_ch):
+                    return False, "Corrupted spent_passkey_challenges.json state (fail closed)."
+                spent_challenges = set(raw_ch)
+                if ch and ch in spent_challenges:
+                    return False, "Replayed WebAuthn passkey challenge rejected."
+
+                with self._state_file_lock(counts_path):
+                    raw_sc = self._read_json_atomic(counts_path, {})
+                    if not isinstance(raw_sc, dict):
+                        return False, "Corrupted passkey_sign_counts.json state (fail closed)."
+                    sign_counts: dict[str, int] = {}
+                    for k, v in raw_sc.items():
+                        if not isinstance(k, str) or isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                            return False, "Invalid passkey_sign_counts.json state (fail closed)."
+                        sign_counts[k] = v
+                    raw_cred_id = extract_credential_id(assertion)
+                    fallback_sc = sign_counts.get(raw_cred_id, 0) if raw_cred_id else sign_counts.get("__default__", 0)
+                    res = verify_webauthn_assertion(
+                        record,
+                        self.trusted_passkey_spki_b64,
+                        expected_rp_id=self.webauthn_rp_id,
+                        expected_origin=self.webauthn_origin,
+                        current_sign_count=fallback_sc,
+                        current_sign_counts=sign_counts,
+                    )
+                    if not res.verified:
+                        return False, f"WebAuthn verification failed: {res.detail}"
+                    if ch:
+                        spent_challenges.add(ch)
+                        self._write_json_atomic_0600(challenges_path, sorted(spent_challenges))
+                    if res.new_sign_count is not None:
+                        save_key = raw_cred_id or res.key_fingerprint or "__default__"
+                        sign_counts[save_key] = res.new_sign_count
+                        self._write_json_atomic_0600(counts_path, sign_counts)
+
+        return True, "OK"
+
+    def _handle_cloud_approval_bridge(
+        self,
+        req_id: Any,
+        request: dict[str, Any],
+        held: HeldOrder,
+        proposal: TradeProposal,
+        eval_latency_ms: float,
+    ) -> dict[str, Any]:
+        del request
+        sleeve_name, _ = self.service.policy.resolve_sleeve(proposal.symbol)
+        approval_req = {
+            "hold_id": held.hold_id,
+            "attestation_id": held.attestation_id,
+            "proposal_id": proposal.proposal_id,
+            "symbol": proposal.symbol.upper(),
+            "side": proposal.side.value,
+            "order_type": proposal.order_type.value,
+            "quantity": proposal.quantity,
+            "limit_price": proposal.limit_price,
+            "stop_price": proposal.stop_price,
+            "target_price": proposal.target_price,
+            "notional_usd": round(held.order_notional_usd, 2),
+            "sleeve": sleeve_name,
+            "agent_id": proposal.agent_id,
+            "venue": proposal.venue,
+            "reasoning_trace": proposal.reasoning_trace,
+            "order_hash": held.order_hash,
+            "order_summary": {
+                "venue": proposal.venue,
+                "symbol": proposal.symbol.upper(),
+                "side": proposal.side.value,
+                "quantity": proposal.quantity,
+                "order_type": proposal.order_type.value,
+                "limit_price": proposal.limit_price,
+                "stop_price": proposal.stop_price,
+                "target_price": proposal.target_price,
+                "estimated_notional_usd": round(held.order_notional_usd, 2),
+                "sleeve": sleeve_name,
+                "agent_id": proposal.agent_id,
+            },
+        }
+        try:
+            create_resp = self._cloud_request("POST", "/api/v1/cloud/approvals", approval_req)
+        except Exception as exc:
+            self.reject_held_order(held.hold_id, actor="cloud-bridge", reason=f"Cloud submit failed: {exc}")
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "CLOUD_ERROR",
+                        "approved": False,
+                        "forwarded": False,
+                        "hold_id": held.hold_id,
+                        "reason_codes": ["CLOUD_APPROVAL_REQUEST_FAILED"],
+                        "reasons": [f"Failed to submit order to ClearFills Cloud: {exc}"],
+                        "latency_ms": eval_latency_ms,
+                    },
+                    is_error=True,
+                ),
+            )
+
+        if not isinstance(create_resp, dict):
+            self.reject_held_order(held.hold_id, actor="cloud-bridge", reason="Invalid Cloud approval response.")
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "CLOUD_ERROR",
+                        "approved": False,
+                        "forwarded": False,
+                        "hold_id": held.hold_id,
+                        "reason_codes": ["CLOUD_APPROVAL_REQUEST_FAILED"],
+                        "reasons": ["Invalid response from ClearFills Cloud /api/v1/cloud/approvals."],
+                        "latency_ms": eval_latency_ms,
+                    },
+                    is_error=True,
+                ),
+            )
+
+        approval_id = str(create_resp.get("approval_id") or create_resp.get("id") or "").strip()
+        if not approval_id:
+            self.reject_held_order(held.hold_id, actor="cloud-bridge", reason="Missing approval_id from Cloud.")
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "CLOUD_ERROR",
+                        "approved": False,
+                        "forwarded": False,
+                        "hold_id": held.hold_id,
+                        "reason_codes": ["CLOUD_APPROVAL_REQUEST_FAILED"],
+                        "reasons": ["ClearFills Cloud response missing approval_id."],
+                        "latency_ms": eval_latency_ms,
+                    },
+                    is_error=True,
+                ),
+            )
+
+        approval_url = str(create_resp.get("approval_url") or f"{self.cloud_url}/approvals/{approval_id}")
+        self._stderr.write(
+            f"[clearfills-proxy] Touch ID approval required ({proposal.side.value} {proposal.quantity:g} "
+            f"{proposal.symbol} @ ${proposal.limit_price:g}, ${held.order_notional_usd:,.2f}): {approval_url}\n"
+        )
+        self._stderr.flush()
+
+        self.service.ledger.append(
+            event_type="CLOUD_APPROVAL_REQUESTED",
+            actor=self._agent_id(),
+            payload={
+                "hold_id": held.hold_id,
+                "approval_id": approval_id,
+                "approval_url": approval_url,
+                "order_hash": held.order_hash,
+                "order_notional_usd": held.order_notional_usd,
+                "symbol": proposal.symbol,
+                "side": proposal.side.value,
+                "quantity": proposal.quantity,
+            },
+        )
+
+        deadline = time.monotonic() + self.cloud_timeout_seconds
+        approved_record: Optional[dict[str, Any]] = None
+        last_status = str(create_resp.get("status") or "pending").strip().lower()
+
+        if last_status == "approved" and ("symbol" in create_resp or "order_summary" in create_resp):
+            approved_record = create_resp
+
+        while approved_record is None:
+            try:
+                rec = self._poll_cloud_approval_record(approval_id)
+            except Exception as exc:
+                self.reject_held_order(held.hold_id, actor="cloud-bridge", reason=f"Cloud poll failed: {exc}")
+                return _jsonrpc_result(
+                    req_id,
+                    _tool_result(
+                        {
+                            "clearfills_status": "CLOUD_ERROR",
+                            "approved": False,
+                            "forwarded": False,
+                            "hold_id": held.hold_id,
+                            "approval_id": approval_id,
+                            "approval_url": approval_url,
+                            "reason_codes": ["CLOUD_APPROVAL_POLL_FAILED"],
+                            "reasons": [f"Cloud approval poll failed: {exc}"],
+                        },
+                        is_error=True,
+                    ),
+                )
+
+            if rec is not None:
+                last_status = str(rec.get("status") or "").strip().lower()
+                if last_status == "approved":
+                    approved_record = rec
+                    break
+                if last_status in {"rejected", "denied", "cancelled", "canceled", "expired"}:
+                    reason = str(rec.get("decision_reason") or rec.get("reason") or f"Cloud approval {last_status}.")
+                    self.reject_held_order(held.hold_id, actor=f"cloud:{approval_id}", reason=reason)
+                    rej_entry = self.service.ledger.append(
+                        event_type="CLOUD_APPROVAL_REJECTED",
+                        actor=self._agent_id(),
+                        payload={
+                            "hold_id": held.hold_id,
+                            "approval_id": approval_id,
+                            "approval_url": approval_url,
+                            "status": last_status,
+                            "reason": reason,
+                        },
+                    )
+                    return _jsonrpc_result(
+                        req_id,
+                        _tool_result(
+                            {
+                                "clearfills_status": "CLOUD_REJECTED",
+                                "approved": False,
+                                "forwarded": False,
+                                "hold_id": held.hold_id,
+                                "approval_id": approval_id,
+                                "approval_url": approval_url,
+                                "reason_codes": ["CLOUD_APPROVAL_REJECTED"],
+                                "reasons": [reason],
+                                "ledger_seq": rej_entry.seq,
+                                "ledger_entry_hash": rej_entry.entry_hash,
+                            },
+                            is_error=True,
+                        ),
+                    )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(self.cloud_poll_interval_seconds, remaining))
+
+        if approved_record is None:
+            timeout_reason = f"Cloud approval {approval_id} timed out after {self.cloud_timeout_seconds:.1f}s (last status={last_status!r})."
+            self.reject_held_order(held.hold_id, actor="cloud-timeout", reason=timeout_reason)
+            to_entry = self.service.ledger.append(
+                event_type="CLOUD_APPROVAL_TIMEOUT",
+                actor=self._agent_id(),
+                payload={
+                    "hold_id": held.hold_id,
+                    "approval_id": approval_id,
+                    "approval_url": approval_url,
+                    "timeout_seconds": self.cloud_timeout_seconds,
+                    "last_status": last_status,
+                },
+            )
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "CLOUD_TIMEOUT",
+                        "approved": False,
+                        "forwarded": False,
+                        "hold_id": held.hold_id,
+                        "approval_id": approval_id,
+                        "approval_url": approval_url,
+                        "reason_codes": ["CLOUD_APPROVAL_TIMEOUT"],
+                        "reasons": [timeout_reason],
+                        "ledger_seq": to_entry.seq,
+                        "ledger_entry_hash": to_entry.entry_hash,
+                    },
+                    is_error=True,
+                ),
+            )
+
+        verified_ok, verify_detail = self._verify_cloud_approval_record(approved_record, proposal, held)
+        if not verified_ok:
+            self.reject_held_order(held.hold_id, actor=f"cloud:{approval_id}", reason=verify_detail)
+            ver_entry = self.service.ledger.append(
+                event_type="CLOUD_APPROVAL_VERIFICATION_FAILED",
+                actor=self._agent_id(),
+                payload={
+                    "hold_id": held.hold_id,
+                    "approval_id": approval_id,
+                    "order_hash": held.order_hash,
+                    "reason": verify_detail,
+                },
+            )
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "CLOUD_VERIFICATION_FAILED",
+                        "approved": False,
+                        "forwarded": False,
+                        "hold_id": held.hold_id,
+                        "approval_id": approval_id,
+                        "approval_url": approval_url,
+                        "reason_codes": ["CLOUD_APPROVAL_VERIFICATION_FAILED"],
+                        "reasons": [verify_detail],
+                        "ledger_seq": ver_entry.seq,
+                        "ledger_entry_hash": ver_entry.entry_hash,
+                    },
+                    is_error=True,
+                ),
+            )
+
+        confirm_res = self.confirm_held_order(held.hold_id, actor=f"cloud:{approval_id}")
+        if not confirm_res.get("confirmed"):
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "VETOED",
+                        "approved": False,
+                        "forwarded": False,
+                        "hold_id": held.hold_id,
+                        "approval_id": approval_id,
+                        "approval_url": approval_url,
+                        "reason_codes": confirm_res.get("reason_codes", ["DISPATCH_REJECTED"]),
+                        "reasons": confirm_res.get("reasons", ["Order rejected upon post-approval re-evaluation."]),
+                    },
+                    is_error=True,
+                ),
+            )
+
+        upstream_resp = confirm_res["upstream_response"]
+        if isinstance(upstream_resp, dict):
+            upstream_resp = dict(upstream_resp)
+            upstream_resp["id"] = req_id
+            if isinstance(upstream_resp.get("result"), dict):
+                meta = dict(upstream_resp["result"].get("_meta") or {})
+                meta["clearfills"] = {
+                    "status": "CLOUD_APPROVED_AND_FORWARDED",
+                    "hold_id": held.hold_id,
+                    "approval_id": approval_id,
+                    "approval_url": approval_url,
+                    "attestation_id": confirm_res["attestation_id"],
+                    "order_hash": confirm_res["order_hash"],
+                    "latency_ms": eval_latency_ms,
+                    "ledger_seq": confirm_res["ledger_seq"],
+                    "ledger_entry_hash": confirm_res["ledger_entry_hash"],
+                }
+                upstream_resp["result"]["_meta"] = meta
+
+        # Best-effort execution report back to ClearFills Cloud
+        try:
+            quoted_id = urllib.parse.quote(approval_id, safe="")
+            self._cloud_request(
+                "POST",
+                f"/api/v1/cloud/approvals/{quoted_id}/executed",
+                {
+                    "status": "executed",
+                    "hold_id": held.hold_id,
+                    "attestation_id": confirm_res["attestation_id"],
+                    "order_hash": confirm_res["order_hash"],
+                    "upstream_result": (upstream_resp or {}).get("result") if isinstance(upstream_resp, dict) else None,
+                },
+            )
+        except Exception:
+            pass
+
+        return upstream_resp
 
     def _handle_order_tool(
         self,
@@ -398,6 +1194,72 @@ class MCPProxyEngine:
     ) -> dict[str, Any]:
         now = self.service.now()
         max_age = self.service.firewall.max_snapshot_age_seconds
+
+        if self.observe:
+            t0 = time.perf_counter()
+            if self.portfolio_provider.needs_hydration(now, max_age) and self.auto_hydrate:
+                try:
+                    self._hydrate_from_upstream()
+                except Exception:
+                    pass
+            try:
+                proposal = self.adapter.normalize_order(tool_name, arguments, agent_id=self._agent_id())
+            except OrderNormalizationError as exc:
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                est_usd = self._estimate_exposure_usd(tool_name, arguments)
+                return self._observe_and_forward(
+                    req_id=req_id,
+                    request=request,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    would_allow=False,
+                    reason_codes=[exc.code],
+                    reasons=[exc.reason],
+                    estimated_exposure_usd=est_usd,
+                    latency_ms=elapsed_ms,
+                )
+
+            if self.portfolio_provider.needs_hydration(self.service.now(), max_age):
+                if self.allow_unhydrated:
+                    self._hydrate_unhydrated_fallback()
+                else:
+                    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                    est_usd = self._estimate_exposure_usd(tool_name, arguments, proposal=proposal)
+                    return self._observe_and_forward(
+                        req_id=req_id,
+                        request=request,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        would_allow=False,
+                        reason_codes=["PORTFOLIO_SNAPSHOT_UNAVAILABLE"],
+                        reasons=["PortfolioSnapshot not hydrated; would fail closed in enforce mode."],
+                        estimated_exposure_usd=est_usd,
+                        latency_ms=elapsed_ms,
+                        proposal=proposal,
+                    )
+
+            decision = self.service.propose(
+                proposal=proposal,
+                portfolio=None,
+                force_server_clock=True,
+                principal=self._principal,
+            )
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            est_usd = self._estimate_exposure_usd(tool_name, arguments, proposal=proposal, decision=decision)
+            return self._observe_and_forward(
+                req_id=req_id,
+                request=request,
+                tool_name=tool_name,
+                arguments=arguments,
+                would_allow=bool(decision.approved),
+                reason_codes=list(decision.reason_codes),
+                reasons=list(decision.reasons),
+                estimated_exposure_usd=est_usd,
+                latency_ms=elapsed_ms,
+                proposal=proposal,
+                decision=decision,
+            )
+
         if self.portfolio_provider.needs_hydration(now, max_age):
             if self.auto_hydrate:
                 try:
@@ -413,14 +1275,7 @@ class MCPProxyEngine:
                     )
             if self.portfolio_provider.needs_hydration(self.service.now(), max_age):
                 if self.allow_unhydrated:
-                    self.portfolio_provider.update_account(
-                        PortfolioSnapshot(
-                            account_id="UNHYDRATED-ALLOW-FLAG",
-                            nav_usd=100_000.0,
-                            cash_usd=100_000.0,
-                            timestamp=self.service.now(),
-                        )
-                    )
+                    self._hydrate_unhydrated_fallback()
                 else:
                     return _jsonrpc_result(
                         req_id,
@@ -484,65 +1339,90 @@ class MCPProxyEngine:
             )
 
         assert decision.attestation is not None
-        notional_usd = proposal.quantity * (proposal.limit_price or 0.0)
-        if self.confirm_above_usd is not None and (
-            self.confirm_above_usd == 0.0 or notional_usd > self.confirm_above_usd
-        ):
-            held = HeldOrder(
-                created_at=self.service.now(),
-                tool_name=tool_name,
-                arguments=dict(arguments),
-                proposal=proposal.model_dump(mode="json"),
-                order_hash=decision.attestation.order_hash,
-                attestation_id=decision.attestation.attestation_id,
-                order_notional_usd=round(notional_usd, 4),
-                confirm_above_usd=self.confirm_above_usd,
-                principal=dict(self._principal) if self._principal else None,
-            )
-            self.held_store.add(held)
-            hold_entry = self.service.ledger.append(
-                event_type="ORDER_HELD_FOR_CONFIRMATION",
-                actor=self._agent_id(),
-                payload={
-                    "hold_id": held.hold_id,
-                    "proposal_id": proposal.proposal_id,
-                    "attestation_id": decision.attestation.attestation_id,
-                    "order_hash": held.order_hash,
-                    "order_notional_usd": held.order_notional_usd,
-                    "confirm_above_usd": self.confirm_above_usd,
-                    "tool_name": tool_name,
-                    "symbol": proposal.symbol,
-                    "side": proposal.side.value,
-                    "quantity": proposal.quantity,
-                    **({"principal": dict(self._principal)} if self._principal else {}),
-                },
-            )
-            return _jsonrpc_result(
-                req_id,
-                _tool_result(
-                    {
-                        "clearfills_status": "HELD_FOR_CONFIRMATION",
-                        "approved": True,
-                        "forwarded": False,
+        if self.confirm_above_usd is not None:
+            if proposal.order_type == OrderType.MARKET or proposal.limit_price is None or proposal.limit_price <= 0:
+                return _jsonrpc_result(
+                    req_id,
+                    self._veto_unhydrated_or_invalid(
+                        code="MISSING_REFERENCE_PRICE",
+                        reason=(
+                            "Order notional cannot be deterministically priced for confirm_above_usd "
+                            "(market order or missing positive limit_price); fail closed."
+                        ),
+                        tool_name=tool_name,
+                        symbol=proposal.symbol,
+                        side=proposal.side.value,
+                        quantity=proposal.quantity,
+                        latency_ms=eval_latency_ms,
+                    ),
+                )
+            notional_usd = proposal.quantity * proposal.limit_price
+            if self.confirm_above_usd == 0.0 or notional_usd > self.confirm_above_usd:
+                args_copy = dict(arguments)
+                held = HeldOrder(
+                    created_at=self.service.now(),
+                    tool_name=tool_name,
+                    arguments=args_copy,
+                    arguments_hash=compute_arguments_hash(tool_name, args_copy),
+                    proposal=proposal.model_dump(mode="json"),
+                    order_hash=decision.attestation.order_hash,
+                    attestation_id=decision.attestation.attestation_id,
+                    order_notional_usd=round(notional_usd, 4),
+                    confirm_above_usd=self.confirm_above_usd,
+                    principal=dict(self._principal) if self._principal else None,
+                )
+                self.held_store.add(held)
+                hold_entry = self.service.ledger.append(
+                    event_type="ORDER_HELD_FOR_CONFIRMATION",
+                    actor=self._agent_id(),
+                    payload={
                         "hold_id": held.hold_id,
-                        "decision_id": decision.decision_id,
                         "proposal_id": proposal.proposal_id,
                         "attestation_id": decision.attestation.attestation_id,
                         "order_hash": held.order_hash,
                         "order_notional_usd": held.order_notional_usd,
                         "confirm_above_usd": self.confirm_above_usd,
-                        "latency_ms": eval_latency_ms,
-                        "ledger_seq": hold_entry.seq,
-                        "ledger_entry_hash": hold_entry.entry_hash,
-                        "message": (
-                            f"Order notional ${held.order_notional_usd:,.2f} exceeds confirmation threshold "
-                            f"${self.confirm_above_usd:,.2f}. Held locally as {held.hold_id}; confirm out-of-band "
-                            f"with `clearfills proxy --confirm {held.hold_id}`."
-                        ),
+                        "tool_name": tool_name,
+                        "symbol": proposal.symbol,
+                        "side": proposal.side.value,
+                        "quantity": proposal.quantity,
+                        **({"principal": dict(self._principal)} if self._principal else {}),
                     },
-                    is_error=False,
-                ),
-            )
+                )
+                if self.cloud:
+                    return self._handle_cloud_approval_bridge(
+                        req_id=req_id,
+                        request=request,
+                        held=held,
+                        proposal=proposal,
+                        eval_latency_ms=eval_latency_ms,
+                    )
+                return _jsonrpc_result(
+                    req_id,
+                    _tool_result(
+                        {
+                            "clearfills_status": "HELD_FOR_CONFIRMATION",
+                            "approved": True,
+                            "forwarded": False,
+                            "hold_id": held.hold_id,
+                            "decision_id": decision.decision_id,
+                            "proposal_id": proposal.proposal_id,
+                            "attestation_id": decision.attestation.attestation_id,
+                            "order_hash": held.order_hash,
+                            "order_notional_usd": held.order_notional_usd,
+                            "confirm_above_usd": self.confirm_above_usd,
+                            "latency_ms": eval_latency_ms,
+                            "ledger_seq": hold_entry.seq,
+                            "ledger_entry_hash": hold_entry.entry_hash,
+                            "message": (
+                                f"Order notional ${held.order_notional_usd:,.2f} exceeds confirmation threshold "
+                                f"${self.confirm_above_usd:,.2f}. Held locally as {held.hold_id}; confirm out-of-band "
+                                f"with `clearfills proxy --confirm {held.hold_id}`."
+                            ),
+                        },
+                        is_error=False,
+                    ),
+                )
 
         # Single-use Ed25519 attestation consumption before forwarding
         dispatch = self.service.dispatch_check(
@@ -602,74 +1482,77 @@ class MCPProxyEngine:
         return upstream_resp
 
     def confirm_held_order(self, hold_id: str, *, actor: str = "operator") -> dict[str, Any]:
-        """Confirm a held order out-of-band, re-check policy, consume nonce, and forward to upstream."""
-        held = self.held_store.get(hold_id)
-        if held is None:
-            raise KeyError(f"Held order not found: {hold_id}")
-        if held.status != "pending":
-            raise ValueError(f"Held order {hold_id} is already {held.status}")
-
-        if not self._upstream_initialized:
-            self._require_upstream().send_request(
-                {
-                    "jsonrpc": "2.0",
-                    "id": f"__clearfills_init_{uuid4().hex[:8]}",
-                    "method": "initialize",
-                    "params": {
-                        "protocolVersion": "2024-11-05",
-                        "capabilities": {},
-                        "clientInfo": {"name": "clearfills-proxy-confirm", "version": "1.0"},
-                    },
-                },
-                on_notification=self._on_upstream_notification,
-            )
-            self._require_upstream().send_notification({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-            self._upstream_initialized = True
-
-        if self.auto_hydrate:
-            self._hydrate_from_upstream()
-        elif self.allow_unhydrated and self.portfolio_provider.needs_hydration(
-            self.service.now(), self.service.firewall.max_snapshot_age_seconds
-        ):
-            self.portfolio_provider.update_account(
-                PortfolioSnapshot(
-                    account_id="UNHYDRATED-ALLOW-FLAG",
-                    nav_usd=100_000.0,
-                    cash_usd=100_000.0,
-                    timestamp=self.service.now(),
-                )
-            )
-
+        """Confirm a held order out-of-band, atomically claim under flock, re-verify args & policy, and forward."""
+        held = self.held_store.claim_for_confirmation(hold_id, actor=actor)
         proposal = TradeProposal.model_validate(held.proposal)
-        if canonical_order_hash(proposal) != held.order_hash:
-            raise ValueError("Held order hash mismatch (integrity check failed).")
 
-        decision = self.service.propose(
-            proposal=proposal,
-            portfolio=None,
-            force_server_clock=True,
-            principal=held.principal,
-        )
-        if not decision.approved or decision.attestation is None:
-            return {
-                "confirmed": False,
-                "hold_id": hold_id,
-                "reason_codes": decision.reason_codes,
-                "reasons": decision.reasons,
-            }
+        # Re-normalize raw arguments and prove canonical_order_hash matches held.order_hash
+        if self.adapter.classify_tool(held.tool_name) != "order":
+            raise ValueError(f"Held order tool_name {held.tool_name!r} is not a valid order tool.")
+        try:
+            re_proposal = self.adapter.normalize_order(held.tool_name, held.arguments, agent_id=proposal.agent_id)
+        except OrderNormalizationError as exc:
+            raise ValueError(f"Held order raw arguments failed normalization: {exc}") from exc
+        re_bound = re_proposal.model_copy(update={"proposal_id": proposal.proposal_id})
+        if not hmac.compare_digest(canonical_order_hash(re_bound), held.order_hash):
+            raise ValueError("Held order raw arguments do not match bound canonical_order_hash (tampering detected).")
 
-        dispatch = self.service.dispatch_check(
-            attestation=decision.attestation,
-            proposal=proposal,
-            principal=held.principal,
-        )
-        if not dispatch.allowed:
-            return {
-                "confirmed": False,
-                "hold_id": hold_id,
-                "reason_codes": [dispatch.reason],
-                "reasons": [f"dispatch_check rejected: {dispatch.reason}"],
-            }
+        try:
+            if not self._upstream_initialized:
+                self._require_upstream().send_request(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": f"__clearfills_init_{uuid4().hex[:8]}",
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2024-11-05",
+                            "capabilities": {},
+                            "clientInfo": {"name": "clearfills-proxy-confirm", "version": "1.0"},
+                        },
+                    },
+                    on_notification=self._on_upstream_notification,
+                )
+                self._require_upstream().send_notification({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
+                self._upstream_initialized = True
+
+            if self.auto_hydrate:
+                self._hydrate_from_upstream()
+            if self.allow_unhydrated and self.portfolio_provider.needs_hydration(
+                self.service.now(), self.service.firewall.max_snapshot_age_seconds
+            ):
+                self._hydrate_unhydrated_fallback()
+
+            decision = self.service.propose(
+                proposal=proposal,
+                portfolio=None,
+                force_server_clock=True,
+                principal=held.principal,
+            )
+            if not decision.approved or decision.attestation is None:
+                self.held_store.release_claim(hold_id)
+                return {
+                    "confirmed": False,
+                    "hold_id": hold_id,
+                    "reason_codes": decision.reason_codes,
+                    "reasons": decision.reasons,
+                }
+
+            dispatch = self.service.dispatch_check(
+                attestation=decision.attestation,
+                proposal=proposal,
+                principal=held.principal,
+            )
+            if not dispatch.allowed:
+                self.held_store.release_claim(hold_id)
+                return {
+                    "confirmed": False,
+                    "hold_id": hold_id,
+                    "reason_codes": [dispatch.reason],
+                    "reasons": [f"dispatch_check rejected: {dispatch.reason}"],
+                }
+        except Exception:
+            self.held_store.release_claim(hold_id)
+            raise
 
         upstream_resp = self._require_upstream().send_request(
             {
@@ -712,25 +1595,24 @@ class MCPProxyEngine:
             "upstream_response": upstream_resp,
         }
 
-    def reject_held_order(self, hold_id: str, *, actor: str = "operator", reason: str = "Rejected by operator") -> HeldOrder:
-        held = self.held_store.get(hold_id)
-        if held is None:
-            raise KeyError(f"Held order not found: {hold_id}")
-        if held.status != "pending":
-            raise ValueError(f"Held order {hold_id} is already {held.status}")
-        updated = held.model_copy(
-            update={
-                "status": "rejected",
-                "decided_at": self.service.now(),
-                "decided_by": actor,
-                "decision_reason": reason,
-            }
+    def reject_held_order(
+        self,
+        hold_id: str,
+        *,
+        actor: str = "operator",
+        reason: str = "Rejected by operator",
+    ) -> HeldOrder:
+        updated = self.held_store.reject(
+            hold_id,
+            actor=actor,
+            decided_at=self.service.now(),
+            reason=reason,
+            allow_confirming=True,
         )
-        self.held_store.update(updated)
         self.service.ledger.append(
             event_type="HELD_ORDER_REJECTED",
             actor=actor,
-            payload={"hold_id": hold_id, "order_hash": held.order_hash, "reason": reason},
+            payload={"hold_id": hold_id, "order_hash": updated.order_hash, "reason": reason},
         )
         return updated
 
@@ -768,16 +1650,238 @@ class MCPProxyEngine:
             arguments = params.get("arguments") or {}
             if not isinstance(tool_name, str) or not tool_name.strip():
                 return _jsonrpc_error(req_id, -32602, "Invalid params: missing tool name")
+            if not isinstance(arguments, dict):
+                arguments = {}
 
             kind = self.adapter.classify_tool(tool_name)
             if kind == "passthrough":
-                return self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+                resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+                self._cache_market_price_from_response(tool_name, arguments, resp)
+                return resp
             if kind in ("account_read", "positions_read"):
                 return self._handle_read_tool(req_id, request, tool_name, kind)
             if kind == "order":
                 return self._handle_order_tool(req_id, request, tool_name, arguments)
+            if kind == "blocked":
+                code = (
+                    "MULTI_LEG_ORDER_FORBIDDEN"
+                    if tool_name.strip().lower() == "place_multi_leg_option_order"
+                    else "BLOCKED_MUTATION_TOOL"
+                )
+                reason = (
+                    f"Risk-altering tool {tool_name!r} is blocked by ClearFills proxy to prevent uninspected "
+                    "stop-loss removal, order resizing, position dumping, or multi-leg bypass."
+                )
+                if self.observe:
+                    est_usd = self._estimate_exposure_usd(tool_name, arguments)
+                    return self._observe_and_forward(
+                        req_id=req_id,
+                        request=request,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        would_allow=False,
+                        reason_codes=[code],
+                        reasons=[reason],
+                        estimated_exposure_usd=est_usd,
+                        latency_ms=0.0,
+                        mark_dirty=True,
+                    )
+                return _jsonrpc_result(
+                    req_id,
+                    self._veto_unhydrated_or_invalid(
+                        code=code,
+                        reason=reason,
+                        tool_name=tool_name,
+                        symbol=str(arguments.get("symbol") or "UNKNOWN").strip().upper() or "UNKNOWN",
+                    ),
+                )
+            if kind == "unknown":
+                reason = (
+                    f"Unrecognized tool {tool_name!r} is blocked by default-deny policy; "
+                    "pass --allow-passthrough to permit unknown tools."
+                )
+                if self.observe:
+                    est_usd = self._estimate_exposure_usd(tool_name, arguments)
+                    return self._observe_and_forward(
+                        req_id=req_id,
+                        request=request,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        would_allow=False,
+                        reason_codes=["BLOCKED_UNKNOWN_TOOL"],
+                        reasons=[reason],
+                        estimated_exposure_usd=est_usd,
+                        latency_ms=0.0,
+                        mark_dirty=True,
+                    )
+                if self.allow_passthrough:
+                    return self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+                return _jsonrpc_result(
+                    req_id,
+                    self._veto_unhydrated_or_invalid(
+                        code="BLOCKED_UNKNOWN_TOOL",
+                        reason=reason,
+                        tool_name=tool_name,
+                        symbol=str(arguments.get("symbol") or "UNKNOWN").strip().upper() or "UNKNOWN",
+                    ),
+                )
 
         return self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+
+
+def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
+    """Summarize ClearFills proxy audit decisions, simulated `--observe` vetoes, and exposure caught."""
+    base = Path(state_dir)
+    ledger_path = base / "audit_ledger.jsonl"
+    if not ledger_path.exists():
+        return {
+            "state_dir": str(base),
+            "ledger_exists": False,
+            "chain_valid": True,
+            "entry_count": 0,
+            "observe_would_veto_count": 0,
+            "observe_would_veto_exposure_usd": 0.0,
+            "observe_would_allow_count": 0,
+            "observe_would_allow_exposure_usd": 0.0,
+            "enforced_vetoed_count": 0,
+            "enforced_dispatched_count": 0,
+            "held_count": 0,
+            "confirmed_count": 0,
+            "rejected_count": 0,
+            "reason_code_counts": {},
+            "dangerous_orders": [],
+        }
+
+    ledger = AuditLedger(ledger_path)
+    chain_valid, chain_error, entry_count = ledger.verify_chain()
+    entries = ledger.read_entries()
+
+    observe_veto_count = 0
+    observe_veto_exposure = 0.0
+    observe_allow_count = 0
+    observe_allow_exposure = 0.0
+    enforced_veto_count = 0
+    enforced_dispatched_count = 0
+    held_count = 0
+    confirmed_count = 0
+    rejected_count = 0
+    reason_counts: dict[str, int] = {}
+    dangerous_orders: list[dict[str, Any]] = []
+    observed_decision_ids = {
+        (entry.payload or {}).get("decision_id")
+        for entry in entries
+        if entry.event_type in {"OBSERVE_WOULD_VETO", "OBSERVE_WOULD_ALLOW"}
+        and (entry.payload or {}).get("decision_id")
+    }
+
+    for entry in entries:
+        p = entry.payload or {}
+        et = entry.event_type
+        if et == "OBSERVE_WOULD_VETO":
+            observe_veto_count += 1
+            exp = float(p.get("estimated_exposure_usd") or p.get("order_notional_usd") or 0.0)
+            observe_veto_exposure += exp
+            codes = list(p.get("reason_codes") or [])
+            for code in codes:
+                reason_counts[str(code)] = reason_counts.get(str(code), 0) + 1
+            dangerous_orders.append(
+                {
+                    "seq": entry.seq,
+                    "timestamp": entry.timestamp.isoformat(),
+                    "mode": "observe",
+                    "tool_name": p.get("tool_name"),
+                    "symbol": p.get("symbol"),
+                    "side": p.get("side"),
+                    "quantity": p.get("quantity"),
+                    "estimated_exposure_usd": round(exp, 2),
+                    "reason_codes": codes,
+                }
+            )
+        elif et == "OBSERVE_WOULD_ALLOW":
+            observe_allow_count += 1
+            exp = float(p.get("estimated_exposure_usd") or p.get("order_notional_usd") or 0.0)
+            observe_allow_exposure += exp
+        elif et == "PROPOSAL_VETOED":
+            if p.get("decision_id") in observed_decision_ids:
+                continue
+            enforced_veto_count += 1
+            codes = list(p.get("reason_codes") or [])
+            for code in codes:
+                reason_counts[str(code)] = reason_counts.get(str(code), 0) + 1
+        elif et == "UPSTREAM_ORDER_DISPATCHED":
+            enforced_dispatched_count += 1
+        elif et == "ORDER_HELD_FOR_CONFIRMATION":
+            held_count += 1
+        elif et == "HELD_ORDER_CONFIRMED":
+            confirmed_count += 1
+        elif et in {"HELD_ORDER_REJECTED", "CLOUD_APPROVAL_REJECTED", "CLOUD_APPROVAL_TIMEOUT"}:
+            rejected_count += 1
+
+    return {
+        "state_dir": str(base),
+        "ledger_exists": True,
+        "chain_valid": chain_valid,
+        "chain_error": chain_error,
+        "entry_count": entry_count,
+        "observe_would_veto_count": observe_veto_count,
+        "observe_would_veto_exposure_usd": round(observe_veto_exposure, 2),
+        "observe_would_allow_count": observe_allow_count,
+        "observe_would_allow_exposure_usd": round(observe_allow_exposure, 2),
+        "enforced_vetoed_count": enforced_veto_count,
+        "enforced_dispatched_count": enforced_dispatched_count,
+        "held_count": held_count,
+        "confirmed_count": confirmed_count,
+        "rejected_count": rejected_count,
+        "reason_code_counts": reason_counts,
+        "dangerous_orders": dangerous_orders,
+    }
+
+
+def format_proxy_report(report: dict[str, Any]) -> str:
+    """Format a crisp human-readable summary of `build_proxy_report`."""
+    lines: list[str] = []
+    lines.append(f"ClearFills Proxy Audit Report ({report['state_dir']})")
+    lines.append("-" * 76)
+    if not report.get("ledger_exists"):
+        lines.append("  No audit_ledger.jsonl found in state directory yet.")
+        lines.append("-" * 76)
+        return "\n".join(lines)
+
+    chain_status = "VALID" if report.get("chain_valid") else f"INVALID ({report.get('chain_error')})"
+    lines.append(f"  Audit chain:            {chain_status} ({report.get('entry_count', 0)} SHA-256 entries)")
+    lines.append(
+        f"  Shadow mode (--observe): {report.get('observe_would_veto_count', 0)} dangerous orders caught "
+        f"(${report.get('observe_would_veto_exposure_usd', 0.0):,.2f} est. exposure) | "
+        f"{report.get('observe_would_allow_count', 0)} would-allow "
+        f"(${report.get('observe_would_allow_exposure_usd', 0.0):,.2f})"
+    )
+    lines.append(
+        f"  Enforced decisions:     {report.get('enforced_vetoed_count', 0)} vetoed | "
+        f"{report.get('enforced_dispatched_count', 0)} dispatched | "
+        f"{report.get('held_count', 0)} held ({report.get('confirmed_count', 0)} confirmed, "
+        f"{report.get('rejected_count', 0)} rejected)"
+    )
+
+    reason_counts = report.get("reason_code_counts") or {}
+    if reason_counts:
+        lines.append("  Rule triggers:")
+        for code, count in sorted(reason_counts.items(), key=lambda kv: (-kv[1], kv[0])):
+            lines.append(f"    - {code}: {count}")
+
+    dangerous = report.get("dangerous_orders") or []
+    if dangerous:
+        lines.append("  Dangerous orders caught in --observe mode:")
+        for item in dangerous[-20:]:
+            codes = ", ".join(item.get("reason_codes") or [])
+            qty = item.get("quantity")
+            qty_str = f"{qty:g}" if isinstance(qty, (int, float)) else str(qty)
+            lines.append(
+                f"    #{item.get('seq')} [{item.get('timestamp', '')[:19]}] "
+                f"{item.get('tool_name')} {item.get('side')} {qty_str} {item.get('symbol')} "
+                f"(${item.get('estimated_exposure_usd', 0.0):,.2f}) -> {codes}"
+            )
+    lines.append("-" * 76)
+    return "\n".join(lines)
 
 
 def run_stdio_proxy(
@@ -790,15 +1894,42 @@ def run_stdio_proxy(
     disable_confirm: bool = False,
     auto_hydrate: bool = True,
     allow_unhydrated: bool = False,
+    allow_passthrough: bool = False,
+    observe: bool = False,
+    cloud: bool = False,
+    cloud_url: str = DEFAULT_CLOUD_API_URL,
+    cloud_api_key: Optional[str] = None,
+    cloud_timeout_seconds: float = 300.0,
+    cloud_poll_interval_seconds: float = 2.0,
+    trusted_passkey_spki_b64: Optional[list[str]] = None,
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
+    stderr: TextIO = sys.stderr,
 ) -> int:
     """Run the stdio JSON-RPC 2.0 ClearFills MCP policy proxy loop until stdin closes."""
+    if cloud and disable_confirm:
+        raise ValueError("--cloud cannot be combined with --no-confirm.")
+    if cloud and observe:
+        raise ValueError("--cloud cannot be combined with --observe.")
+
     policy_cfg = load_proxy_policy(
         policy_path,
         confirm_above_usd=confirm_above_usd,
         disable_confirm=disable_confirm,
     )
+    effective_confirm = policy_cfg.human_confirm_above_usd
+    if cloud and effective_confirm is None:
+        effective_confirm = 0.0
+
+    combined_spkis = list(
+        dict.fromkeys(
+            [
+                *policy_cfg.operator_passkey_spki_b64,
+                *(trusted_passkey_spki_b64 or []),
+            ]
+        )
+    )
+
     adapter = get_adapter(adapter_name)
     provider = PassivePortfolioProvider()
     state_path = Path(state_dir)
@@ -821,9 +1952,20 @@ def run_stdio_proxy(
         upstream=upstream,
         portfolio_provider=provider,
         held_store=held_store,
-        confirm_above_usd=policy_cfg.human_confirm_above_usd,
+        confirm_above_usd=effective_confirm,
         auto_hydrate=auto_hydrate,
         allow_unhydrated=allow_unhydrated,
+        allow_passthrough=allow_passthrough,
+        observe=observe,
+        cloud=cloud,
+        cloud_url=cloud_url,
+        cloud_api_key=cloud_api_key,
+        cloud_timeout_seconds=cloud_timeout_seconds,
+        cloud_poll_interval_seconds=cloud_poll_interval_seconds,
+        trusted_passkey_spki_b64=combined_spkis,
+        webauthn_rp_id=policy_cfg.webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID,
+        webauthn_origin=policy_cfg.webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN,
+        stderr=stderr,
         on_upstream_notification=forward_notification,
     )
 

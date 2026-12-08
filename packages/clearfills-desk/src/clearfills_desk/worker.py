@@ -23,8 +23,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Optional, TextIO
+from typing import Any, Callable, Iterator, Optional, TextIO
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover (Windows fallback)
+    fcntl = None  # type: ignore[assignment]
 
 from clearfills_firewall import KillSwitch, OrderType, Side, SignedAttestation, TradeProposal
 
@@ -217,7 +223,11 @@ class ApprovalWorker:
         self.worker_id = (worker_id or default_worker_id).strip() or default_worker_id
         self._heartbeat_interval_sec = float(heartbeat_interval_sec)
         self._last_heartbeat_at: Optional[float] = None
-        self._used_passkey_challenges: set[str] = set()
+        try:
+            with self._file_lock(self._spent_challenges_path()):
+                self._used_passkey_challenges: set[str] = self._load_spent_passkey_challenges_locked()
+        except Exception:
+            self._used_passkey_challenges = set()
 
         self._trusted_passkey_spki_b64: list[str] = [
             k.strip() for k in (trusted_passkey_spki_b64 or []) if isinstance(k, str) and k.strip()
@@ -319,6 +329,54 @@ class ApprovalWorker:
         if last is not None and last > 0:
             return last
         return None
+
+    @contextmanager
+    def _file_lock(self, target_path: Path) -> Iterator[None]:
+        if fcntl is None:
+            yield
+            return
+        lock_path = target_path.parent / f".{target_path.name}.lock"
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+", encoding="utf-8") as lock_fh:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+
+    def _spent_challenges_path(self) -> Path:
+        state_dir = Path(self.adapter.runtime.state_dir)
+        fw_dir = state_dir / "firewall"
+        if fw_dir.exists():
+            return fw_dir / "spent_passkey_challenges.json"
+        return state_dir / "spent_passkey_challenges.json"
+
+    def _load_spent_passkey_challenges_locked(self) -> set[str]:
+        path = self._spent_challenges_path()
+        if not path.exists():
+            return set()
+        raw_text = path.read_text(encoding="utf-8").strip()
+        if not raw_text:
+            return set()
+        raw = json.loads(raw_text)
+        if not isinstance(raw, list) or not all(isinstance(x, str) and x for x in raw):
+            raise ValueError("spent_passkey_challenges.json must be a JSON list of challenge strings.")
+        return set(raw)
+
+    def _save_spent_passkey_challenges_locked(self, challenges: set[str]) -> None:
+        path = self._spent_challenges_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(sorted(challenges), indent=2).encode("utf-8") + b"\n"
+        tmp_path = path.parent / f".{path.name}.{os.getpid()}.{time.time_ns()}.tmp"
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, payload)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, path)
+        os.chmod(path, 0o600)
 
     def _sign_counts_path(self) -> Path:
         return Path(self.adapter.runtime.state_dir) / "passkey_sign_counts.json"
@@ -489,7 +547,27 @@ class ApprovalWorker:
 
             if assertion is not None:
                 ch = extract_client_challenge(assertion)
-                if ch and ch in self._used_passkey_challenges:
+                try:
+                    with self._file_lock(self._spent_challenges_path()):
+                        disk_challenges = self._load_spent_passkey_challenges_locked()
+                except Exception as exc:
+                    detail = (
+                        "Operator hardware passkey co-signature verification failed: "
+                        f"Corrupted spent_passkey_challenges.json state (fail-closed): {exc}"
+                    )
+                    self._report_execution(
+                        approval_id,
+                        {"status": "cosign_rejected", "detail": detail},
+                    )
+                    return {
+                        "approval_id": approval_id,
+                        "symbol": symbol,
+                        "status": "cosign_rejected",
+                        "detail": detail,
+                    }
+
+                known_challenges = self._used_passkey_challenges | disk_challenges
+                if ch and ch in known_challenges:
                     detail = (
                         "Operator hardware passkey co-signature verification failed: "
                         "Replayed WebAuthn passkey challenge rejected by local worker."
@@ -507,7 +585,8 @@ class ApprovalWorker:
 
             raw_cred_id = extract_credential_id(assertion) if assertion is not None else ""
             try:
-                sign_counts = self._load_passkey_sign_counts()
+                with self._file_lock(self._sign_counts_path()):
+                    sign_counts = self._load_passkey_sign_counts()
             except Exception as exc:
                 detail = (
                     "Operator hardware passkey co-signature verification failed: "
@@ -553,10 +632,37 @@ class ApprovalWorker:
                     "detail": detail,
                 }
 
+            if used_cosign_challenge is not None and not self.dry_run:
+                with self._file_lock(self._spent_challenges_path()):
+                    disk_challenges = self._load_spent_passkey_challenges_locked()
+                    if used_cosign_challenge in disk_challenges:
+                        detail = (
+                            "Operator hardware passkey co-signature verification failed: "
+                            "Replayed WebAuthn passkey challenge rejected by local worker."
+                        )
+                        self._report_execution(
+                            approval_id,
+                            {"status": "cosign_rejected", "detail": detail},
+                        )
+                        return {
+                            "approval_id": approval_id,
+                            "symbol": symbol,
+                            "status": "cosign_rejected",
+                            "detail": detail,
+                        }
+                    disk_challenges.add(used_cosign_challenge)
+                    self._save_spent_passkey_challenges_locked(disk_challenges)
+                    self._used_passkey_challenges.add(used_cosign_challenge)
+
             if cosign_result.new_sign_count is not None and not self.dry_run:
-                save_key = raw_cred_id or cosign_result.key_fingerprint or "__default__"
-                sign_counts[save_key] = cosign_result.new_sign_count
-                self._save_passkey_sign_counts(sign_counts)
+                with self._file_lock(self._sign_counts_path()):
+                    latest_counts = self._load_passkey_sign_counts()
+                    save_key = raw_cred_id or cosign_result.key_fingerprint or "__default__"
+                    latest_counts[save_key] = max(
+                        latest_counts.get(save_key, 0),
+                        cosign_result.new_sign_count,
+                    )
+                    self._save_passkey_sign_counts(latest_counts)
 
         # 3b. Fetch fresh live quote from IBKR.
         quote = self.adapter.get_quote(symbol)

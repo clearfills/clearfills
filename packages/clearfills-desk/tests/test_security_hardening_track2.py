@@ -888,3 +888,115 @@ def test_webauthn_jcs_canonical_binding_and_multi_key_sign_counts() -> None:
     )
     assert res_yk_rb.verified is False
     assert "sign_count" in res_yk_rb.detail.lower() or "cloned" in res_yk_rb.detail.lower()
+
+
+def test_worker_persists_spent_passkey_challenges_0600_for_sign_count_zero_across_restarts(
+    tmp_path: Path,
+) -> None:
+    priv, spki_b64 = _gen_p256()
+    state_dir = tmp_path / "touchid_zero_count_state"
+    cfg = DeskConfig(
+        desk_id="touchid-replay-desk",
+        desk_name="Touch ID Persistent Replay Guard",
+        execution_mode="paper",
+        ibkr=IBKRConnectionConfig(host="127.0.0.1", port=4002, account_id="DU1234567", allow_live=False),
+        risk=RiskPolicy(sleeves=default_allocation_sleeves()),
+    )
+    ib = _ConfigurableIB(accounts=["DU1234567"])
+    adapter = IBKRExecutionAdapter(DeskRuntime(cfg, state_dir=state_dir), ib_client=ib, env={})
+
+    # Apple Touch ID passkeys emit sign_count=0 on every assertion.
+    rec1 = _sample_record("apr_tid_01")
+    proof_zero = _build_assertion(
+        rec1, priv, nonce="nonce_touchid_zero_01", credential_id="cred_apple_touchid", sign_count=0
+    )
+    rec1["webauthn_proof"] = proof_zero
+
+    # Dry run must NOT consume/persist the challenge
+    worker_dry = ApprovalWorker(
+        adapter=adapter,
+        api_key="cf_test",
+        dry_run=True,
+        cloud_transport=_make_transport([rec1], []),
+        trusted_passkey_spki_b64=[spki_b64],
+        trusted_credential_ids=["cred_apple_touchid"],
+    )
+    out_dry = worker_dry.poll_once()
+    assert out_dry[0]["status"] == "dry_run_ready"
+    spent_path = state_dir / "firewall" / "spent_passkey_challenges.json"
+    assert not spent_path.exists()
+
+    # Real run executes and persists spent challenge atomically (0600) alongside spent_nonces.json
+    reported1: list[dict[str, Any]] = []
+    worker1 = ApprovalWorker(
+        adapter=adapter,
+        api_key="cf_test",
+        cloud_transport=_make_transport([rec1], reported1),
+        trusted_passkey_spki_b64=[spki_b64],
+        trusted_credential_ids=["cred_apple_touchid"],
+    )
+    out1 = worker1.poll_once()
+    assert len(out1) == 1
+    assert out1[0]["status"] == "submitted"
+    assert len(ib.placed) == 1
+
+    assert (state_dir / "firewall" / "spent_nonces.json").exists()
+    assert spent_path.exists()
+    assert (spent_path.stat().st_mode & 0o777) == 0o600
+    saved_challenges = json.loads(spent_path.read_text(encoding="utf-8"))
+    assert proof_zero["challenge"] in saved_challenges
+
+    # Simulate complete worker restart with a brand new ApprovalWorker & DeskRuntime instance
+    adapter_restarted = IBKRExecutionAdapter(DeskRuntime(cfg, state_dir=state_dir), ib_client=ib, env={})
+    rec_replay = _sample_record("apr_tid_02_replay")
+    rec_replay["webauthn_proof"] = dict(proof_zero)
+    reported2: list[dict[str, Any]] = []
+    worker2 = ApprovalWorker(
+        adapter=adapter_restarted,
+        api_key="cf_test",
+        cloud_transport=_make_transport([rec_replay], reported2),
+        trusted_passkey_spki_b64=[spki_b64],
+        trusted_credential_ids=["cred_apple_touchid"],
+    )
+    out2 = worker2.poll_once()
+    assert len(out2) == 1
+    assert out2[0]["status"] == "cosign_rejected"
+    assert "replayed" in out2[0]["detail"].lower()
+    assert reported2[0]["status"] == "cosign_rejected"
+    assert len(ib.placed) == 1
+
+    # Fresh Touch ID tap with new nonce (still sign_count=0) succeeds
+    rec3 = _sample_record("apr_tid_03_fresh")
+    rec3["webauthn_proof"] = _build_assertion(
+        rec3, priv, nonce="nonce_touchid_zero_02", credential_id="cred_apple_touchid", sign_count=0
+    )
+    worker3 = ApprovalWorker(
+        adapter=adapter_restarted,
+        api_key="cf_test",
+        cloud_transport=_make_transport([rec3], []),
+        trusted_passkey_spki_b64=[spki_b64],
+        trusted_credential_ids=["cred_apple_touchid"],
+    )
+    out3 = worker3.poll_once()
+    assert len(out3) == 1
+    assert out3[0]["status"] == "submitted"
+    assert len(ib.placed) == 2
+
+    # Corrupted spent_passkey_challenges.json fails closed
+    spent_path.write_text("{corrupt", encoding="utf-8")
+    rec4 = _sample_record("apr_tid_04_corrupt")
+    rec4["webauthn_proof"] = _build_assertion(
+        rec4, priv, nonce="nonce_touchid_zero_03", credential_id="cred_apple_touchid", sign_count=0
+    )
+    worker4 = ApprovalWorker(
+        adapter=adapter_restarted,
+        api_key="cf_test",
+        cloud_transport=_make_transport([rec4], []),
+        trusted_passkey_spki_b64=[spki_b64],
+        trusted_credential_ids=["cred_apple_touchid"],
+    )
+    out4 = worker4.poll_once()
+    assert len(out4) == 1
+    assert out4[0]["status"] == "cosign_rejected"
+    assert "corrupted" in out4[0]["detail"].lower()
+    assert len(ib.placed) == 2

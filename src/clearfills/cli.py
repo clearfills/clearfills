@@ -1,4 +1,4 @@
-"""Unified CLI for ClearFills (`clearfills init|doctor|mcp|proxy|watch|sync|validate|redteam|benchmark|compile-policy|serve|prove|verify-proof`)."""
+"""Unified CLI for ClearFills (`clearfills init|link-desk|doctor|mcp|proxy|watch|sync|validate|redteam|benchmark|compile-policy|serve|prove|verify-proof`)."""
 
 from __future__ import annotations
 
@@ -1340,18 +1340,254 @@ def _cmd_audit(args: argparse.Namespace) -> int:
     return 1
 
 
+def _mask_secret(secret: str) -> str:
+    cleaned = secret.strip()
+    if len(cleaned) <= 8:
+        return "***"
+    return f"{cleaned[:4]}...{cleaned[-4:]}"
+
+
+def _cmd_link_desk(args: argparse.Namespace) -> int:
+    import yaml
+    from clearfills_desk.ibkr import LIVE_PORTS, PAPER_PORTS, LiveExecutionSafetyError, validate_ibkr_connection
+    from clearfills_desk.runtime import DeskConfig, SplitKeyTicketVerifier
+    from clearfills_desk.telemetry import sanitize_text
+    from clearfills_desk.webauthn_verifier import _parse_pinned_spki_cose_keys, compute_spki_fingerprint
+
+    target_path: Path = args.output or args.config or Path(DEFAULT_CONFIG_FILENAME)
+
+    raw_api_key = args.api_key if args.api_key is not None else os.environ.get("CLEARFILLS_API_KEY")
+    api_key = ""
+    if raw_api_key is not None:
+        api_key = str(raw_api_key).strip()
+        if args.api_key is not None and not api_key:
+            print("Error: --api-key must be non-empty.", file=sys.stderr)
+            return 2
+        if any(ch.isspace() for ch in api_key):
+            print("Error: API key must not contain whitespace.", file=sys.stderr)
+            return 2
+
+    # Collect & cryptographically validate SPKI passkeys before touching disk
+    candidate_spkis: list[str] = []
+    for item in args.passkey_spki or []:
+        for part in str(item).split(","):
+            cleaned = part.strip()
+            if not cleaned:
+                continue
+            maybe_path = Path(cleaned)
+            if not cleaned.startswith("-----BEGIN") and len(cleaned) < 256 and maybe_path.is_file():
+                cleaned = maybe_path.read_text(encoding="utf-8").strip()
+            parsed = _parse_pinned_spki_cose_keys([cleaned])
+            if not parsed:
+                print(
+                    "Error: Invalid --passkey-spki public key (expected base64/base64url DER SPKI or PEM ECDSA P-256/RSA public key).",
+                    file=sys.stderr,
+                )
+                return 2
+            candidate_spkis.append(cleaned)
+
+    # Optional explicit Cloud verification / passkey fetch
+    if args.verify_cloud:
+        if not api_key:
+            print("Error: --verify-cloud requires --api-key or CLEARFILLS_API_KEY.", file=sys.stderr)
+            return 2
+        me_url = f"{args.api_url.rstrip('/')}/api/v1/cloud/me"
+        req = urllib.request.Request(
+            me_url,
+            headers={"Authorization": f"Bearer {api_key}", "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=8.0) as resp:
+                me_body = json.loads(resp.read().decode("utf-8") or "{}")
+            for key_field in ("operator_passkey_spki_b64", "passkey_spkis", "trusted_passkey_spki_b64"):
+                cloud_keys = me_body.get(key_field)
+                if isinstance(cloud_keys, list):
+                    for ck in cloud_keys:
+                        if isinstance(ck, str) and ck.strip() and _parse_pinned_spki_cose_keys([ck.strip()]):
+                            candidate_spkis.append(ck.strip())
+        except Exception as exc:
+            print(f"Error: Cloud verification failed: {sanitize_text(str(exc))}", file=sys.stderr)
+            return 2
+
+    existing_data: dict[str, Any] = {}
+    existed = target_path.exists()
+    if existed:
+        try:
+            loaded = yaml.safe_load(target_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            print(f"Error: Failed parsing existing {target_path}: {exc}", file=sys.stderr)
+            return 2
+        if loaded is not None:
+            if not isinstance(loaded, dict):
+                print(f"Error: {target_path} must be a YAML mapping.", file=sys.stderr)
+                return 2
+            existing_data = dict(loaded)
+
+    prev_mode = str(existing_data.get("execution_mode") or "paper").strip().lower()
+    target_mode = (args.mode or ("live" if prev_mode == "live" else "paper")).lower()
+
+    prev_ibkr = dict(existing_data.get("ibkr") or {}) if isinstance(existing_data.get("ibkr"), dict) else {}
+    target_host = (args.host or str(prev_ibkr.get("host") or "127.0.0.1")).strip()
+
+    if args.port is not None:
+        target_port = int(args.port)
+    elif existed and args.mode is None and prev_ibkr.get("port") is not None:
+        target_port = int(prev_ibkr["port"])
+    elif existed and args.mode == prev_mode and prev_ibkr.get("port") is not None:
+        target_port = int(prev_ibkr["port"])
+    else:
+        target_port = 4001 if target_mode == "live" else 4002
+
+    if not existing_data:
+        seed_port = target_port
+        if target_mode == "paper" and seed_port not in PAPER_PORTS:
+            seed_port = 4002
+        elif target_mode == "live" and seed_port not in LIVE_PORTS:
+            seed_port = 4001
+        existing_data = yaml.safe_load(_render_init_yaml(mode=target_mode, host=target_host, port=seed_port))
+
+    ibkr_section = dict(existing_data.get("ibkr") or {})
+    ibkr_section["host"] = target_host
+    ibkr_section["port"] = target_port
+    ibkr_section["allow_live"] = target_mode == "live"
+    if args.account_id is not None:
+        cleaned_acct = args.account_id.strip()
+        ibkr_section["account_id"] = cleaned_acct or None
+    existing_data["execution_mode"] = target_mode
+    existing_data["ibkr"] = ibkr_section
+
+    if args.mode is not None and str(existing_data.get("desk_id", "")).startswith("clearfills-desk-"):
+        existing_data["desk_id"] = f"clearfills-desk-{target_mode}"
+        existing_data["desk_name"] = f"ClearFills Desk ({'Live' if target_mode == 'live' else 'Paper'})"
+
+    if args.confirm_above_usd is not None:
+        existing_data["human_confirm_above_usd"] = float(args.confirm_above_usd)
+
+    prev_spkis = (
+        []
+        if args.replace_passkeys
+        else [str(x).strip() for x in (existing_data.get("operator_passkey_spki_b64") or []) if isinstance(x, str) and x.strip()]
+    )
+    merged_spkis = list(dict.fromkeys([*prev_spkis, *candidate_spkis]))
+    if merged_spkis:
+        existing_data["operator_passkey_spki_b64"] = merged_spkis
+    elif args.replace_passkeys:
+        existing_data["operator_passkey_spki_b64"] = []
+
+    if args.credential_id:
+        prev_creds = [
+            str(x).strip()
+            for x in (existing_data.get("trusted_credential_ids") or [])
+            if isinstance(x, str) and x.strip()
+        ]
+        new_creds = [c.strip() for c in args.credential_id if c and c.strip()]
+        existing_data["trusted_credential_ids"] = list(dict.fromkeys([*prev_creds, *new_creds]))
+
+    if args.authority_pubkey:
+        auth_val = args.authority_pubkey.strip()
+        auth_path = Path(auth_val)
+        if not auth_val.startswith("-----BEGIN") and auth_path.is_file():
+            auth_val = auth_path.read_text(encoding="utf-8").strip()
+        try:
+            SplitKeyTicketVerifier(auth_val)
+        except Exception as exc:
+            print(f"Error: Invalid --authority-pubkey: {exc}", file=sys.stderr)
+            return 2
+        existing_data["authority_public_key_pem"] = auth_val
+
+    try:
+        cfg = DeskConfig.model_validate(existing_data)
+        validate_ibkr_connection(
+            cfg.ibkr,
+            "live" if target_mode == "live" else "paper",
+            env={"CLEARFILLS_ALLOW_LIVE": "1"} if target_mode == "live" else {},
+        )
+    except (LiveExecutionSafetyError, Exception) as exc:
+        print(f"Error: Fail-closed desk validation failed: {sanitize_text(str(exc))}", file=sys.stderr)
+        return 2
+
+    if target_mode == "live" and not cfg.operator_passkey_spki_b64:
+        print(
+            "Error: LIVE_PASSKEY_PIN_REQUIRED: Live mode requires at least one pinned --passkey-spki public key.",
+            file=sys.stderr,
+        )
+        return 2
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    rendered = yaml.safe_dump(existing_data, sort_keys=False, default_flow_style=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=".clearfills_cfg_", suffix=".tmp", dir=str(target_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(rendered)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, target_path)
+        os.chmod(target_path, 0o600)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+
+    fingerprints = [compute_spki_fingerprint(k)[:16] for k in cfg.operator_passkey_spki_b64]
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "valid": True,
+                    "config_path": str(target_path),
+                    "execution_mode": cfg.execution_mode,
+                    "ibkr_host": cfg.ibkr.host,
+                    "ibkr_port": cfg.ibkr.port,
+                    "allow_live": cfg.ibkr.allow_live,
+                    "account_configured": bool(cfg.ibkr.account_id),
+                    "passkey_count": len(cfg.operator_passkey_spki_b64),
+                    "passkey_fingerprints": fingerprints,
+                    "api_key_configured": bool(api_key),
+                    "api_key_masked": _mask_secret(api_key) if api_key else None,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    action_label = "Updated" if existed else "Wrote"
+    print(f"{action_label} {target_path} ({cfg.execution_mode} mode, IBKR {cfg.ibkr.host}:{cfg.ibkr.port}, mode 0600)")
+    print(f"  Pinned passkeys: {len(cfg.operator_passkey_spki_b64)}" + (f" ({', '.join(fingerprints)})" if fingerprints else ""))
+    if api_key:
+        print(f"  Cloud API key:   {_mask_secret(api_key)} (export CLEARFILLS_API_KEY in shell; never stored in YAML)")
+    print()
+    print("Next steps:")
+    print(f"  1. clearfills doctor --config {target_path}")
+    print(f"  2. clearfills proxy --policy {target_path} --cloud --upstream \"uvx alpaca-mcp-server\"")
+    if target_mode == "live":
+        print("  Note: Live execution also requires CLEARFILLS_ALLOW_LIVE=1 and CLEARFILLS_API_KEY in your shell.")
+    return 0
+
+
 def _cmd_proxy(args: argparse.Namespace) -> int:
     from clearfills.proxy import (
         HeldOrderStore,
         MCPProxyEngine,
         PassivePortfolioProvider,
         SubprocessMCPClient,
+        build_proxy_report,
+        format_proxy_report,
         get_adapter,
         load_proxy_policy,
         run_stdio_proxy,
     )
 
     state_dir: Path = args.state_dir
+
+    if args.report:
+        report = build_proxy_report(state_dir)
+        if args.json:
+            print(json.dumps(report, indent=2, default=str))
+        else:
+            print(format_proxy_report(report))
+        return 0 if report.get("chain_valid", True) else 1
 
     if args.list_held:
         store = HeldOrderStore(state_dir / "held_orders.json")
@@ -1415,6 +1651,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
                 confirm_above_usd=policy_cfg.human_confirm_above_usd,
                 auto_hydrate=not args.no_auto_hydrate,
                 allow_unhydrated=args.allow_unhydrated,
+                allow_passthrough=args.allow_passthrough,
             )
             try:
                 res = engine.confirm_held_order(args.confirm)
@@ -1436,6 +1673,14 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
             disable_confirm=args.no_confirm,
             auto_hydrate=not args.no_auto_hydrate,
             allow_unhydrated=args.allow_unhydrated,
+            allow_passthrough=args.allow_passthrough,
+            observe=args.observe,
+            cloud=args.cloud,
+            cloud_url=args.cloud_url,
+            cloud_api_key=args.api_key,
+            cloud_timeout_seconds=args.cloud_timeout,
+            cloud_poll_interval_seconds=args.cloud_poll_interval,
+            trusted_passkey_spki_b64=args.passkey_spki,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -1461,6 +1706,32 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--port", type=int, default=None, help="IB Gateway/TWS port (default: 4002 paper / 4001 live).")
     p_init.add_argument("--output", type=Path, default=Path(DEFAULT_CONFIG_FILENAME), help="Output YAML path (default: .clearfills.yaml).")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing config file.")
+
+    # link-desk
+    p_link = sub.add_parser(
+        "link-desk",
+        help="Write or update .clearfills.yaml with pinned passkey SPKI keys, execution mode, and IBKR port (fail-closed).",
+    )
+    p_link.add_argument("--config", type=Path, default=None, help="Path to .clearfills.yaml (default: .clearfills.yaml).")
+    p_link.add_argument("--output", type=Path, default=None, help="Alias for --config.")
+    p_link.add_argument("--api-key", default=None, help="ClearFills Cloud API key (validated & masked; never saved in YAML).")
+    p_link.add_argument("--api-url", default=DEFAULT_API_URL, help=f"ClearFills Cloud API URL (default: {DEFAULT_API_URL}).")
+    p_link.add_argument(
+        "--passkey-spki",
+        action="append",
+        default=[],
+        help="WebAuthn SPKI public key (base64/base64url DER or PEM file path). Repeatable.",
+    )
+    p_link.add_argument("--replace-passkeys", action="store_true", help="Replace existing pinned passkeys instead of merging.")
+    p_link.add_argument("--credential-id", action="append", default=[], help="Optional pinned WebAuthn credential ID. Repeatable.")
+    p_link.add_argument("--mode", choices=["paper", "live"], default=None, help="Target execution mode (paper or live).")
+    p_link.add_argument("--port", type=int, default=None, help="IB Gateway/TWS port (4002/7497 paper; 4001/7496 live).")
+    p_link.add_argument("--host", default=None, help="IB Gateway/TWS host (must be loopback unless allow_tailnet_relay).")
+    p_link.add_argument("--account-id", default=None, help="IBKR account ID (DU* for paper; U* required for live).")
+    p_link.add_argument("--authority-pubkey", default=None, help="Optional Ed25519 verify-only authority public key PEM or file.")
+    p_link.add_argument("--confirm-above-usd", type=float, default=None, help="Human confirmation threshold in USD.")
+    p_link.add_argument("--verify-cloud", action="store_true", help="Verify API key and fetch passkey SPKIs from ClearFills Cloud.")
+    p_link.add_argument("--json", action="store_true", help="Output structured JSON summary.")
 
     # doctor
     p_doc = sub.add_parser("doctor", help="Run 6 diagnostic checks on local config, IBKR, Cloud auth, and audit chain.")
@@ -1534,10 +1805,51 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Allow fallback paper snapshot if upstream provides no account read tool (unsafe for live funds).",
     )
+    p_proxy.add_argument(
+        "--allow-passthrough",
+        action="store_true",
+        help="Permit unrecognized non-order upstream tools (explicit risk-altering tools remain blocked).",
+    )
+    p_proxy.add_argument(
+        "--observe",
+        action="store_true",
+        help="Shadow audit mode: evaluate every order and log OBSERVE_WOULD_VETO / OBSERVE_WOULD_ALLOW while forwarding upstream.",
+    )
+    p_proxy.add_argument("--report", action="store_true", help="Print shadow/enforce audit summary from --state-dir and exit.")
+    p_proxy.add_argument(
+        "--cloud",
+        action="store_true",
+        help="Bridge held orders above --confirm-above-usd to ClearFills Cloud Touch ID approval and dispatch upon approval.",
+    )
+    p_proxy.add_argument(
+        "--cloud-url",
+        default=os.environ.get("CLEARFILLS_API_URL") or DEFAULT_API_URL,
+        help=f"ClearFills Cloud API URL for --cloud bridge (default: {DEFAULT_API_URL}).",
+    )
+    p_proxy.add_argument("--api-key", default=None, help="Override CLEARFILLS_API_KEY for --cloud.")
+    p_proxy.add_argument(
+        "--cloud-timeout",
+        type=float,
+        default=300.0,
+        help="Timeout in seconds waiting for --cloud Touch ID approval (default: 300.0).",
+    )
+    p_proxy.add_argument(
+        "--cloud-poll-interval",
+        type=float,
+        default=2.0,
+        help="Poll interval in seconds for --cloud approval status (default: 2.0).",
+    )
+    p_proxy.add_argument(
+        "--passkey-spki",
+        action="append",
+        default=[],
+        help="Optional pinned WebAuthn SPKI public key for local --cloud WebAuthn verification.",
+    )
     p_proxy.add_argument("--list-held", action="store_true", help="List held orders in --state-dir and exit.")
     p_proxy.add_argument("--confirm", default=None, metavar="HOLD_ID", help="Confirm a held order ID and forward to --upstream.")
     p_proxy.add_argument("--reject", default=None, metavar="HOLD_ID", help="Reject a held order ID.")
     p_proxy.add_argument("--reason", default="Rejected by operator", help="Reason when rejecting a held order.")
+    p_proxy.add_argument("--json", action="store_true", help="Output --report as JSON.")
 
     # watch
     p_watch = sub.add_parser("watch", help="Watch ClearFills Cloud for 1-Tap approved orders and execute via IBKR.")
@@ -1655,6 +1967,8 @@ def main(argv: list[str] | None = None) -> int:
         return int(desk_main(extra or ["--help"]))
     if args.command == "init":
         return _cmd_init(args)
+    if args.command == "link-desk":
+        return _cmd_link_desk(args)
     if args.command == "doctor":
         return _cmd_doctor(args)
     if args.command == "rules":

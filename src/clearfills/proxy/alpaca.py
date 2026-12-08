@@ -39,6 +39,20 @@ _ORDER_TOOLS: frozenset[str] = frozenset(
         "submit_order",
     }
 )
+_BLOCKED_MUTATION_TOOLS: frozenset[str] = frozenset(
+    {
+        "replace_order",
+        "replace_order_by_id",
+        "modify_order",
+        "cancel_order",
+        "cancel_order_by_id",
+        "cancel_all_orders",
+        "close_position",
+        "close_all_positions",
+        "exercise_options_position",
+        "place_multi_leg_option_order",
+    }
+)
 _ACCOUNT_TOOL_PRIORITY: tuple[str, ...] = (
     "get_account_info",
     "get_account",
@@ -48,6 +62,36 @@ _POSITIONS_TOOL_PRIORITY: tuple[str, ...] = (
     "get_all_positions",
     "get_positions",
     "list_positions",
+)
+_READ_ONLY_EXACT_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_orders",
+        "get_order",
+        "get_order_by_id",
+        "get_open_position",
+        "get_asset",
+        "get_all_assets",
+        "get_assets",
+        "get_clock",
+        "get_calendar",
+        "get_bars",
+        "get_corporate_announcements",
+        "get_portfolio_history",
+        "get_watchlists",
+        "get_watchlist_by_id",
+        "get_crypto_bars",
+        "get_crypto_quotes",
+        "get_crypto_trades",
+        "get_crypto_snapshot",
+        "get_option_contracts",
+        "get_option_chain",
+        "get_option_snapshot",
+    }
+)
+_READ_ONLY_PREFIXES: tuple[str, ...] = (
+    "get_account",
+    "get_latest_",
+    "get_stock_",
 )
 
 _NUMBER_RE = re.compile(r"[-+]?\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)")
@@ -189,8 +233,16 @@ def _parse_text_account_kv(text: str) -> dict[str, Any]:
         "account_number": re.compile(r"Account\s*(?:ID|Number|#)?\s*[:=]\s*([A-Za-z0-9_-]+)", re.IGNORECASE),
         "equity": re.compile(r"(?<!Last\s)\bEquity\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
         "portfolio_value": re.compile(r"\bPortfolio\s*Value\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
-        "cash": re.compile(r"\bCash\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
-        "buying_power": re.compile(r"\bBuying\s*Power\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
+        "settled_cash": re.compile(r"\bSettled\s*Cash\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
+        "cash": re.compile(r"(?<!Settled\s)\bCash\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
+        "non_marginable_buying_power": re.compile(
+            r"\bNon[- ]?Marginable\s*Buying\s*Power\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)",
+            re.IGNORECASE,
+        ),
+        "buying_power": re.compile(
+            r"(?<!Non[- ]Marginable\s)(?<!Non\sMarginable\s)\bBuying\s*Power\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)",
+            re.IGNORECASE,
+        ),
         "last_equity": re.compile(r"\bLast\s*Equity\b\s*[:=]\s*([-+]?\$?\s*[0-9][0-9,]*(?:\.[0-9]+)?)", re.IGNORECASE),
     }
     for key, pat in patterns.items():
@@ -214,7 +266,11 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
             return "account_read"
         if cleaned in _POSITIONS_TOOL_PRIORITY:
             return "positions_read"
-        return "passthrough"
+        if cleaned in _BLOCKED_MUTATION_TOOLS:
+            return "blocked"
+        if cleaned in _READ_ONLY_EXACT_TOOLS or cleaned.startswith(_READ_ONLY_PREFIXES):
+            return "passthrough"
+        return "unknown"
 
     def preferred_account_tool(self, available_tools: set[str]) -> Optional[str]:
         by_lower = {t.lower(): t for t in available_tools}
@@ -240,15 +296,69 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
         if not isinstance(arguments, dict):
             raise OrderNormalizationError("INVALID_ORDER_PAYLOAD", "Order tool arguments must be a JSON object.")
 
-        legs = arguments.get("legs")
-        first_leg = legs[0] if isinstance(legs, list) and legs and isinstance(legs[0], dict) else {}
+        cleaned_tool = (tool_name or "").strip().lower()
+        if cleaned_tool == "place_multi_leg_option_order":
+            raise OrderNormalizationError(
+                "MULTI_LEG_ORDER_FORBIDDEN",
+                "Multi-leg option orders ('place_multi_leg_option_order') are rejected; only single-leg orders are inspected.",
+            )
 
-        raw_symbol = arguments.get("symbol") or arguments.get("ticker") or first_leg.get("symbol")
+        order_class = str(arguments.get("order_class") or "").strip().lower()
+        if order_class == "mleg":
+            raise OrderNormalizationError(
+                "MULTI_LEG_ORDER_FORBIDDEN",
+                "Multi-leg orders (order_class='mleg') are rejected; only single-leg orders are inspected.",
+            )
+
+        legs = arguments.get("legs")
+        first_leg: dict[str, Any] = {}
+        if legs is not None:
+            if not isinstance(legs, list):
+                raise OrderNormalizationError("INVALID_ORDER_PAYLOAD", "Order tool field 'legs' must be a list.")
+            if len(legs) > 1:
+                raise OrderNormalizationError(
+                    "MULTI_LEG_ORDER_FORBIDDEN",
+                    f"Multi-leg orders with {len(legs)} legs are rejected; ClearFills refuses to inspect only legs[0].",
+                )
+            if len(legs) == 1:
+                if not isinstance(legs[0], dict):
+                    raise OrderNormalizationError("INVALID_ORDER_PAYLOAD", "Order field 'legs[0]' must be a JSON object.")
+                first_leg = legs[0]
+
+        top_symbol = arguments.get("symbol") or arguments.get("ticker")
+        leg_symbol = first_leg.get("symbol")
+        if (
+            isinstance(top_symbol, str)
+            and top_symbol.strip()
+            and isinstance(leg_symbol, str)
+            and leg_symbol.strip()
+            and top_symbol.strip().upper() != leg_symbol.strip().upper()
+        ):
+            raise OrderNormalizationError(
+                "INVALID_ORDER_PAYLOAD",
+                f"Conflicting symbols between top-level {top_symbol!r} and legs[0] {leg_symbol!r}.",
+                symbol=top_symbol.strip().upper(),
+            )
+        raw_symbol = top_symbol or leg_symbol
         if not isinstance(raw_symbol, str) or not raw_symbol.strip():
             raise OrderNormalizationError("MISSING_SYMBOL", "Order tool arguments missing non-empty 'symbol'.")
         symbol = raw_symbol.strip().upper()
 
-        raw_side = arguments.get("side") or first_leg.get("side")
+        top_side = arguments.get("side")
+        leg_side = first_leg.get("side")
+        if (
+            isinstance(top_side, str)
+            and top_side.strip()
+            and isinstance(leg_side, str)
+            and leg_side.strip()
+            and top_side.strip().upper() != leg_side.strip().upper()
+        ):
+            raise OrderNormalizationError(
+                "INVALID_SIDE",
+                f"Conflicting sides between top-level {top_side!r} and legs[0] {leg_side!r}.",
+                symbol=symbol,
+            )
+        raw_side = top_side or leg_side
         if not isinstance(raw_side, str) or not raw_side.strip():
             raise OrderNormalizationError("INVALID_SIDE", "Order tool arguments missing 'side'.", symbol=symbol)
         side_norm = raw_side.strip().upper()
@@ -301,12 +411,23 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                 )
             order_type = type_map[type_norm]
 
+        # Reject fake limit_price on MARKET / STOP orders (prevents notional & confirm_above_usd spoofing)
+        if order_type in (OrderType.MARKET, OrderType.STOP) and limit_price is not None:
+            raise OrderNormalizationError(
+                "MARKET_ORDER_FORBIDDEN",
+                f"{order_type.value} orders cannot carry a limit_price (fake reference price bypass rejected).",
+                symbol=symbol,
+                side=side.value,
+            )
+
         stop_price = _extract_stop_price(arguments, symbol=symbol, side=side.value)
         target_price = _extract_target_price(arguments, symbol=symbol, side=side.value)
 
         raw_qty = arguments.get("quantity")
         if raw_qty is None:
             raw_qty = arguments.get("qty")
+        if raw_qty is None and first_leg:
+            raw_qty = first_leg.get("quantity") if first_leg.get("quantity") is not None else first_leg.get("qty")
         raw_notional = arguments.get("notional")
 
         if raw_qty is not None and raw_qty != "":
@@ -319,6 +440,18 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                     side=side.value,
                     quantity=quantity,
                 )
+            if first_leg and first_leg.get("ratio_qty") is not None:
+                ratio = _parse_finite_float(
+                    first_leg.get("ratio_qty"), field_name="legs[0].ratio_qty", symbol=symbol, side=side.value
+                )
+                if ratio <= 0:
+                    raise OrderNormalizationError(
+                        "INVALID_ORDER_QUANTITY",
+                        f"legs[0].ratio_qty must be > 0 (got {ratio}).",
+                        symbol=symbol,
+                        side=side.value,
+                    )
+                quantity *= ratio
         elif raw_notional is not None and raw_notional != "":
             notional = _parse_finite_float(raw_notional, field_name="notional", symbol=symbol, side=side.value)
             if notional <= 0:
@@ -328,15 +461,15 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                     symbol=symbol,
                     side=side.value,
                 )
-            if limit_price is not None and limit_price > 0:
-                quantity = notional / limit_price
-            elif order_type == OrderType.MARKET:
+            if order_type == OrderType.MARKET:
                 raise OrderNormalizationError(
                     "MARKET_ORDER_FORBIDDEN",
-                    "Market notional order without limit_price is forbidden.",
+                    "Market notional order is forbidden.",
                     symbol=symbol,
                     side=side.value,
                 )
+            if limit_price is not None and limit_price > 0:
+                quantity = notional / limit_price
             else:
                 raise OrderNormalizationError(
                     "MISSING_REFERENCE_PRICE",
@@ -432,8 +565,7 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
             raw_cash = _optional_float(payload.get("non_marginable_buying_power"))
         if raw_cash is None:
             raw_cash = _optional_float(payload.get("cash_usd"))
-        if raw_cash is None:
-            raw_cash = _optional_float(payload.get("buying_power"))
+        # NEVER fall back to `buying_power` (2x-4x margin leverage masks insufficient cash).
         if raw_cash is None:
             return None
         cash_usd = max(0.0, raw_cash)

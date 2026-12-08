@@ -11,7 +11,7 @@ from typing import Any, Literal, Optional
 
 from clearfills_firewall import PortfolioSnapshot, RiskPolicy, TradeProposal
 
-ToolKind = Literal["order", "account_read", "positions_read", "passthrough"]
+ToolKind = Literal["order", "account_read", "positions_read", "passthrough", "blocked", "unknown"]
 
 _JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL | re.IGNORECASE)
 
@@ -89,7 +89,7 @@ class UpstreamMCPAdapter(ABC):
 
     @abstractmethod
     def classify_tool(self, tool_name: str) -> ToolKind:
-        """Classify an upstream MCP tool as order, account_read, positions_read, or passthrough."""
+        """Classify an upstream MCP tool (order, account_read, positions_read, passthrough, blocked, or unknown)."""
 
     @abstractmethod
     def normalize_order(
