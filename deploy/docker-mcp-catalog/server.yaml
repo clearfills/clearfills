@@ -1,0 +1,83 @@
+name: clearfills
+image: mcp/clearfills
+type: server
+longLived: true
+meta:
+  category: finance
+  tags:
+    - trading
+    - risk-firewall
+    - mcp-proxy
+    - ed25519
+    - compliance
+about:
+  title: ClearFills Pre-Trade Risk Firewall
+  description: Deterministic Ed25519 pre-trade risk firewall and MCP proxy for AI trading agents. Enforces limit-only orders, mandatory stop-losses, OCC 100x options sizing, SQLite WAL daily notional caps, Z3 SMT policy proofs, and isolated credential boundaries inside a non-root UID 10001 container.
+  icon: https://clearfills.com/favicon.ico
+source:
+  project: https://github.com/clearfills/clearfills
+  directory: deploy/docker-mcp-catalog
+run:
+  command:
+    - clearfills
+    - proxy
+    - --adapter
+    - "{{clearfills.adapter}}"
+    - --policy
+    - "{{clearfills.policy_path}}"
+    - --state-dir
+    - /var/lib/clearfills/state
+    - --confirm-above-usd
+    - "{{clearfills.confirm_above_usd}}"
+    - --upstream-env
+    - APCA_API_KEY_ID
+    - --upstream-env
+    - APCA_API_SECRET_KEY
+    - --upstream-env
+    - APCA_API_BASE_URL
+    - --upstream
+    - "{{clearfills.upstream_cmd}}"
+config:
+  description: Configure ClearFills MCP Proxy with isolated upstream broker credentials and deterministic risk limits.
+  parameters:
+    type: object
+    properties:
+      adapter:
+        type: string
+        description: Upstream MCP adapter mode (alpaca, auto, or config).
+        default: alpaca
+      policy_path:
+        type: string
+        description: Path inside the container to the RiskPolicy YAML file.
+        default: /etc/clearfills/policy.yaml
+      confirm_above_usd:
+        type: number
+        description: Notional threshold in USD above which compliant orders hold for human confirmation.
+        default: 10000
+      upstream_cmd:
+        type: string
+        description: Upstream broker MCP command executed inside the isolated container.
+        default: "uvx alpaca-mcp-server"
+    required:
+      - adapter
+      - policy_path
+      - upstream_cmd
+  env:
+    - name: CLEARFILLS_STATE_DIR
+      value: /var/lib/clearfills/state
+    - name: CLEARFILLS_POLICY_YAML
+      value: "{{clearfills.policy_path}}"
+    - name: APCA_API_BASE_URL
+      value: https://paper-api.alpaca.markets
+  secrets:
+    - name: clearfills.apca_api_key_id
+      env: APCA_API_KEY_ID
+      example: "PKXXXXXXXXXXXXXXXXXX"
+    - name: clearfills.apca_api_secret_key
+      env: APCA_API_SECRET_KEY
+      example: "your-alpaca-paper-secret-key"
+    - name: clearfills.api_key
+      env: CLEARFILLS_API_KEY
+      example: "cf_sk_optional_for_cloud_touch_id"
+  volumes:
+    - "clearfills_mcp_state:/var/lib/clearfills/state"

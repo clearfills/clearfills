@@ -1,0 +1,71 @@
+# ClearFills Declarative MCP Adapter Spec: Polymarket CLOB MCP
+# Verify offline:
+#   clearfills validate-adapter examples/integrations/openclaw_clearfills_skill/polymarket_mcp.yaml
+# Run proxy:
+#   clearfills proxy --adapter config --adapter-config examples/integrations/openclaw_clearfills_skill/polymarket_mcp.yaml --upstream "<polymarket-mcp-cmd>"
+
+schema: clearfills.adapter/v1
+venue: polymarket
+venue_type: PREDICTION_MARKET
+env_allowlist:
+  - POLYMARKET_PRIVATE_KEY
+  - POLYMARKET_API_KEY
+  - POLYMARKET_API_SECRET
+  - POLYMARKET_API_PASSPHRASE
+  - POLYMARKET_FUNDER_ADDRESS
+
+# Optional integrity pin: populate via `clearfills proxy --inspect "<polymarket-mcp-cmd>"`
+# upstream_schema_sha256: "<64-char sha256 from tools/list>"
+
+tools:
+  place_limit_order:
+    symbol: token_id
+    side: side
+    qty: size
+    limit_price: price
+    order_type: order_type
+    time_in_force: time_in_force
+    side_map:
+      buy: BUY
+      sell: SELL
+    order_type_map:
+      limit: limit
+      market: market
+      gtc: limit
+      fok: market
+
+read_tools:
+  account: get_balance_allowance
+  positions: get_positions
+  order_lookup:
+    tool: get_order
+    order_id_arg: order_id
+  orders: get_open_orders
+  quote: get_midpoint
+  passthrough:
+    - get_markets
+    - get_market
+    - get_orderbook
+    - get_trades
+
+cancel_tools:
+  cancel_order:
+    order_id: order_id
+    lookup_order_id_arg: order_id
+
+blocked_tools:
+  - cancel_all
+  - place_market_order
+  - create_or_post_market_order
+  - withdraw_usdc
+
+account_fields:
+  nav_usd: portfolio_value
+  cash_usd: usdc_balance
+  account_id: address
+
+positions_fields:
+  symbol: token_id
+  qty: size
+  current_price: cur_price
+  avg_entry_price: avg_price

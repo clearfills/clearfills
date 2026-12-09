@@ -1,0 +1,21 @@
+policy_version: "1.0.0"
+max_risk_per_trade_pct: 1.0
+max_open_positions: 8
+max_total_heat_pct: 6.0
+max_daily_loss_pct: 2.0
+require_stop_loss: true
+max_order_notional_usd: 5000.0
+max_daily_cumulative_notional_usd: 25000.0
+max_position_concentration_pct: 20.0
+max_gross_exposure_pct: 100.0
+max_prediction_market_exposure_pct: 15.0
+max_orders_per_minute: 6
+max_marketable_deviation_bps: 250.0
+human_confirm_above_usd: 1500.0
+allow_shorting: false
+allow_market_orders: false
+allow_margin: false
+blocked_symbols:
+  - TQQQ
+  - SQQQ
+  - UVXY

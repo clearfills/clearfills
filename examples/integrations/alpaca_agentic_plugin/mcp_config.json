@@ -1,0 +1,59 @@
+{
+  "mcpServers": {
+    "alpaca-clearfills-observe": {
+      "command": "uvx",
+      "args": [
+        "clearfills",
+        "proxy",
+        "--observe",
+        "--adapter",
+        "alpaca",
+        "--policy",
+        "./clearfills_alpaca_policy.yaml",
+        "--state-dir",
+        "/var/lib/clearfills/alpaca-observe",
+        "--upstream-env",
+        "APCA_API_KEY_ID",
+        "--upstream-env",
+        "APCA_API_SECRET_KEY",
+        "--upstream-env",
+        "APCA_API_BASE_URL",
+        "--upstream",
+        "uvx alpaca-mcp-server"
+      ],
+      "env": {
+        "APCA_API_KEY_ID": "${APCA_API_KEY_ID}",
+        "APCA_API_SECRET_KEY": "${APCA_API_SECRET_KEY}",
+        "APCA_API_BASE_URL": "https://paper-api.alpaca.markets"
+      }
+    },
+    "alpaca-clearfills-enforce": {
+      "command": "uvx",
+      "args": [
+        "clearfills",
+        "proxy",
+        "--adapter",
+        "alpaca",
+        "--policy",
+        "./clearfills_alpaca_policy.yaml",
+        "--state-dir",
+        "/var/lib/clearfills/alpaca-enforce",
+        "--confirm-above-usd",
+        "10000",
+        "--upstream-env",
+        "APCA_API_KEY_ID",
+        "--upstream-env",
+        "APCA_API_SECRET_KEY",
+        "--upstream-env",
+        "APCA_API_BASE_URL",
+        "--upstream",
+        "uvx alpaca-mcp-server"
+      ],
+      "env": {
+        "APCA_API_KEY_ID": "${APCA_API_KEY_ID}",
+        "APCA_API_SECRET_KEY": "${APCA_API_SECRET_KEY}",
+        "APCA_API_BASE_URL": "https://paper-api.alpaca.markets"
+      }
+    }
+  }
+}

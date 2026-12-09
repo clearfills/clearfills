@@ -1,0 +1,75 @@
+# ClearFills Declarative MCP Adapter Spec: Hyperliquid Perpetuals / Spot MCP
+# Verify offline:
+#   clearfills validate-adapter examples/integrations/openclaw_clearfills_skill/hyperliquid_mcp.yaml
+# Run proxy:
+#   clearfills proxy --adapter config --adapter-config examples/integrations/openclaw_clearfills_skill/hyperliquid_mcp.yaml --upstream "<hyperliquid-mcp-cmd>"
+
+schema: clearfills.adapter/v1
+venue: hyperliquid
+venue_type: CRYPTO
+env_allowlist:
+  - HYPERLIQUID_PRIVATE_KEY
+  - HYPERLIQUID_ACCOUNT_ADDRESS
+  - HYPERLIQUID_VAULT_ADDRESS
+  - HYPERLIQUID_TESTNET
+
+# Optional integrity pin: populate via `clearfills proxy --inspect "<hyperliquid-mcp-cmd>"`
+# upstream_schema_sha256: "<64-char sha256 from tools/list>"
+
+tools:
+  place_limit_order:
+    symbol: coin
+    side: is_buy
+    qty: sz
+    limit_price: limit_px
+    stop_price: trigger_px
+    order_type: order_type
+    time_in_force: tif
+    side_map:
+      "true": BUY
+      "false": SELL
+      buy: BUY
+      sell: SELL
+    order_type_map:
+      limit: limit
+      market: market
+      stop: stop
+      stop_limit: stop_limit
+
+read_tools:
+  account: get_clearinghouse_state
+  positions: get_open_positions
+  order_lookup:
+    tool: get_order_status
+    order_id_arg: oid
+  orders: get_open_orders
+  quote: get_l2_book
+  passthrough:
+    - get_all_mids
+    - get_meta
+    - get_user_fills
+
+cancel_tools:
+  cancel_order:
+    order_id: oid
+    lookup_order_id_arg: oid
+
+blocked_tools:
+  - modify_order
+  - batch_modify_orders
+  - cancel_all_orders
+  - market_close_position
+  - usd_transfer
+  - withdraw_from_bridge
+  - update_leverage
+
+account_fields:
+  nav_usd: account_value
+  cash_usd: withdrawable
+  account_id: user
+
+positions_fields:
+  symbol: coin
+  qty: szi
+  current_price: mark_px
+  avg_entry_price: entry_px

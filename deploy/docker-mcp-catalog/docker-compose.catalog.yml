@@ -1,0 +1,60 @@
+# Hardened Docker MCP Proxy stack running `clearfills proxy` as non-root UID 10001.
+# Eliminates same-UID coding-agent key theft: host coding agents communicate over stdio
+# without access to broker secrets, Ed25519 signing keys, SQLite WAL quotas, or killswitch.json.
+#
+# Build:
+#   docker compose -f deploy/docker-mcp-catalog/docker-compose.catalog.yml build
+#
+# Run interactive stdio proxy wrapping an upstream broker MCP server:
+#   docker compose -f deploy/docker-mcp-catalog/docker-compose.catalog.yml run -i --rm clearfills-mcp-proxy
+
+services:
+  clearfills-mcp-proxy:
+    build:
+      context: ../..
+      dockerfile: deploy/docker-mcp-catalog/Dockerfile
+    image: mcp/clearfills:0.9.12
+    user: "10001:10001"
+    read_only: true
+    stdin_open: true
+    tty: false
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    environment:
+      CLEARFILLS_STATE_DIR: /var/lib/clearfills/state
+      CLEARFILLS_POLICY_YAML: /etc/clearfills/policy.yaml
+      UV_CACHE_DIR: /tmp/uv-cache
+      # Broker secrets injected into the UID 10001 container only and forwarded strictly via --upstream-env:
+      APCA_API_KEY_ID: "${APCA_API_KEY_ID:-}"
+      APCA_API_SECRET_KEY: "${APCA_API_SECRET_KEY:-}"
+      APCA_API_BASE_URL: "${APCA_API_BASE_URL:-https://paper-api.alpaca.markets}"
+      CLEARFILLS_API_KEY: "${CLEARFILLS_API_KEY:-}"
+    volumes:
+      # Named volume owned by UID 10001, never bind-mounted into host coding-agent home directories.
+      - clearfills_mcp_state:/var/lib/clearfills/state
+      - ../../examples/integrations/alpaca_agentic_plugin/clearfills_alpaca_policy.yaml:/etc/clearfills/policy.yaml:ro
+    command:
+      - clearfills
+      - proxy
+      - --adapter
+      - alpaca
+      - --policy
+      - /etc/clearfills/policy.yaml
+      - --state-dir
+      - /var/lib/clearfills/state
+      - --upstream-env
+      - APCA_API_KEY_ID
+      - --upstream-env
+      - APCA_API_SECRET_KEY
+      - --upstream-env
+      - APCA_API_BASE_URL
+      - --upstream
+      - "uvx alpaca-mcp-server"
+
+volumes:
+  clearfills_mcp_state:
+    name: clearfills_mcp_state
