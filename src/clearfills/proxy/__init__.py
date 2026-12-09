@@ -51,6 +51,7 @@ from .wrap import (
     parse_wrapped_entry,
     unwrap_mcp_configs,
     wrap_mcp_configs,
+    default_proxy_state_dir,
 )
 
 __all__ = [
@@ -77,6 +78,7 @@ __all__ = [
     "compute_arguments_hash",
     "compute_upstream_schema_sha256",
     "default_mcp_config_candidates",
+    "default_proxy_state_dir",
     "discover_mcp_configs",
     "extract_mcp_payload",
     "format_demo_output",

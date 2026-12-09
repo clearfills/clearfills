@@ -191,6 +191,7 @@ def parse_wrapped_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     policy: Optional[str] = None
     adapter: Optional[str] = None
     adapter_config: Optional[str] = None
+    state_dir: Optional[str] = None
 
     i = 0
     while i < len(proxy_args):
@@ -217,6 +218,11 @@ def parse_wrapped_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
             i += 1
         elif arg.startswith("--adapter-config="):
             adapter_config = arg.split("=", 1)[1]
+        elif arg == "--state-dir" and i + 1 < len(proxy_args):
+            state_dir = proxy_args[i + 1]
+            i += 1
+        elif arg.startswith("--state-dir="):
+            state_dir = arg.split("=", 1)[1]
         i += 1
 
     orig_tokens = shlex.split(upstream_cmd) if upstream_cmd and upstream_cmd.strip() else []
@@ -228,6 +234,7 @@ def parse_wrapped_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         "policy": policy,
         "adapter": adapter,
         "adapter_config": adapter_config,
+        "state_dir": state_dir,
         "proxy_args": proxy_args,
     }
 
@@ -271,12 +278,20 @@ def is_trading_mcp_server(server_name: str, entry: Mapping[str, Any]) -> bool:
     return _TRADE_WORD_RE.search(haystack) is not None
 
 
+def default_proxy_state_dir(server_name: str, *, home: Optional[Path] = None) -> str:
+    """Return a deterministic shared ClearFills proxy state directory for `server_name`."""
+    slug = re.sub(r"[^a-z0-9_-]+", "-", (server_name or "").strip().lower()).strip("-") or "default"
+    base = (home or Path.home()).expanduser()
+    return str(base / ".clearfills" / "proxy-state" / slug)
+
+
 def _build_wrapped_args(
     *,
     upstream_cmd: str,
     observe: bool,
     policy_path: Optional[str] = None,
     adapter_config_path: Optional[str] = None,
+    state_dir_path: Optional[str] = None,
 ) -> list[str]:
     args = ["clearfills", "proxy"]
     if observe:
@@ -285,6 +300,8 @@ def _build_wrapped_args(
         args.extend(["--policy", policy_path])
     if adapter_config_path:
         args.extend(["--adapter", "config", "--adapter-config", adapter_config_path])
+    if state_dir_path:
+        args.extend(["--state-dir", state_dir_path])
     args.extend(["--upstream", upstream_cmd])
     return args
 
@@ -633,6 +650,7 @@ def _wrap_single_entry(
     policy_arg: Optional[str],
     adapter_config_arg: Optional[str] = None,
     explicit_server: bool = False,
+    home: Optional[Path] = None,
 ) -> tuple[WrapServerAction, Optional[tuple[str, Optional[list[str]]]]]:
     """Mutate `entry` in place if wrapping is needed; return action + optional (cmd, args) tuple."""
     wrapped_info = parse_wrapped_entry(entry)
@@ -668,6 +686,7 @@ def _wrap_single_entry(
         target_adapter_config = (
             per_server_adapter_cfg if per_server_adapter_cfg is not None else current_adapter_config
         )
+        target_state_dir = wrapped_info.get("state_dir") or default_proxy_state_dir(server_name, home=home)
 
         if not is_alpaca and not target_adapter_config:
             return (
@@ -686,6 +705,7 @@ def _wrap_single_entry(
             observe=target_observe,
             policy_path=target_policy,
             adapter_config_path=target_adapter_config,
+            state_dir_path=target_state_dir,
         )
         cur_cmd = str(entry.get("command") or "")
         cur_args = list(entry.get("args") or []) if isinstance(entry.get("args"), list) else []
@@ -749,6 +769,7 @@ def _wrap_single_entry(
         observe=observe,
         policy_path=policy_arg,
         adapter_config_path=per_server_adapter_cfg,
+        state_dir_path=default_proxy_state_dir(server_name, home=home),
     )
     entry["command"] = "uvx"
     entry["args"] = new_args
@@ -899,6 +920,7 @@ def wrap_mcp_configs(
                     policy_arg=resolved_policy_arg,
                     adapter_config_arg=resolved_adapter_arg,
                     explicit_server=target_server_norm is not None,
+                    home=home,
                 )
                 file_actions.append(action)
                 if action.action in {"wrapped", "updated"}:
@@ -1084,6 +1106,7 @@ __all__ = [
     "WrapReport",
     "WrapServerAction",
     "default_mcp_config_candidates",
+    "default_proxy_state_dir",
     "discover_mcp_configs",
     "format_wrap_report",
     "is_alpaca_mcp_server",

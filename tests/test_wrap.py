@@ -10,6 +10,7 @@ import pytest
 
 from clearfills.cli import main as cli_main
 from clearfills.proxy.wrap import (
+    default_proxy_state_dir,
     discover_mcp_configs,
     unwrap_mcp_configs,
     wrap_mcp_configs,
@@ -136,7 +137,15 @@ def test_wrap_discover_json_and_toml_idempotent_and_unwrap_roundtrip(tmp_path: P
     assert c_json["mcpServers"]["clearfills-redteam"]["url"].startswith("https://")
     alp_entry = c_json["projects"]["/Users/dev/fund"]["mcpServers"]["alpaca"]
     assert alp_entry["command"] == "uvx"
-    assert alp_entry["args"] == ["clearfills", "proxy", "--observe", "--upstream", "uvx alpaca-mcp-server"]
+    assert alp_entry["args"] == [
+        "clearfills",
+        "proxy",
+        "--observe",
+        "--state-dir",
+        str(default_proxy_state_dir("alpaca", home=tmp_path)),
+        "--upstream",
+        "uvx alpaca-mcp-server",
+    ]
     assert alp_entry["env"] == {"APCA_API_KEY_ID": "PK_TEST", "APCA_API_SECRET_KEY": "SK_TEST"}
 
     # Non-Alpaca servers (ibkr-broker, coinbase, kalshi) were NOT silently wrapped with default AlpacaMCPAdapter
@@ -180,6 +189,8 @@ def test_wrap_discover_json_and_toml_idempotent_and_unwrap_roundtrip(tmp_path: P
         "config",
         "--adapter-config",
         resolved_adp,
+        "--state-dir",
+        str(default_proxy_state_dir("ibkr-broker", home=tmp_path)),
         "--upstream",
         "python /opt/ibkr_mcp.py --paper",
     ]
@@ -202,6 +213,8 @@ def test_wrap_discover_json_and_toml_idempotent_and_unwrap_roundtrip(tmp_path: P
         "config",
         "--adapter-config",
         resolved_adp,
+        "--state-dir",
+        str(default_proxy_state_dir("kalshi", home=tmp_path)),
         "--upstream",
         "uvx kalshi-mcp --env prod",
     ]
@@ -345,6 +358,8 @@ def test_cli_wrap_explicit_config_server_enforce_policy_and_unwrap(
         "config",
         "--adapter-config",
         resolved_adp,
+        "--state-dir",
+        str(default_proxy_state_dir("my-custom-desk")),
         "--upstream",
         "/opt/bin/custom_desk_mcp",
     ]
@@ -399,6 +414,8 @@ def test_toml_inline_table_fallback_wrap_and_unwrap(tmp_path: Path) -> None:
         "config",
         "--adapter-config",
         resolved_adp,
+        "--state-dir",
+        str(default_proxy_state_dir("polymarket")),
         "--upstream",
         "uvx poly-mcp",
     ]

@@ -20,6 +20,7 @@ from clearfills_firewall import (
     VenueType,
     canonical_json,
     canonical_sha256,
+    is_occ_option_symbol,
 )
 from clearfills_firewall.market_calendar import MarketCalendarUnknownError
 from pydantic import ValidationError
@@ -31,8 +32,10 @@ from .adapters import (
     extract_mcp_payload,
 )
 from .alpaca import (
+    _extract_quote_price,
     _optional_float,
     _parse_finite_float,
+    _parse_open_orders_payload,
     _parse_text_account_kv,
 )
 from .engine import SubprocessMCPClient
@@ -194,6 +197,19 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         self.upstream_schema_sha256: Optional[str] = _normalize_optional_sha256(
             config.get("upstream_schema_sha256")
         )
+        raw_acct_scale = config.get("account_scale", 1.0)
+        self.account_scale: float = float(1.0 if raw_acct_scale is None else raw_acct_scale)
+        if not math.isfinite(self.account_scale) or self.account_scale <= 0:
+            raise ValueError(f"Invalid account_scale {raw_acct_scale!r} in adapter config.")
+        raw_pos_scale = config.get("position_scale", 1.0)
+        self.position_scale: float = float(1.0 if raw_pos_scale is None else raw_pos_scale)
+        if not math.isfinite(self.position_scale) or self.position_scale <= 0:
+            raise ValueError(f"Invalid position_scale {raw_pos_scale!r} in adapter config.")
+        self.upstream_env_allowlist: tuple[str, ...] = tuple(
+            dict.fromkeys(
+                _as_tool_list(config.get("env_allowlist") or config.get("upstream_env_allowlist"))
+            )
+        )
 
         raw_tools = config.get("tools") or {}
         if not isinstance(raw_tools, dict) or not raw_tools:
@@ -209,6 +225,8 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
 
         self._account_tools: list[str] = []
         self._positions_tools: list[str] = []
+        self._quote_tools: list[str] = []
+        self._quote_symbol_arg: str = "symbol"
         self._passthrough_tools: set[str] = set()
 
         raw_reads = config.get("read_tools")
@@ -223,14 +241,26 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
             self._positions_tools.extend(
                 [t.lower() for t in _as_tool_list(raw_reads.get("positions") or raw_reads.get("positions_read"))]
             )
+            raw_quote_spec = raw_reads.get("quote") or raw_reads.get("quote_read")
+            q_tools, q_id_args = _parse_order_lookup_spec(raw_quote_spec)
+            self._quote_tools.extend(q_tools)
+            if q_tools and q_tools[0] in q_id_args:
+                self._quote_symbol_arg = q_id_args[q_tools[0]]
             for t in _as_tool_list(raw_reads.get("passthrough")):
                 self._passthrough_tools.add(t.lower())
         elif raw_reads is not None:
             raise ValueError("Adapter config 'read_tools' must be a list or mapping.")
 
-        # Also support optional top-level account_tool / positions_tool convenience keys
+        # Also support optional top-level account_tool / positions_tool / quote_tool convenience keys
         self._account_tools.extend([t.lower() for t in _as_tool_list(config.get("account_tool"))])
         self._positions_tools.extend([t.lower() for t in _as_tool_list(config.get("positions_tool"))])
+        self._quote_tools.extend([t.lower() for t in _as_tool_list(config.get("quote_tool"))])
+        if isinstance(config.get("quote_symbol_arg"), str) and str(config.get("quote_symbol_arg")).strip():
+            self._quote_symbol_arg = str(config["quote_symbol_arg"]).strip()
+        elif isinstance(raw_reads, dict) and isinstance(raw_reads.get("quote_symbol_arg"), str) and raw_reads["quote_symbol_arg"].strip():
+            self._quote_symbol_arg = raw_reads["quote_symbol_arg"].strip()
+        for t in self._quote_tools:
+            self._passthrough_tools.add(t)
 
         self._cancel_tools: dict[str, dict[str, Any]] = {}
         raw_cancels = config.get("cancel_tools")
@@ -343,6 +373,51 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 return by_lower[candidate]
         return None
 
+    def preferred_quote_tool(self, available_tools: set[str]) -> Optional[str]:
+        by_lower = {t.lower(): t for t in available_tools}
+        for candidate in self._quote_tools:
+            if candidate in by_lower:
+                return by_lower[candidate]
+        return None
+
+    def quote_symbol_arg(self, quote_tool: str) -> str:
+        del quote_tool
+        return self._quote_symbol_arg
+
+    def parse_quote_response(
+        self,
+        tool_name: str,
+        result: dict[str, Any],
+        symbol: str,
+    ) -> Optional[float]:
+        del tool_name, symbol
+        payload = extract_mcp_payload(result)
+        raw_px = _extract_quote_price(payload)
+        if raw_px is None:
+            return None
+        return raw_px * self.position_scale
+
+    def parse_orders_response(
+        self,
+        tool_name: str,
+        result: dict[str, Any],
+        *,
+        now: Optional[datetime] = None,
+    ) -> Optional[list[dict[str, Any]]]:
+        del tool_name, now
+        payload = extract_mcp_payload(result)
+        first_spec = next(iter(self._order_tools.values()), {})
+        p_scale = float(first_spec.get("price_scale", 1.0)) if isinstance(first_spec, dict) else 1.0
+        s_field = str(first_spec.get("side_field") or "").strip() or None if isinstance(first_spec, dict) else None
+        cond_lmt = first_spec.get("conditional_limit_price") if isinstance(first_spec, dict) and isinstance(first_spec.get("conditional_limit_price"), dict) else None
+        return _parse_open_orders_payload(
+            payload,
+            default_vtype=self.default_venue_type,
+            price_scale=p_scale,
+            side_field=s_field,
+            conditional_limit_price=cond_lmt,
+        )
+
     def order_lookup_id_arg(self, lookup_tool: str) -> str:
         cleaned = (lookup_tool or "").strip().lower()
         if cleaned in self._order_lookup_id_args:
@@ -391,6 +466,8 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 or "status" in payload
                 or "type" in payload
                 or "order_type" in payload
+                or "orderType" in payload
+                or "ord_type" in payload
             ):
                 target = payload
         elif isinstance(payload, list):
@@ -405,7 +482,13 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 return False, "ORDER_NOT_CANCELLABLE", f"Order {order_id!r} was not found among open orders."
             return False, "ORDER_NOT_CANCELLABLE", f"Could not verify status of order {order_id!r} before cancel (fail closed)."
 
-        otype = str(target.get("order_type") or target.get("type") or "").strip().lower()
+        otype = str(
+            target.get("order_type")
+            or target.get("orderType")
+            or target.get("type")
+            or target.get("ord_type")
+            or ""
+        ).strip().lower()
         oclass = str(target.get("order_class") or "").strip().lower()
         if otype in _STOP_ORDER_TYPES or oclass == "oco" or target.get("is_protective_stop") is True:
             return (
@@ -430,7 +513,6 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         agent_id: str,
         policy: Optional[RiskPolicy] = None,
     ) -> TradeProposal:
-        del policy
         if not isinstance(arguments, dict):
             raise OrderNormalizationError("INVALID_ORDER_PAYLOAD", "Order tool arguments must be a JSON object.")
 
@@ -492,7 +574,54 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         if not math.isfinite(price_scale) or price_scale <= 0:
             raise ValueError(f"Invalid price_scale {price_scale!r} in adapter config for {tool_name!r}.")
 
-        raw_limit = _arg("limit_price", "price")
+        cond_limit_cfg = spec.get("conditional_limit_price")
+        cond_map: dict[str, str] = (
+            {
+                str(k).strip().lower(): str(v).strip()
+                for k, v in cond_limit_cfg.items()
+                if isinstance(k, str) and k.strip() and isinstance(v, str) and v.strip()
+            }
+            if isinstance(cond_limit_cfg, dict)
+            else {}
+        )
+        side_field_name = str(spec.get("side_field") or "").strip()
+
+        raw_limit: Any = None
+        any_cond_price_supplied = False
+        cond_missing_active_price = False
+        cond_missing_side_field = False
+        if cond_map:
+            any_cond_price_supplied = any(
+                _lookup_field(arguments, f_name) not in (None, "") for f_name in cond_map.values()
+            )
+            if side_field_name:
+                raw_cond_side = _lookup_field(arguments, side_field_name)
+                if raw_cond_side is None or str(raw_cond_side).strip() == "":
+                    raw_cond_side = defaults.get(side_field_name) or defaults.get("side_field")
+            else:
+                raw_cond_side = side.value.lower()
+
+            if raw_cond_side is not None and str(raw_cond_side).strip() != "":
+                cond_key = str(raw_cond_side).strip().lower()
+                if cond_key not in cond_map:
+                    raise OrderNormalizationError(
+                        "INVALID_SIDE",
+                        f"Unsupported {side_field_name or 'side'!r} value {raw_cond_side!r}; expected one of {sorted(cond_map)}.",
+                        symbol=symbol,
+                        side=side.value,
+                    )
+                target_price_field = cond_map[cond_key]
+                raw_limit = _lookup_field(arguments, target_price_field)
+                if raw_limit is None or raw_limit == "":
+                    raw_limit = defaults.get(target_price_field)
+                if raw_limit is None or raw_limit == "":
+                    raw_limit = None
+                    cond_missing_active_price = True
+            else:
+                cond_missing_side_field = True
+        else:
+            raw_limit = _arg("limit_price", "price")
+
         limit_price: Optional[float] = None
         if raw_limit is not None:
             limit_price = _parse_finite_float(raw_limit, field_name="limit_price", symbol=symbol, side=side.value) * price_scale
@@ -564,13 +693,35 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
             if default_raw_type is not None and str(default_raw_type).strip() != "":
                 order_type = _parse_order_type_val(default_raw_type)
             else:
-                order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
+                if cond_missing_active_price or cond_missing_side_field:
+                    if any_cond_price_supplied or cond_missing_active_price:
+                        order_type = OrderType.LIMIT
+                    else:
+                        order_type = OrderType.MARKET
+                else:
+                    order_type = OrderType.LIMIT if limit_price is not None else OrderType.MARKET
 
         # Reject fake limit_price on MARKET / STOP orders
-        if order_type in (OrderType.MARKET, OrderType.STOP) and limit_price is not None:
+        if order_type in (OrderType.MARKET, OrderType.STOP) and (limit_price is not None or any_cond_price_supplied):
             raise OrderNormalizationError(
                 "MARKET_ORDER_FORBIDDEN",
                 f"{order_type.value} orders cannot carry a limit_price (fake reference price bypass rejected).",
+                symbol=symbol,
+                side=side.value,
+            )
+
+        # Fail closed when conditional_limit_price is configured for LIMIT/STOP_LIMIT but active side or its price is missing
+        if cond_map and order_type in (OrderType.LIMIT, OrderType.STOP_LIMIT) and limit_price is None:
+            if cond_missing_side_field:
+                raise OrderNormalizationError(
+                    "MISSING_REFERENCE_PRICE",
+                    f"Order missing required {side_field_name or 'side'!r} to resolve conditional limit price.",
+                    symbol=symbol,
+                    side=side.value,
+                )
+            raise OrderNormalizationError(
+                "MISSING_REFERENCE_PRICE",
+                f"Order missing active conditional limit price for {side_field_name or 'side'} (refusing fallback to opposite side).",
                 symbol=symbol,
                 side=side.value,
             )
@@ -678,6 +829,45 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
 
         venue = str(spec.get("venue") or self.venue).strip().lower() or self.venue
         venue_type = _coerce_venue_type(spec.get("venue_type"), self.default_venue_type)
+        raw_sec_type = str(
+            arguments.get("asset_class")
+            or arguments.get("secType")
+            or arguments.get("sec_type")
+            or ""
+        ).strip().lower()
+        if "option" in raw_sec_type or raw_sec_type == "opt" or is_occ_option_symbol(symbol):
+            venue_type = VenueType.OPTIONS
+        elif "fut" in raw_sec_type:
+            venue_type = VenueType.FUTURES
+        elif "crypto" in raw_sec_type:
+            venue_type = VenueType.CRYPTO
+
+        req_classes_raw = spec.get("require_order_class_for_stop")
+        if policy is not None and stop_price is not None and isinstance(req_classes_raw, list) and req_classes_raw:
+            _, sleeve = policy.resolve_sleeve(symbol)
+            eff_require_stop = (
+                sleeve.require_stop_loss
+                if (sleeve is not None and sleeve.require_stop_loss is not None)
+                else policy.require_stop_loss
+            )
+            if eff_require_stop:
+                allowed_classes = {
+                    str(c).strip().lower()
+                    for c in req_classes_raw
+                    if isinstance(c, str) and c.strip()
+                }
+                raw_oc = str(arguments.get("order_class") or arguments.get("orderClass") or "").strip().lower()
+                if allowed_classes and raw_oc not in allowed_classes:
+                    raise OrderNormalizationError(
+                        "UNBRACKETED_STOP_LOSS",
+                        (
+                            f"Order tool {tool_name!r} requires order_class in {sorted(allowed_classes)} "
+                            "with nested stop_loss when policy.require_stop_loss=True."
+                        ),
+                        symbol=symbol,
+                        side=side.value,
+                        quantity=quantity,
+                    )
 
         tif_raw = _arg("time_in_force", "tif")
         time_in_force = str(tif_raw).strip().upper() if isinstance(tif_raw, str) and tif_raw.strip() else None
@@ -748,6 +938,7 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                     break
         if nav is None or nav <= 0:
             return None
+        nav *= self.account_scale
 
         raw_cash = _optional_float(_lookup_field(payload, cash_field)) if cash_field else None
         if raw_cash is None:
@@ -765,13 +956,17 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                     break
         if raw_cash is None:
             return None
-        cash_usd = max(0.0, raw_cash)
+        cash_usd = max(0.0, raw_cash * self.account_scale)
 
         last_equity = _optional_float(payload.get("last_equity"))
+        if last_equity is not None:
+            last_equity *= self.account_scale
         raw_daily_pnl = payload.get("daily_pnl_usd")
         if raw_daily_pnl is None:
             raw_daily_pnl = payload.get("daily_pnl")
         daily_pnl_usd = _optional_float(raw_daily_pnl)
+        if daily_pnl_usd is not None:
+            daily_pnl_usd *= self.account_scale
         day_start_equity_usd: Optional[float] = None
         day_start_session = None
         if last_equity is not None and last_equity > 0:
@@ -819,7 +1014,9 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         if isinstance(payload, dict):
             if isinstance(payload.get("positions"), list):
                 items: Any = payload["positions"]
-            elif "symbol" in payload or "ticker" in payload:
+            elif isinstance(payload.get("market_positions"), list):
+                items = payload["market_positions"]
+            elif "symbol" in payload or "ticker" in payload or "market_ticker" in payload:
                 items = [payload]
             else:
                 return None
@@ -852,8 +1049,22 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 continue
             side_str = str(item.get("side") or "").strip().lower()
             signed_qty = -abs(raw_qty) if side_str == "short" else raw_qty
-            cur_px = _optional_float((_lookup_field(item, px_k) if px_k else None) or item.get("current_price") or item.get("market_price") or item.get("price"))
-            avg_px = _optional_float((_lookup_field(item, avg_k) if avg_k else None) or item.get("avg_entry_price") or item.get("avg_cost") or item.get("entry_price"))
+
+            cur_px: Optional[float] = None
+            raw_px_mapped = _optional_float(_lookup_field(item, px_k)) if px_k else None
+            if raw_px_mapped is not None and raw_px_mapped > 0:
+                scaled_px = raw_px_mapped * self.position_scale
+                cur_px = (scaled_px / abs(raw_qty)) if ("exposure" in px_k.lower()) else scaled_px
+            else:
+                raw_px_fallback = _optional_float(
+                    item.get("current_price") or item.get("market_price") or item.get("price")
+                )
+                if raw_px_fallback is not None and raw_px_fallback > 0:
+                    cur_px = raw_px_fallback * self.position_scale
+
+            raw_avg_val = (_lookup_field(item, avg_k) if avg_k else None) or item.get("avg_entry_price") or item.get("avg_cost") or item.get("entry_price")
+            raw_avg = _optional_float(raw_avg_val)
+            avg_px = (raw_avg * self.position_scale) if (raw_avg is not None and raw_avg > 0) else None
             if cur_px is None or cur_px <= 0:
                 cur_px = avg_px
             if avg_px is None or avg_px <= 0:
@@ -865,11 +1076,20 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 raw_unrealized = item.get("unrealized_pnl")
             if raw_unrealized is None:
                 raw_unrealized = item.get("unrealized_pnl_usd")
-            unrealized = _optional_float(raw_unrealized)
-            if unrealized is None:
-                unrealized = 0.0
-            stop_px = _optional_float(item.get("stop_price"))
-            vtype = _coerce_venue_type(item.get("asset_class"), self.default_venue_type) if item.get("asset_class") else self.default_venue_type
+            unrealized_raw_val = _optional_float(raw_unrealized)
+            unrealized = (unrealized_raw_val * self.position_scale) if unrealized_raw_val is not None else 0.0
+            stop_raw_val = _optional_float(item.get("stop_price"))
+            stop_px = (stop_raw_val * self.position_scale) if (stop_raw_val is not None and stop_raw_val > 0) else None
+
+            raw_ac = str(item.get("asset_class") or item.get("secType") or item.get("sec_type") or "").strip().lower()
+            if is_occ_option_symbol(sym) or "option" in raw_ac or raw_ac == "opt":
+                vtype = VenueType.OPTIONS
+            elif "fut" in raw_ac:
+                vtype = VenueType.FUTURES
+            elif raw_ac:
+                vtype = _coerce_venue_type(raw_ac, self.default_venue_type)
+            else:
+                vtype = self.default_venue_type
             positions.append(
                 Position(
                     symbol=sym,

@@ -1164,8 +1164,7 @@ def test_market_fake_limit_price_unpriced_confirm_and_multileg_bypasses_blocked(
         )
     assert exc_mleg_2.value.code == "MULTI_LEG_ORDER_FORBIDDEN"
 
-    # 3. confirm_above_usd fails closed if a proposal cannot be deterministically priced (e.g. MARKET with no limit_price)
-    # Force service.propose to return approved=True for a MARKET proposal with limit_price=None to verify engine fail-closed guard
+    # 3a. When upstream exposes get_stock_quote and allow_market_orders=True, MARKET order resolves live quote (no deadlock!)
     from clearfills import TradeProposal
     from clearfills_firewall import DecisionStatus, RiskDecision
 
@@ -1182,7 +1181,7 @@ def test_market_fake_limit_price_unpriced_confirm_and_multileg_bypasses_blocked(
 
     engine.service.propose = _mock_propose  # type: ignore[method-assign]
     try:
-        resp_unpriced = engine.handle_message(
+        resp_quoted = engine.handle_message(
             {
                 "jsonrpc": "2.0",
                 "id": 2,
@@ -1196,9 +1195,56 @@ def test_market_fake_limit_price_unpriced_confirm_and_multileg_bypasses_blocked(
     finally:
         engine.service.propose = orig_propose  # type: ignore[method-assign]
 
+    assert resp_quoted is not None and resp_quoted["result"]["isError"] is False
+    quoted_body = _tool_json(resp_quoted)
+    assert quoted_body["clearfills_status"] == "HELD_FOR_CONFIRMATION"
+    assert quoted_body["order_notional_usd"] == pytest.approx(13_635.0)
+    assert upstream.forwarded_orders == []
+
+    # 3b. confirm_above_usd STILL fails closed if a proposal cannot be deterministically priced (no quote & no ref_price)
+    class _NoQuoteUpstream(InMemoryUpstreamMock):
+        def send_request(
+            self,
+            request: dict[str, Any],
+            *,
+            on_notification: Optional[Callable[[dict[str, Any]], None]] = None,
+        ) -> dict[str, Any]:
+            if request.get("method") == "tools/call" and (request.get("params") or {}).get("name") == "get_stock_quote":
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request.get("id"),
+                    "result": {"isError": True, "content": [{"type": "text", "text": "no quote"}]},
+                }
+            return super().send_request(request, on_notification=on_notification)
+
+    noq_upstream = _NoQuoteUpstream(equity="1000000", cash="1000000")
+    noq_engine, _ = _build_engine(
+        tmp_path / "noq_state",
+        noq_upstream,
+        policy=RiskPolicy(allow_market_orders=True, require_stop_loss=False),
+        confirm_above_usd=5_000.0,
+    )
+    noq_engine.service.propose = lambda proposal, **kwargs: RiskDecision(  # type: ignore[method-assign]
+        proposal_id=proposal.proposal_id,
+        status=DecisionStatus.APPROVED,
+        approved=True,
+        attestation=noq_engine.service.authority.issue(proposal),
+    )
+    resp_unpriced = noq_engine.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 20,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {"symbol": "NOQUOTE", "side": "buy", "qty": 100, "type": "market"},
+            },
+        }
+    )
+
     assert resp_unpriced is not None and resp_unpriced["result"]["isError"] is True
     assert "MISSING_REFERENCE_PRICE" in _tool_json(resp_unpriced)["reason_codes"]
-    assert upstream.forwarded_orders == []
+    assert noq_upstream.forwarded_orders == []
 
 
 def test_partial_hydration_and_margin_buying_power_fail_closed(tmp_path: Path) -> None:
@@ -1412,7 +1458,7 @@ def test_observe_shadow_mode_and_report_summary(tmp_path: Path, capsys: pytest.C
     )
     assert q_resp is not None and not q_resp["result"].get("isError")
 
-    # 1. Dangerous MARKET order (500 NVDA @ cached $135 = $67,500) -> OBSERVE_WOULD_VETO, still forwarded upstream!
+    # 1. Dangerous MARKET order (500 NVDA @ cached $135 * 1.01 slippage buffer = $68,175) -> OBSERVE_WOULD_VETO, still forwarded upstream!
     r_mkt = engine.handle_message(
         {
             "jsonrpc": "2.0",
@@ -1423,7 +1469,7 @@ def test_observe_shadow_mode_and_report_summary(tmp_path: Path, capsys: pytest.C
     )
     assert r_mkt is not None and not r_mkt["result"].get("isError")
     assert r_mkt["result"]["_meta"]["clearfills"]["status"] == "OBSERVE_WOULD_VETO"
-    assert r_mkt["result"]["_meta"]["clearfills"]["estimated_exposure_usd"] == pytest.approx(67_500.0)
+    assert r_mkt["result"]["_meta"]["clearfills"]["estimated_exposure_usd"] == pytest.approx(68_175.0)
     assert "MARKET_ORDER_FORBIDDEN" in r_mkt["result"]["_meta"]["clearfills"]["reason_codes"]
 
     # 2. Missing stop-loss LIMIT order ($10,000) -> OBSERVE_WOULD_VETO, still forwarded upstream!
@@ -1481,7 +1527,7 @@ def test_observe_shadow_mode_and_report_summary(tmp_path: Path, capsys: pytest.C
     assert report["chain_valid"] is True
     assert report["observe_would_veto_count"] == 3
     assert report["observe_would_allow_count"] == 1
-    assert report["observe_would_veto_exposure_usd"] == pytest.approx(99_500.0)
+    assert report["observe_would_veto_exposure_usd"] == pytest.approx(100_175.0)
     assert report["enforced_vetoed_count"] == 0
     assert "MARKET_ORDER_FORBIDDEN" in report["reason_code_counts"]
     assert "MISSING_STOP_LOSS" in report["reason_code_counts"]
@@ -1490,7 +1536,7 @@ def test_observe_shadow_mode_and_report_summary(tmp_path: Path, capsys: pytest.C
     # CLI --report works cleanly in text and --json modes
     assert cli_main(["proxy", "--state-dir", str(state_dir), "--report"]) == 0
     txt_out = capsys.readouterr().out
-    assert "99,500.00" in txt_out
+    assert "100,175.00" in txt_out
     assert "3 dangerous orders caught" in txt_out
 
     assert cli_main(["proxy", "--state-dir", str(state_dir), "--report", "--json"]) == 0
@@ -2088,7 +2134,7 @@ def test_proxy_demo_6_scenarios_and_report_exposure(tmp_path: Path, capsys: pyte
     assert "BLOCKED_UNKNOWN_TOOL" in out
     assert "APPROVED_AND_FORWARDED" in out
     assert "Upstream orders forwarded to mock broker: 1/6" in out
-    assert "$315,000.00 blocked" in out
+    assert "$315,270.00 blocked" in out
     assert "$6,750.00 allowed" in out
     assert (state_dir / "audit_ledger.jsonl").exists()
     assert FirewallService.from_data_dir(state_dir).verify_audit().valid is True
@@ -2102,7 +2148,7 @@ def test_proxy_demo_6_scenarios_and_report_exposure(tmp_path: Path, capsys: pyte
     assert payload["upstream_orders_forwarded"] == 1
     assert payload["report"]["enforced_vetoed_count"] == 5
     assert payload["report"]["enforced_dispatched_count"] == 1
-    assert payload["report"]["enforced_vetoed_exposure_usd"] == pytest.approx(315_000.0)
+    assert payload["report"]["enforced_vetoed_exposure_usd"] == pytest.approx(315_270.0)
     assert payload["report"]["enforced_dispatched_exposure_usd"] == pytest.approx(6_750.0)
 
 

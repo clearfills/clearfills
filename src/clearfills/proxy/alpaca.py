@@ -16,6 +16,7 @@ from clearfills_firewall import (
     Side,
     TradeProposal,
     VenueType,
+    is_occ_option_symbol,
 )
 from clearfills_firewall.market_calendar import MarketCalendarUnknownError
 from pydantic import ValidationError
@@ -75,6 +76,11 @@ _POSITIONS_TOOL_PRIORITY: tuple[str, ...] = (
     "get_positions",
     "list_positions",
 )
+_QUOTE_TOOL_PRIORITY: tuple[str, ...] = (
+    "get_stock_quote",
+    "get_latest_quote",
+    "get_latest_trade",
+)
 _READ_ONLY_EXACT_TOOLS: frozenset[str] = frozenset(
     {
         "get_orders",
@@ -107,6 +113,149 @@ _READ_ONLY_PREFIXES: tuple[str, ...] = (
 )
 
 _NUMBER_RE = re.compile(r"[-+]?\$?\s*([0-9][0-9,]*(?:\.[0-9]+)?)")
+_TERMINAL_ORDER_STATUSES: frozenset[str] = frozenset(
+    {"filled", "canceled", "cancelled", "expired", "rejected", "done_for_day", "replaced"}
+)
+_STOP_ORDER_TYPES_SET: frozenset[str] = frozenset(
+    {"stop", "stop_limit", "trailing_stop", "stp", "stp_lmt", "trail", "trail_limit"}
+)
+
+
+def _extract_quote_price(payload: Any) -> Optional[float]:
+    if isinstance(payload, list):
+        payload = payload[0] if payload else None
+    if isinstance(payload, dict) and isinstance(payload.get("quote"), dict):
+        payload = payload["quote"]
+    if not isinstance(payload, dict):
+        return None
+    for key in ("price", "ask", "ask_price", "ap", "last", "last_price", "close", "c", "p", "bid", "bid_price", "bp"):
+        val = _optional_float(payload.get(key))
+        if val is not None and val > 0:
+            return val
+    return None
+
+
+def _parse_open_orders_payload(
+    payload: Any,
+    *,
+    default_vtype: VenueType = VenueType.EQUITY,
+    price_scale: float = 1.0,
+    side_field: Optional[str] = None,
+    conditional_limit_price: Optional[dict[str, str]] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """Parse upstream open-orders JSON payload into normalized open order dicts."""
+    if isinstance(payload, dict):
+        if isinstance(payload.get("orders"), list):
+            items: Any = payload["orders"]
+        elif isinstance(payload.get("open_orders"), list):
+            items = payload["open_orders"]
+        elif any(k in payload for k in ("symbol", "ticker", "market_ticker")):
+            items = [payload]
+        else:
+            return None
+    elif isinstance(payload, list):
+        items = payload
+    elif isinstance(payload, str) and ("no open orders" in payload.lower() or payload.strip() == "[]"):
+        return []
+    else:
+        return None
+
+    cond_map = (
+        {str(k).strip().lower(): str(v).strip() for k, v in conditional_limit_price.items()}
+        if conditional_limit_price
+        else {}
+    )
+
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status in _TERMINAL_ORDER_STATUSES:
+            continue
+        raw_sym = item.get("symbol") or item.get("ticker") or item.get("market_ticker")
+        sym = str(raw_sym or "").strip().upper()
+        if not sym:
+            continue
+
+        # Handle Kalshi where `action` is buy/sell and `side` is yes/no.
+        raw_side_candidate = item.get("action") if side_field == "side" else (item.get("side") or item.get("action"))
+        if not raw_side_candidate:
+            raw_side_candidate = item.get("action") or item.get("side")
+        raw_side = str(raw_side_candidate or "").strip().upper()
+        if raw_side in {"BID", "LONG"}:
+            raw_side = "BUY"
+        elif raw_side in {"ASK", "SHORT"}:
+            raw_side = "SELL"
+        if raw_side not in {"BUY", "SELL"}:
+            continue
+
+        qty = _optional_float(
+            item.get("qty")
+            if item.get("qty") is not None
+            else (
+                item.get("quantity")
+                if item.get("quantity") is not None
+                else (
+                    item.get("totalQuantity")
+                    if item.get("totalQuantity") is not None
+                    else (item.get("count") if item.get("count") is not None else item.get("remaining_count"))
+                )
+            )
+        )
+        filled_qty = _optional_float(item.get("filled_qty") or item.get("filled_quantity") or item.get("filledQuantity") or item.get("fill_count")) or 0.0
+        rem_raw = _optional_float(item.get("remaining_qty") or item.get("remainingQuantity") or item.get("leavesQty") or item.get("remaining_count"))
+        rem_qty = rem_raw if rem_raw is not None else (max(0.0, qty - filled_qty) if qty is not None else None)
+        if rem_qty is None or rem_qty <= 0:
+            continue
+
+        otype = str(item.get("order_type") or item.get("orderType") or item.get("type") or item.get("ord_type") or "").strip().lower()
+        oclass = str(item.get("order_class") or "").strip().lower()
+
+        raw_lmt: Optional[float] = None
+        if cond_map and side_field:
+            cond_side = str(item.get(side_field) or "").strip().lower()
+            if cond_side in cond_map:
+                raw_lmt = _optional_float(item.get(cond_map[cond_side]))
+        if raw_lmt is None:
+            raw_lmt = _optional_float(
+                item.get("limit_price")
+                or item.get("lmtPrice")
+                or item.get("price")
+                or item.get("yes_price")
+                or item.get("no_price")
+            )
+        raw_stp = _optional_float(item.get("stop_price") or item.get("auxPrice") or item.get("stop"))
+        lmt_px = (raw_lmt * price_scale) if raw_lmt is not None and raw_lmt > 0 else None
+        stp_px = (raw_stp * price_scale) if raw_stp is not None and raw_stp > 0 else None
+
+        ac = str(item.get("asset_class") or item.get("secType") or "").strip().lower()
+        if is_occ_option_symbol(sym) or "option" in ac or ac == "opt":
+            vtype = VenueType.OPTIONS
+        elif "crypto" in ac or "/" in sym:
+            vtype = VenueType.CRYPTO
+        elif "fut" in ac:
+            vtype = VenueType.FUTURES
+        else:
+            vtype = default_vtype
+
+        out.append(
+            {
+                "id": str(item.get("id") or item.get("order_id") or item.get("orderId") or ""),
+                "symbol": sym,
+                "side": raw_side,
+                "qty": qty if qty is not None else rem_qty,
+                "remaining_qty": rem_qty,
+                "order_type": otype,
+                "order_class": oclass,
+                "limit_price": lmt_px,
+                "stop_price": stp_px,
+                "status": status,
+                "venue_type": vtype,
+                "is_protective_stop": bool(otype in _STOP_ORDER_TYPES_SET or oclass == "oco" or item.get("is_protective_stop") is True),
+            }
+        )
+    return out
 
 
 def _parse_finite_float(raw: Any, *, field_name: str, symbol: str = "UNKNOWN", side: str = "BUY") -> float:
@@ -278,6 +427,15 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
 
     name = "alpaca"
     venue = "alpaca"
+    upstream_env_allowlist: tuple[str, ...] = (
+        "APCA_API_KEY_ID",
+        "APCA_API_SECRET_KEY",
+        "APCA_API_BASE_URL",
+        "ALPACA_API_KEY",
+        "ALPACA_SECRET_KEY",
+        "ALPACA_PAPER_TRADE",
+        "PAPER",
+    )
 
     def classify_tool(self, tool_name: str) -> ToolKind:
         cleaned = (tool_name or "").strip().lower()
@@ -323,6 +481,34 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                 return by_lower[candidate]
         return None
 
+    def preferred_quote_tool(self, available_tools: set[str]) -> Optional[str]:
+        by_lower = {t.lower(): t for t in available_tools}
+        for candidate in _QUOTE_TOOL_PRIORITY:
+            if candidate in by_lower:
+                return by_lower[candidate]
+        return None
+
+    def parse_quote_response(
+        self,
+        tool_name: str,
+        result: dict[str, Any],
+        symbol: str,
+    ) -> Optional[float]:
+        del tool_name, symbol
+        payload = extract_mcp_payload(result)
+        return _extract_quote_price(payload)
+
+    def parse_orders_response(
+        self,
+        tool_name: str,
+        result: dict[str, Any],
+        *,
+        now: Optional[datetime] = None,
+    ) -> Optional[list[dict[str, Any]]]:
+        del tool_name, now
+        payload = extract_mcp_payload(result)
+        return _parse_open_orders_payload(payload, default_vtype=VenueType.EQUITY, price_scale=1.0)
+
     def inspect_order_for_cancel(
         self,
         order_id: str,
@@ -338,7 +524,16 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                     if isinstance(item, dict) and str(item.get("id") or item.get("order_id") or "") == order_id:
                         target = item
                         break
-            elif "id" in payload or "order_id" in payload or "status" in payload or "type" in payload or "order_type" in payload:
+            elif (
+                "id" in payload
+                or "order_id" in payload
+                or "orderId" in payload
+                or "status" in payload
+                or "type" in payload
+                or "order_type" in payload
+                or "orderType" in payload
+                or "ord_type" in payload
+            ):
                 target = payload
         elif isinstance(payload, list):
             items_seen = True
@@ -352,7 +547,13 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                 return False, "ORDER_NOT_CANCELLABLE", f"Order {order_id!r} was not found among open/cancellable orders."
             return False, "ORDER_NOT_CANCELLABLE", f"Could not verify status of order {order_id!r} before cancellation (fail closed)."
 
-        otype = str(target.get("order_type") or target.get("type") or "").strip().lower()
+        otype = str(
+            target.get("order_type")
+            or target.get("orderType")
+            or target.get("type")
+            or target.get("ord_type")
+            or ""
+        ).strip().lower()
         oclass = str(target.get("order_class") or "").strip().lower()
         if (
             otype in {"stop", "stop_limit", "trailing_stop", "stp", "stp_lmt", "trail", "trail_limit"}
@@ -583,10 +784,18 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
             )
 
         cleaned_tool = tool_name.strip().lower()
-        if cleaned_tool == "place_crypto_order" or "/" in symbol:
+        raw_sec_type = str(
+            arguments.get("asset_class")
+            or arguments.get("secType")
+            or arguments.get("sec_type")
+            or ""
+        ).strip().lower()
+        if cleaned_tool == "place_crypto_order" or "/" in symbol or "crypto" in raw_sec_type:
             venue_type = VenueType.CRYPTO
-        elif cleaned_tool == "place_option_order":
+        elif cleaned_tool == "place_option_order" or "option" in raw_sec_type or is_occ_option_symbol(symbol):
             venue_type = VenueType.OPTIONS
+        elif "fut" in raw_sec_type:
+            venue_type = VenueType.FUTURES
         else:
             venue_type = VenueType.EQUITY
 
@@ -600,7 +809,7 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
             if eff_require_stop and stop_price is not None:
                 stop_loss_obj = arguments.get("stop_loss")
                 has_nested_bracket_stop = (
-                    order_class == "bracket"
+                    order_class in {"bracket", "oto"}
                     and isinstance(stop_loss_obj, dict)
                     and stop_loss_obj.get("stop_price") is not None
                     and stop_loss_obj.get("stop_price") != ""
@@ -609,7 +818,7 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                     raise OrderNormalizationError(
                         "UNBRACKETED_STOP_LOSS",
                         (
-                            "When policy.require_stop_loss is True, Alpaca requires order_class='bracket' "
+                            "When policy.require_stop_loss is True, Alpaca requires order_class in {'bracket', 'oto'} "
                             "with nested stop_loss={'stop_price': ...}; bare or unbracketed stop_price args "
                             "are ignored by Alpaca and rejected by ClearFills."
                         ),
@@ -772,11 +981,13 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
             if cur_px is None or avg_px is None or cur_px <= 0 or avg_px <= 0:
                 continue
             unrealized = _optional_float(item.get("unrealized_pl") or item.get("unrealized_pnl_usd")) or 0.0
-            asset_class = str(item.get("asset_class") or "").strip().lower()
+            asset_class = str(item.get("asset_class") or item.get("secType") or "").strip().lower()
             if "crypto" in asset_class or "/" in sym:
                 vtype = VenueType.CRYPTO
-            elif "option" in asset_class:
+            elif "option" in asset_class or is_occ_option_symbol(sym):
                 vtype = VenueType.OPTIONS
+            elif "fut" in asset_class:
+                vtype = VenueType.FUTURES
             else:
                 vtype = VenueType.EQUITY
             stop_px = _optional_float(item.get("stop_price"))

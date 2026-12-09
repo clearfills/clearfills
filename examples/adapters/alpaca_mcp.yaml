@@ -9,6 +9,13 @@
 schema: clearfills.adapter/v1
 venue: alpaca
 venue_type: EQUITY
+env_allowlist:
+  - APCA_API_KEY_ID
+  - APCA_API_SECRET_KEY
+  - APCA_API_BASE_URL
+  - ALPACA_API_KEY
+  - ALPACA_SECRET_KEY
+  - ALPACA_PAPER_TRADE
 
 # Optional integrity pin: populate via `clearfills proxy --inspect "uvx alpaca-mcp-server"`
 # upstream_schema_sha256: "<64-char sha256 from tools/list>"
@@ -24,6 +31,9 @@ tools:
     order_type: order_type
     time_in_force: time_in_force
     outside_rth: extended_hours
+    require_order_class_for_stop:
+      - bracket
+      - oto
     side_map:
       buy: BUY
       sell: SELL

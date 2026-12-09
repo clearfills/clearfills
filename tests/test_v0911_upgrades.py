@@ -228,8 +228,18 @@ def test_verified_2026_broker_adapters_pass_five_of_five() -> None:
         assert res["valid"] is True, f"{path.name}: {res}"
         assert res["schema_valid"] is True, path.name
         assert res["errors"] == [], path.name
-        assert res["adversarial_checks_passed"] == 5, path.name
-        assert res["adversarial_checks_total"] == 5, path.name
+        assert res["adversarial_checks_passed"] == res["adversarial_checks_total"], path.name
+        assert res["adversarial_checks_total"] >= 5, path.name
+        by_id = {c["id"]: c for c in res["checks"]}
+        if path.name == "kalshi_mcp.yaml":
+            assert by_id["ADAPTER-COND-NO"]["passed"] is True
+        if path.name == "alpaca_mcp.yaml":
+            assert by_id["ADAPTER-BRACKET"]["passed"] is True
+            assert by_id["ADAPTER-OCC"]["passed"] is True
+            assert by_id["ADAPTER-CANCEL-STP"]["passed"] is True
+        if path.name == "ibkr_hosted_mcp.yaml":
+            assert by_id["ADAPTER-OCC"]["passed"] is True
+            assert by_id["ADAPTER-CANCEL-STP"]["passed"] is True
 
 
 def test_prove_honest_proof_mode_and_smt_cli(
@@ -261,27 +271,32 @@ def test_prove_honest_proof_mode_and_smt_cli(
     assert res_no_z3["smt"]["available"] is False
     assert any("z3-solver is not installed" in w for w in res_no_z3["warnings"])
 
-    # 3. With z3 installed and --smt, reports z3_smt_formal_proof + exact proof_scope + all 5 theorems
+    # 3. With z3 installed and --smt, reports z3_smt_formal_proof + exact proof_scope + all 6 theorems
+    from clearfills_firewall.smt_prover import SMT_PROOF_SCOPE
+
     monkeypatch.undo()
     pytest.importorskip("z3")
     assert cli_main(["prove", str(policy_path), "--baseline", str(base_path), "--smt", "--json"]) == 0
     smt_out = json.loads(capsys.readouterr().out)
     assert smt_out["valid"] is True
     assert smt_out["proof_mode"] == "z3_smt_formal_proof"
-    assert (
-        smt_out["proof_scope"]
-        == "Formal Z3 SMT proof covers declarative RiskPolicy bounds and clearfills.rule/v1 AST constraints; "
-        "imperative runtime/broker checks are verified by unit and property tests."
-    )
-    assert smt_out["smt"]["theorems_passed"] == smt_out["smt"]["theorems_total"] == 5
-    assert [t["id"] for t in smt_out["smt"]["theorems"]] == ["SMT-01", "SMT-02", "SMT-03", "SMT-04", "SMT-05"]
+    assert smt_out["proof_scope"] == SMT_PROOF_SCOPE
+    assert smt_out["smt"]["theorems_passed"] == smt_out["smt"]["theorems_total"] == 6
+    assert [t["id"] for t in smt_out["smt"]["theorems"]] == [
+        "SMT-01",
+        "SMT-02",
+        "SMT-03",
+        "SMT-04",
+        "SMT-05",
+        "SMT-06",
+    ]
 
     # Human-readable --smt output prints scope & theorems cleanly
     assert cli_main(["prove", str(policy_path), "--baseline", str(base_path), "--smt"]) == 0
     txt = capsys.readouterr().out
     assert "z3_smt_formal_proof" in txt
     assert "SMT-01" in txt
-    assert "SMT-05" in txt
+    assert "SMT-06" in txt
 
     # --smt without policy_path returns usage error 2
     assert cli_main(["prove", "--smt"]) == 2

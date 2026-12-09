@@ -1691,6 +1691,7 @@ def _cmd_link_desk(args: argparse.Namespace) -> int:
 
 def _cmd_proxy(args: argparse.Namespace) -> int:
     from clearfills.proxy import (
+        DEFAULT_CLOUD_API_URL,
         HeldOrderStore,
         MCPProxyEngine,
         PassivePortfolioProvider,
@@ -1811,7 +1812,10 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
                 portfolio_provider=provider,
             )
             store = HeldOrderStore(state_dir / "held_orders.json")
-            upstream = SubprocessMCPClient(args.upstream)
+            confirm_env_allowlist = list(getattr(adapter, "upstream_env_allowlist", ()) or ())
+            if args.upstream_env:
+                confirm_env_allowlist.extend(args.upstream_env)
+            upstream = SubprocessMCPClient(args.upstream, env_allowlist=confirm_env_allowlist)
             engine = MCPProxyEngine(
                 service=service,
                 adapter=adapter,
@@ -1837,6 +1841,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         from clearfills_desk.webauthn_verifier import _parse_pinned_spki_cose_keys
 
         resolved_spkis = _parse_cli_passkey_spkis(args.passkey_spki, _parse_pinned_spki_cose_keys)
+        resolved_cloud_url = args.cloud_url or os.environ.get("CLEARFILLS_API_URL") or DEFAULT_CLOUD_API_URL
         return run_stdio_proxy(
             upstream_cmd=args.upstream,
             policy_path=args.policy,
@@ -1850,12 +1855,15 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
             allow_passthrough=args.allow_passthrough,
             observe=args.observe,
             cloud=args.cloud,
-            cloud_url=args.cloud_url,
+            cloud_url=resolved_cloud_url,
             cloud_api_key=args.api_key,
             cloud_timeout_seconds=args.cloud_timeout,
             cloud_poll_interval_seconds=args.cloud_poll_interval,
             trusted_passkey_spki_b64=resolved_spkis,
             allow_unpinned_cloud=args.allow_unpinned_cloud,
+            async_holds=args.async_holds,
+            wait_for_approval_seconds=args.wait_for_approval_seconds,
+            upstream_env_allowlist=args.upstream_env,
         )
     except (FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -2271,8 +2279,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_proxy.add_argument(
         "--cloud-url",
-        default=os.environ.get("CLEARFILLS_API_URL") or DEFAULT_API_URL,
-        help=f"ClearFills Cloud API URL for --cloud bridge (default: {DEFAULT_API_URL}).",
+        default=None,
+        help="ClearFills Cloud API URL for --cloud bridge (default: https://api.clearfills.com).",
     )
     p_proxy.add_argument("--api-key", default=None, help="Override CLEARFILLS_API_KEY for --cloud.")
     p_proxy.add_argument(
@@ -2286,6 +2294,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=2.0,
         help="Poll interval in seconds for --cloud approval status (default: 2.0).",
+    )
+    p_proxy.add_argument(
+        "--async-holds",
+        action="store_true",
+        help="Return HELD_FOR_CONFIRMATION immediately with hold_id/approval_url instead of blocking on approval.",
+    )
+    p_proxy.add_argument(
+        "--wait-for-approval-seconds",
+        type=float,
+        default=None,
+        help="Wait window in seconds for --cloud approval before timing out (0 enables non-blocking --async-holds).",
+    )
+    p_proxy.add_argument(
+        "--upstream-env",
+        action="append",
+        default=[],
+        metavar="VAR",
+        help="Extra environment variable name allowed through to the upstream broker subprocess (repeatable).",
     )
     p_proxy.add_argument(
         "--passkey-spki",

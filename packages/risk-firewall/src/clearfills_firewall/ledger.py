@@ -277,22 +277,35 @@ class AuditLedger:
     ) -> tuple[bool, Optional[str], int]:
         """Verify entire SHA-256 hash chain from genesis to tip, signatures, and checkpoints.
 
+        When `public_key_pem` is omitted and `authority_ed25519.pub` exists alongside the
+        ledger file, that public key is loaded and Ed25519 signature verification is
+        enforced on every entry.
+
         Fails closed on:
         - Modified entry content / hash mismatch
         - Broken `prev_hash` link or sequence gap
-        - Invalid or missing Ed25519 signature (when `public_key_pem` is supplied)
+        - Invalid or missing Ed25519 signature (when `public_key_pem` is supplied or auto-discovered)
         - Tail truncation (`entry_count < expected_min_seq`)
         - Checkpoint hash mismatch (`expected_checkpoint_hash`)
 
         Returns `(valid, error_message, verified_entry_count)`.
         """
-        require_signatures = public_key_pem is not None
+        pub_path = self._path.parent / "authority_ed25519.pub"
+        discovered_pub: Optional[bytes] = None
+        if public_key_pem is None and pub_path.exists():
+            try:
+                discovered_pub = pub_path.read_bytes()
+            except OSError as exc:
+                return False, f"Failed to read verification public key at {pub_path}: {exc}", 0
+
+        require_signatures = public_key_pem is not None or discovered_pub is not None
         try:
-            verify_pub: Optional[Ed25519PublicKey] = (
-                _load_optional_public_key(public_key_pem)
-                if public_key_pem is not None
-                else self._public_key
-            )
+            if public_key_pem is not None:
+                verify_pub: Optional[Ed25519PublicKey] = _load_optional_public_key(public_key_pem)
+            elif discovered_pub is not None:
+                verify_pub = _load_optional_public_key(discovered_pub)
+            else:
+                verify_pub = self._public_key
         except (ValueError, TypeError) as exc:
             return False, f"Invalid verification public key: {exc}", 0
 

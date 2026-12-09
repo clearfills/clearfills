@@ -37,6 +37,7 @@ from .ledger import AuditLedger, GENESIS_HASH
 from .market_calendar import ExchangeCalendar, MarketCalendarUnknownError, get_calendar
 from .mcp_server import handle_jsonrpc_request, run_stdio_server
 from .models import (
+    FUTURES_MULTIPLIERS,
     AuditEntry,
     DecisionStatus,
     ExecutionReceipt,
@@ -49,6 +50,9 @@ from .models import (
     SignedAttestation,
     TradeProposal,
     VenueType,
+    contract_multiplier_for,
+    futures_multiplier_for,
+    is_occ_option_symbol,
 )
 from .policy import (
     RiskFirewall,
@@ -87,12 +91,16 @@ from .rule_ast import (
 )
 from .server import FirewallService, create_app
 from .smt_prover import (
+    PolicyVerdictFormulas,
     SMT_PROOF_SCOPE,
     SMTProofReport,
     SMTTheoremResult,
+    encode_policy_verdict,
+    evaluate_policy_z3_ground,
     is_z3_available,
     prove_policy_smt,
 )
+from .state_store import FirewallQuotaState, SQLiteFirewallStateStore
 
 __all__ = [
     "ALLOWED_RULE_FIELDS",
@@ -115,6 +123,8 @@ __all__ = [
     "ExchangeCalendar",
     "ExecutionReceipt",
     "ExtractedRule",
+    "FUTURES_MULTIPLIERS",
+    "FirewallQuotaState",
     "FirewallService",
     "GENESIS_HASH",
     "GuardViolation",
@@ -126,6 +136,7 @@ __all__ = [
     "MarketCalendarUnknownError",
     "MonitorHeartbeat",
     "OrderType",
+    "PolicyVerdictFormulas",
     "PortfolioProvider",
     "PredicateNode",
     "RISK_POLICY_DIRECTIONS",
@@ -140,6 +151,7 @@ __all__ = [
     "SMTProofReport",
     "SMTTheoremResult",
     "SMT_PROOF_SCOPE",
+    "SQLiteFirewallStateStore",
     "SUITE_TITLE",
     "SelfTestCheck",
     "Side",
@@ -157,16 +169,21 @@ __all__ = [
     "canonical_sha256",
     "compile_natural_language_policy",
     "compute_envelope_signature_hash",
+    "contract_multiplier_for",
     "create_app",
     "default_allocation_sleeves",
+    "encode_policy_verdict",
     "evaluate_declarative_rule",
+    "evaluate_policy_z3_ground",
     "evaluate_proposal",
     "evaluate_rule_ast",
     "from_ai_hedge_fund_signal",
     "from_tradingagents_decision",
+    "futures_multiplier_for",
     "get_calendar",
     "handle_jsonrpc_request",
     "heartbeat_block_reason",
+    "is_occ_option_symbol",
     "is_z3_available",
     "list_risk_profiles",
     "loosened_fields",

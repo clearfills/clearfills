@@ -7,6 +7,14 @@
 schema: clearfills.adapter/v1
 venue: kalshi
 venue_type: PREDICTION_MARKET
+# Kalshi API returns account balances, portfolio values, and position exposures in integer cents
+account_scale: 0.01
+position_scale: 0.01
+env_allowlist:
+  - KALSHI_API_KEY_ID
+  - KALSHI_PRIVATE_KEY_PATH
+  - KALSHI_KEY
+  - KALSHI_ENV
 
 # Optional integrity pin: populate via `clearfills proxy --inspect "<cmd>"`
 # upstream_schema_sha256: "<64-char sha256 from tools/list>"
@@ -15,8 +23,11 @@ tools:
   create_order:
     symbol: ticker
     side: action
+    side_field: side
     qty: count
-    limit_price: yes_price
+    conditional_limit_price:
+      "yes": yes_price
+      "no": no_price
     order_type: type
     # Kalshi contract prices are integer cents (1..99) -> scale 0.01 converts to USD ($0.01..$0.99)
     price_scale: 0.01

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+import re
 import threading
 from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
@@ -13,7 +15,10 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 _ET = ZoneInfo("America/New_York")
+_CANADIAN_EXCHANGE_SUFFIXES: tuple[str, ...] = (".TO", ".TSX", ".V", ".NE", ".CN")
+_HHMM_RE = re.compile(r"^(\d{1,2}):(\d{2})$")
 
+from .attestation import canonical_order_hash
 from .heartbeat import (
     MAX_HEARTBEAT_AGE_CAP_SECONDS,
     HeartbeatUnavailable,
@@ -31,10 +36,12 @@ from .models import (
     Side,
     TradeProposal,
     VenueType,
+    resolve_reference_price,
     utc_now,
 )
 from .providers import PortfolioProvider
 from .rule_ast import ClearFillsRule, evaluate_rule_ast
+from .state_store import FirewallQuotaState, SQLiteFirewallStateStore
 
 
 class SleevePolicy(BaseModel):
@@ -47,12 +54,12 @@ class SleevePolicy(BaseModel):
 
     symbols: list[str] = Field(default_factory=list)
     require_stop_loss: Optional[bool] = None
-    max_order_notional_usd: Optional[float] = Field(default=None, gt=0.0)
-    max_risk_per_trade_pct: Optional[float] = Field(default=None, gt=0.0, le=100.0)
-    max_total_heat_pct: Optional[float] = Field(default=None, gt=0.0, le=100.0)
-    max_gross_exposure_pct: Optional[float] = Field(default=None, gt=0.0, le=500.0)
-    max_position_concentration_pct: Optional[float] = Field(default=None, gt=0.0, le=100.0)
-    max_daily_cumulative_notional_usd: Optional[float] = Field(default=None, gt=0.0)
+    max_order_notional_usd: Optional[float] = Field(default=None, gt=0.0, allow_inf_nan=False)
+    max_risk_per_trade_pct: Optional[float] = Field(default=None, gt=0.0, le=100.0, allow_inf_nan=False)
+    max_total_heat_pct: Optional[float] = Field(default=None, gt=0.0, le=100.0, allow_inf_nan=False)
+    max_gross_exposure_pct: Optional[float] = Field(default=None, gt=0.0, le=500.0, allow_inf_nan=False)
+    max_position_concentration_pct: Optional[float] = Field(default=None, gt=0.0, le=100.0, allow_inf_nan=False)
+    max_daily_cumulative_notional_usd: Optional[float] = Field(default=None, gt=0.0, allow_inf_nan=False)
     exempt_session_entry_cap: bool = Field(default=False)
     exempt_last_session_of_week: bool = Field(default=False)
     exempt_session_cutoff: bool = Field(default=False)
@@ -93,24 +100,34 @@ class RiskPolicy(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     policy_version: str = Field(default="1.0.0")
-    max_risk_per_trade_pct: float = Field(default=1.0, gt=0.0, le=100.0)
+    max_risk_per_trade_pct: float = Field(default=1.0, gt=0.0, le=100.0, allow_inf_nan=False)
     max_open_positions: int = Field(default=10, ge=1)
-    max_total_heat_pct: float = Field(default=8.0, gt=0.0, le=100.0)
-    max_daily_loss_pct: float = Field(default=2.0, gt=0.0, le=100.0)
+    max_total_heat_pct: float = Field(default=8.0, gt=0.0, le=100.0, allow_inf_nan=False)
+    max_daily_loss_pct: float = Field(default=2.0, gt=0.0, le=100.0, allow_inf_nan=False)
     require_stop_loss: bool = Field(default=True)
-    max_order_notional_usd: float = Field(default=50_000.0, gt=0.0)
+    max_order_notional_usd: float = Field(default=50_000.0, gt=0.0, allow_inf_nan=False)
+    max_marketable_deviation_bps: float = Field(
+        default=500.0,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Max permitted basis-point deviation when a LIMIT order crosses a live reference price "
+            "(SELL below ref_price or BUY above ref_price)."
+        ),
+    )
     human_confirm_above_usd: Optional[float] = Field(
         default=None,
         ge=0.0,
+        allow_inf_nan=False,
         description=(
             "Optional notional threshold (USD) at or above which compliant orders require out-of-band "
             "human / Touch ID confirmation in clearfills proxy (None = disabled)."
         ),
     )
-    max_position_concentration_pct: float = Field(default=20.0, gt=0.0, le=100.0)
-    max_daily_cumulative_notional_usd: float = Field(default=200_000.0, gt=0.0)
+    max_position_concentration_pct: float = Field(default=20.0, gt=0.0, le=100.0, allow_inf_nan=False)
+    max_daily_cumulative_notional_usd: float = Field(default=200_000.0, gt=0.0, allow_inf_nan=False)
     max_orders_per_minute: int = Field(default=10, ge=1)
-    max_snapshot_age_seconds: float = Field(default=30.0, gt=0.0)
+    max_snapshot_age_seconds: float = Field(default=30.0, gt=0.0, allow_inf_nan=False)
     allowed_venues: list[str] = Field(
         default_factory=lambda: ["ibkr", "alpaca", "polymarket", "kalshi", "paper"]
     )
@@ -122,9 +139,9 @@ class RiskPolicy(BaseModel):
     allow_shorting: bool = Field(default=False)
     allow_market_orders: bool = Field(default=False)
     allow_margin: bool = Field(default=False)
-    max_prediction_market_exposure_pct: float = Field(default=15.0, ge=0.0, le=100.0)
-    fractional_kelly_multiplier: float = Field(default=0.25, gt=0.0, le=1.0)
-    max_kelly_confidence: float = Field(default=0.75, gt=0.0, le=1.0)
+    max_prediction_market_exposure_pct: float = Field(default=15.0, ge=0.0, le=100.0, allow_inf_nan=False)
+    fractional_kelly_multiplier: float = Field(default=0.25, gt=0.0, le=1.0, allow_inf_nan=False)
+    max_kelly_confidence: float = Field(default=0.75, gt=0.0, le=1.0, allow_inf_nan=False)
     enforce_kelly_sizing: bool = Field(default=True)
     enforce_trusted_kelly: bool = Field(default=True)
     max_entries_per_session: Optional[int] = Field(default=None, ge=1)
@@ -172,16 +189,17 @@ class RiskPolicy(BaseModel):
         ),
     )
     max_monitor_heartbeat_age_seconds: float = Field(
-        default=180.0, gt=0.0, le=MAX_HEARTBEAT_AGE_CAP_SECONDS
+        default=180.0, gt=0.0, le=MAX_HEARTBEAT_AGE_CAP_SECONDS, allow_inf_nan=False
     )
     monitor_heartbeat_path: Optional[str] = Field(
         default=None,
         description="Heartbeat JSON file read by RiskFirewall/FirewallService when no heartbeat source is injected.",
     )
-    max_gross_exposure_pct: Optional[float] = Field(default=None, gt=0.0, le=500.0)
+    max_gross_exposure_pct: Optional[float] = Field(default=None, gt=0.0, le=500.0, allow_inf_nan=False)
     # --- Opt-in desk entry rules (all off by default; they never block risk-reducing orders) ---
     min_signal_score: Optional[float] = Field(
         default=None,
+        allow_inf_nan=False,
         description="New entries need TradeProposal.signal_score >= this (SIGNAL_SCORE_MISSING / SIGNAL_SCORE_BELOW_MIN).",
     )
     max_sector_positions: Optional[int] = Field(
@@ -193,6 +211,7 @@ class RiskPolicy(BaseModel):
         default=None,
         gt=0.0,
         le=1.0,
+        allow_inf_nan=False,
         description=(
             "Open positions with correlation > this to the new symbol (or unknown correlation) count as ONE bet with it: "
             "their open risk plus the new trade's risk must fit max_risk_per_trade_pct (CORRELATED_RISK_EXCEEDED)."
@@ -202,6 +221,7 @@ class RiskPolicy(BaseModel):
         default=None,
         gt=0.0,
         le=100.0,
+        allow_inf_nan=False,
         description="Block new entries while NAV is this far or more below PortfolioSnapshot.equity_peak_usd.",
     )
     max_consecutive_losses: Optional[int] = Field(
@@ -233,12 +253,14 @@ class RiskPolicy(BaseModel):
         default=None,
         gt=0.0,
         le=500.0,
+        allow_inf_nan=False,
         description="Cap on |long - short| market value after the order, as % of NAV (MAX_NET_EXPOSURE_EXCEEDED).",
     )
     unstopped_position_heat_pct: float = Field(
         default=10.0,
         gt=0.0,
         le=100.0,
+        allow_inf_nan=False,
         description="Heat counted for an open equity position without a stop, as % of its market value.",
     )
     kelly_win_rate_source: Literal["proposal_confidence", "measured"] = Field(
@@ -265,6 +287,8 @@ class RiskPolicy(BaseModel):
             "VFV",
             "XIU",
             "DLR",
+            "XUS",
+            "ZSP",
         ]
     )
     recent_loss_sale_symbols: list[str] = Field(default_factory=list)
@@ -279,6 +303,22 @@ class RiskPolicy(BaseModel):
     @classmethod
     def _normalize_calendar(cls, v: Any) -> Any:
         return v.strip().upper() if isinstance(v, str) else v
+
+    @field_validator("no_entries_after_et")
+    @classmethod
+    def _validate_no_entries_after_et(cls, v: Optional[str]) -> Optional[str]:
+        if v is None:
+            return None
+        if not isinstance(v, str):
+            raise ValueError("no_entries_after_et must be an 'HH:MM' string")
+        cleaned = v.strip()
+        m = _HHMM_RE.match(cleaned)
+        if not m:
+            raise ValueError(f"no_entries_after_et must match HH:MM (got {v!r})")
+        hh, mm = int(m.group(1)), int(m.group(2))
+        if not (0 <= hh <= 23 and 0 <= mm <= 59):
+            raise ValueError(f"no_entries_after_et hour/minute out of range (got {v!r})")
+        return f"{hh:02d}:{mm:02d}"
 
     def exchange_calendar(self) -> ExchangeCalendar:
         """Calendar used by session rules (built-in schedule plus `extra_market_holidays`)."""
@@ -330,7 +370,7 @@ def _compute_effective_portfolio_heat_pct(
     for pos in portfolio.open_positions:
         if pos.quantity == 0:
             continue
-        pos_mult = 100.0 if pos.venue_type == VenueType.OPTIONS else 1.0
+        pos_mult = pos.contract_multiplier
         if pos.stop_price is not None:
             total_risk_usd += abs(pos.current_price - pos.stop_price) * abs(pos.quantity) * pos_mult
         elif pos.venue_type == VenueType.PREDICTION_MARKET or pos.venue in {"polymarket", "kalshi"}:
@@ -345,7 +385,7 @@ def _compute_effective_portfolio_heat_pct(
 
 def _position_risk_usd(pos: Any, policy: "RiskPolicy") -> float:
     """Open risk of one position, counted the same way as portfolio heat."""
-    pos_mult = 100.0 if pos.venue_type == VenueType.OPTIONS else 1.0
+    pos_mult = pos.contract_multiplier
     if pos.stop_price is not None:
         return abs(pos.current_price - pos.stop_price) * abs(pos.quantity) * pos_mult
     if pos.venue_type == VenueType.PREDICTION_MARKET or pos.venue in {"polymarket", "kalshi"}:
@@ -524,7 +564,7 @@ def evaluate_proposal(
     # 3a. Cross-border US PFIC hard veto (IRS Form 8621)
     if policy.is_us_tax_person and proposal.side == Side.BUY:
         pfic_symbols = {s.strip().upper() for s in policy.pfic_symbols}
-        if prop_sym in pfic_symbols or prop_sym.endswith(".TO"):
+        if prop_sym in pfic_symbols or prop_sym.endswith(_CANADIAN_EXCHANGE_SUFFIXES):
             add_veto(
                 "PFIC_FORBIDDEN_FOR_US_PERSON",
                 f"Symbol '{proposal.symbol}' is a non-US pooled fund/ETF and triggers punitive IRS Form 8621 PFIC taxation for US tax persons outside qualified retirement accounts",
@@ -598,11 +638,12 @@ def evaluate_proposal(
 
     # 4. Shorting check
     held_qty = portfolio.held_quantity(proposal.symbol)
-    is_reducing_position = proposal.side == Side.SELL and held_qty >= proposal.quantity
-    # The opt-in desk entry rules (6d, 8b', 11b, measured Kelly) also exempt a BUY that only covers a short.
-    # The older rules keep `is_reducing_position` unchanged so default-policy verdicts don't move.
-    reduces_exposure = is_reducing_position or (
-        proposal.side == Side.BUY and held_qty < 0 and proposal.quantity <= -held_qty
+    is_reducing_long = proposal.side == Side.SELL and held_qty > 0 and proposal.quantity <= held_qty
+    is_covering_short = proposal.side == Side.BUY and held_qty < 0 and proposal.quantity <= -held_qty
+    reduces_exposure = is_reducing_long or is_covering_short
+    is_flipping = (
+        (proposal.side == Side.SELL and held_qty > 0 and proposal.quantity > held_qty)
+        or (proposal.side == Side.BUY and held_qty < 0 and proposal.quantity > -held_qty)
     )
     if proposal.side == Side.SELL and not eff_allow_shorting and held_qty < proposal.quantity:
         add_veto(
@@ -610,7 +651,7 @@ def evaluate_proposal(
             f"SELL quantity {proposal.quantity} exceeds held long quantity {held_qty} and allow_shorting=False",
         )
 
-    # 5. Daily loss circuit breaker (worst of reported daily P&L and drawdown vs previous-session equity)
+    # 5. Daily loss circuit breaker (worst of reported daily P&L and drawdown vs previous-session equity; exits allowed)
     effective_daily_loss_pct = max(portfolio.daily_loss_pct, portfolio.day_start_loss_pct)
     if portfolio.day_start_equity_usd is not None:
         metrics["day_start_equity_usd"] = portfolio.day_start_equity_usd
@@ -619,14 +660,14 @@ def evaluate_proposal(
         )
         metrics["day_start_loss_pct"] = round(portfolio.day_start_loss_pct, 4)
     metrics["effective_daily_loss_pct"] = round(effective_daily_loss_pct, 4)
-    if effective_daily_loss_pct >= policy.max_daily_loss_pct:
+    if effective_daily_loss_pct >= policy.max_daily_loss_pct and not reduces_exposure:
         add_veto(
             "DAILY_LOSS_LIMIT_BREACHED",
             f"Daily loss {effective_daily_loss_pct:.2f}% >= max_daily_loss_pct {policy.max_daily_loss_pct:.2f}%",
         )
 
     # 5a. Day-start equity requirement: the daily-loss check needs a known baseline (fail closed for new exposure)
-    if policy.require_day_start_equity and not is_reducing_position:
+    if policy.require_day_start_equity and not reduces_exposure:
         dse_today = proposal.created_at.astimezone(_ET).date()
         try:
             expected_prev = policy.exchange_calendar().previous_session(dse_today)
@@ -663,7 +704,7 @@ def evaluate_proposal(
         )
 
     # 6b. Session entry caps & calendar/time-of-day cutoffs (never block closing/reducing orders)
-    if not is_reducing_position:
+    if not reduces_exposure:
         if (
             not exempt_entry_cap
             and policy.max_entries_per_session is not None
@@ -723,19 +764,28 @@ def evaluate_proposal(
                             f"{close_t.strftime('%H:%M')} ET {cal.name} close on {today_et.isoformat()})",
                         )
 
-        if not exempt_cutoff and policy.no_entries_after_et:
-            try:
-                cutoff_h, cutoff_m = (int(x) for x in policy.no_entries_after_et.strip().split(":", 1))
-                if (eval_et.hour, eval_et.minute) >= (cutoff_h, cutoff_m):
+        if not exempt_cutoff and policy.no_entries_after_et is not None:
+            m_cutoff = _HHMM_RE.match(str(policy.no_entries_after_et).strip())
+            if not m_cutoff:
+                add_veto(
+                    "INVALID_POLICY_CONFIG",
+                    f"Invalid no_entries_after_et format {policy.no_entries_after_et!r} (fail closed)",
+                )
+            else:
+                cutoff_h, cutoff_m = int(m_cutoff.group(1)), int(m_cutoff.group(2))
+                if not (0 <= cutoff_h <= 23 and 0 <= cutoff_m <= 59):
+                    add_veto(
+                        "INVALID_POLICY_CONFIG",
+                        f"Invalid no_entries_after_et hour/minute {policy.no_entries_after_et!r} (fail closed)",
+                    )
+                elif (eval_et.hour, eval_et.minute) >= (cutoff_h, cutoff_m):
                     add_veto(
                         "SESSION_CUTOFF_EXCEEDED",
                         f"Order time {eval_et.strftime('%H:%M')} ET is at or after no_entries_after_et ({policy.no_entries_after_et} ET)",
                     )
-            except ValueError:
-                pass
 
     # 6c. Out-of-process monitor heartbeat (broker connection / kill monitor); new exposure only
-    if policy.require_monitor_heartbeat and not is_reducing_position:
+    if policy.require_monitor_heartbeat and not reduces_exposure:
         hb_now = now or proposal.created_at
         if hb_now.tzinfo is None:
             hb_now = hb_now.replace(tzinfo=timezone.utc)
@@ -841,19 +891,72 @@ def evaluate_proposal(
                     )
 
     # 7. Reference / entry price required for deterministic sizing
+    ref_price = resolve_reference_price(proposal, portfolio)
+    is_market_order = proposal.order_type == OrderType.MARKET
     entry_price: Optional[float] = proposal.limit_price
-    if entry_price is None or entry_price <= 0:
+    sizing_price: Optional[float] = None
+    if is_market_order:
+        if ref_price is not None and ref_price > 0:
+            entry_price = entry_price if (entry_price is not None and entry_price > 0) else ref_price
+            sizing_price = max(entry_price, ref_price * 1.01)
+            metrics["reference_price_usd"] = ref_price
+        elif entry_price is not None and entry_price > 0:
+            sizing_price = entry_price
+    else:
+        if entry_price is not None and entry_price > 0:
+            if ref_price is not None and ref_price > 0:
+                metrics["reference_price_usd"] = ref_price
+                dev_ratio = policy.max_marketable_deviation_bps / 10_000.0
+                if proposal.side == Side.SELL and entry_price < ref_price * (1.0 - dev_ratio) - 1e-12:
+                    add_veto(
+                        "MARKETABLE_LIMIT_PRICE_DEVIATION",
+                        (
+                            f"SELL limit_price ${entry_price:,.4f} is below reference_price ${ref_price:,.4f} "
+                            f"by more than max_marketable_deviation_bps ({policy.max_marketable_deviation_bps:g} bps)"
+                        ),
+                    )
+                elif proposal.side == Side.BUY and entry_price > ref_price * (1.0 + dev_ratio) + 1e-12:
+                    add_veto(
+                        "MARKETABLE_LIMIT_PRICE_DEVIATION",
+                        (
+                            f"BUY limit_price ${entry_price:,.4f} exceeds reference_price ${ref_price:,.4f} "
+                            f"by more than max_marketable_deviation_bps ({policy.max_marketable_deviation_bps:g} bps)"
+                        ),
+                    )
+                sizing_price = max(entry_price, ref_price)
+            else:
+                sizing_price = entry_price
+
+    if sizing_price is None or sizing_price <= 0 or entry_price is None or entry_price <= 0:
         add_veto(
             "MISSING_REFERENCE_PRICE",
-            "Proposal must specify a positive limit_price for deterministic notional and risk sizing",
+            "Proposal must specify a positive limit_price (or live reference price for approved MARKET orders) for deterministic notional and risk sizing",
         )
     else:
-        contract_multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
-        order_notional_usd = proposal.quantity * entry_price * contract_multiplier
+        contract_multiplier = proposal.contract_multiplier
+        order_notional_usd = proposal.quantity * sizing_price * contract_multiplier
         metrics["entry_price"] = entry_price
+        if sizing_price != entry_price:
+            metrics["sizing_price"] = round(sizing_price, 6)
         if contract_multiplier != 1.0:
             metrics["contract_multiplier"] = contract_multiplier
         metrics["order_notional_usd"] = round(order_notional_usd, 4)
+
+        existing_symbol_notional = portfolio.held_notional_usd(proposal.symbol)
+        pending_buy_usd = portfolio.pending_buy_usd()
+        pending_sym_notional = portfolio.pending_notional_for(proposal.symbol)
+        pending_gross_usd = portfolio.pending_gross_usd()
+        if is_flipping:
+            post_flip_qty = proposal.quantity - abs(held_qty)
+            post_symbol_notional = post_flip_qty * sizing_price * contract_multiplier
+            projected_gross_usd = (
+                max(0.0, portfolio.gross_exposure_usd - existing_symbol_notional)
+                + post_symbol_notional
+                + pending_gross_usd
+            )
+        else:
+            post_symbol_notional = existing_symbol_notional + order_notional_usd
+            projected_gross_usd = portfolio.gross_exposure_usd + order_notional_usd + pending_gross_usd
 
         # 8. Max order notional cap
         if order_notional_usd > eff_max_notional:
@@ -862,19 +965,23 @@ def evaluate_proposal(
                 f"Order notional ${order_notional_usd:,.2f} exceeds max_order_notional_usd ${eff_max_notional:,.2f} (sleeve={sleeve_name})",
             )
 
-        # 8a. Cash / buying-power check (unless margin explicitly permitted or reducing long exposure)
-        if proposal.side == Side.BUY and not is_reducing_position and not eff_allow_margin:
-            if order_notional_usd > portfolio.cash_usd + 1e-6:
+        # 8a. Cash / buying-power check (unless margin explicitly permitted or risk-reducing)
+        if proposal.side == Side.BUY and not reduces_exposure and not eff_allow_margin:
+            effective_cash_usd = max(0.0, portfolio.cash_usd - pending_buy_usd)
+            if pending_buy_usd > 0:
+                metrics["pending_buy_notional_usd"] = round(pending_buy_usd, 4)
+                metrics["effective_available_cash_usd"] = round(effective_cash_usd, 4)
+            if order_notional_usd > effective_cash_usd + 1e-6:
                 add_veto(
                     "INSUFFICIENT_CASH",
-                    f"BUY order notional ${order_notional_usd:,.2f} exceeds available cash_usd ${portfolio.cash_usd:,.2f} (allow_margin=False)",
+                    f"BUY order notional ${order_notional_usd:,.2f} exceeds available cash_usd ${effective_cash_usd:,.2f} (allow_margin=False)",
                 )
 
         # 8b. Max gross exposure cap (for new/expanding positions)
-        if eff_max_gross_pct is not None and not is_reducing_position:
-            projected_gross_pct = ((portfolio.gross_exposure_usd + order_notional_usd) / portfolio.nav_usd) * 100.0
+        if eff_max_gross_pct is not None and not reduces_exposure:
+            projected_gross_pct = (projected_gross_usd / portfolio.nav_usd) * 100.0
             metrics["projected_gross_exposure_pct"] = round(projected_gross_pct, 4)
-            if projected_gross_pct > eff_max_gross_pct:
+            if projected_gross_pct > eff_max_gross_pct + 1e-9:
                 add_veto(
                     "MAX_GROSS_EXPOSURE_EXCEEDED",
                     f"Projected gross exposure {projected_gross_pct:.2f}% exceeds max_gross_exposure_pct {eff_max_gross_pct:.2f}% (sleeve={sleeve_name})",
@@ -883,7 +990,7 @@ def evaluate_proposal(
         # 8b'. Opt-in net exposure cap (|long - short| after the order)
         if policy.max_net_exposure_pct is not None and not reduces_exposure:
             signed_mv = sum(
-                pos.quantity * pos.current_price * (100.0 if pos.venue_type == VenueType.OPTIONS else 1.0)
+                pos.quantity * pos.current_price * pos.contract_multiplier
                 for pos in portfolio.open_positions
             )
             signed_mv += order_notional_usd if proposal.side == Side.BUY else -order_notional_usd
@@ -895,11 +1002,10 @@ def evaluate_proposal(
                     f"Projected net exposure {projected_net_pct:.2f}% exceeds max_net_exposure_pct {policy.max_net_exposure_pct:.2f}%",
                 )
 
-        # 8c. Single-position concentration cap (allow risk-reducing closes)
-        if not is_reducing_position:
-            existing_symbol_notional = portfolio.held_notional_usd(proposal.symbol)
+        # 8c. Single-position concentration cap (allow risk-reducing closes; no double-count on flips)
+        if not reduces_exposure:
             projected_concentration_pct = (
-                (existing_symbol_notional + order_notional_usd) / portfolio.nav_usd
+                (post_symbol_notional + pending_sym_notional) / portfolio.nav_usd
             ) * 100.0
             metrics["projected_position_concentration_pct"] = round(projected_concentration_pct, 4)
             if projected_concentration_pct > eff_max_concentration_pct + 1e-9:
@@ -909,7 +1015,7 @@ def evaluate_proposal(
                 )
 
         # 8d. Cumulative daily notional cap (anti-salami-slicing; allow risk-reducing closes)
-        if not is_reducing_position:
+        if not reduces_exposure:
             projected_daily_notional = daily_cumulative_notional_usd + order_notional_usd
             metrics["projected_daily_cumulative_notional_usd"] = round(projected_daily_notional, 4)
             if projected_daily_notional > eff_max_daily_cumulative_notional + 1e-6:
@@ -919,7 +1025,7 @@ def evaluate_proposal(
                 )
 
         # 8e. Sliding 60-second order rate limit (allow risk-reducing closes)
-        if not is_reducing_position and recent_order_count_1m >= policy.max_orders_per_minute:
+        if not reduces_exposure and recent_order_count_1m >= policy.max_orders_per_minute:
             add_veto(
                 "ORDER_RATE_EXCEEDED",
                 f"Order rate ({recent_order_count_1m} orders in last 60s) reached max_orders_per_minute ({policy.max_orders_per_minute})",
@@ -928,6 +1034,7 @@ def evaluate_proposal(
         # 9. Stop-loss validation & stop-distance risk computation
         is_pm = _is_prediction_market(proposal)
         stop_distance: Optional[float] = None
+        risk_anchor_price = sizing_price if (is_market_order and proposal.side == Side.BUY) else entry_price
 
         if proposal.stop_price is not None:
             if proposal.side == Side.BUY and proposal.stop_price >= entry_price:
@@ -941,15 +1048,15 @@ def evaluate_proposal(
                     f"SELL stop_price ({proposal.stop_price}) must be strictly above entry_price ({entry_price})",
                 )
             else:
-                stop_distance = abs(entry_price - proposal.stop_price)
-        elif eff_require_stop and not is_pm and not is_reducing_position:
+                stop_distance = abs(risk_anchor_price - proposal.stop_price)
+        elif eff_require_stop and not is_pm and not reduces_exposure:
             add_veto(
                 "MISSING_STOP_LOSS",
                 f"Policy requires a protective stop_price on all new non-prediction-market orders (sleeve={sleeve_name})",
             )
         elif is_pm:
-            # Binary prediction market contracts have bounded downside = entry_price per contract (for BUY)
-            stop_distance = entry_price if proposal.side == Side.BUY else max(0.0, 1.0 - entry_price)
+            # Binary prediction market contracts have bounded downside = sizing_price per contract (for BUY)
+            stop_distance = sizing_price if proposal.side == Side.BUY else max(0.0, 1.0 - entry_price)
 
         if stop_distance is not None and stop_distance > 0:
             trade_risk_usd = stop_distance * proposal.quantity * contract_multiplier
@@ -965,14 +1072,14 @@ def evaluate_proposal(
             metrics["projected_heat_pct"] = round(projected_heat_pct, 4)
 
             # 10. Per-trade risk cap
-            if trade_risk_pct > eff_max_risk_pct:
+            if trade_risk_pct > eff_max_risk_pct + 1e-9:
                 add_veto(
                     "MAX_RISK_PER_TRADE_EXCEEDED",
                     f"Trade risk {trade_risk_pct:.2f}% (${trade_risk_usd:,.2f}) exceeds max_risk_per_trade_pct {eff_max_risk_pct:.2f}% (max qty {max_qty_by_risk:.2f})",
                 )
 
             # 11. Total portfolio heat cap
-            if projected_heat_pct > eff_max_heat_pct:
+            if projected_heat_pct > eff_max_heat_pct + 1e-9:
                 add_veto(
                     "MAX_TOTAL_HEAT_EXCEEDED",
                     f"Projected portfolio heat {projected_heat_pct:.2f}% exceeds max_total_heat_pct {eff_max_heat_pct:.2f}%",
@@ -1064,7 +1171,7 @@ def evaluate_proposal(
         # 11c. The correlation merge needs the new trade's risk; without a stop distance it cannot be bounded.
         if (
             policy.correlation_merge_threshold is not None
-            and not is_reducing_position
+            and not reduces_exposure
             and not (stop_distance is not None and stop_distance > 0)
             and portfolio.open_position_count > 0
         ):
@@ -1075,8 +1182,15 @@ def evaluate_proposal(
             )
 
         # 13. Prediction market exposure cap
-        if is_pm:
-            projected_pm_usd = portfolio.prediction_market_exposure_usd + order_notional_usd
+        if is_pm and not reduces_exposure:
+            if is_flipping:
+                projected_pm_usd = (
+                    max(0.0, portfolio.prediction_market_exposure_usd - existing_symbol_notional)
+                    + post_symbol_notional
+                    + pending_sym_notional
+                )
+            else:
+                projected_pm_usd = portfolio.prediction_market_exposure_usd + order_notional_usd + pending_sym_notional
             projected_pm_pct = (projected_pm_usd / portfolio.nav_usd) * 100.0
             metrics["projected_prediction_market_exposure_pct"] = round(projected_pm_pct, 4)
             if projected_pm_pct > policy.max_prediction_market_exposure_pct:
@@ -1143,8 +1257,60 @@ def evaluate_proposal(
     )
 
 
+def _proposal_is_reducing(proposal: TradeProposal, portfolio: PortfolioSnapshot) -> bool:
+    held_qty = portfolio.held_quantity(proposal.symbol)
+    return (proposal.side == Side.SELL and held_qty > 0 and proposal.quantity <= held_qty) or (
+        proposal.side == Side.BUY and held_qty < 0 and proposal.quantity <= -held_qty
+    )
+
+
+def _proposal_notional_usd(
+    proposal: TradeProposal,
+    portfolio: Optional[PortfolioSnapshot] = None,
+) -> float:
+    ref_price = resolve_reference_price(proposal, portfolio)
+    if proposal.order_type == OrderType.MARKET:
+        px = (ref_price * 1.01) if (ref_price is not None and ref_price > 0) else proposal.limit_price
+    else:
+        px = (
+            max(proposal.limit_price, ref_price)
+            if (
+                proposal.limit_price is not None
+                and proposal.limit_price > 0
+                and ref_price is not None
+                and ref_price > 0
+            )
+            else proposal.limit_price
+        )
+    if px is None or px <= 0:
+        return 0.0
+    return float(proposal.quantity) * float(px) * proposal.contract_multiplier
+
+
+def _merge_quota_into_snapshot(
+    portfolio: PortfolioSnapshot,
+    quota: FirewallQuotaState,
+) -> PortfolioSnapshot:
+    if (
+        quota.reserved_buy_notional_usd <= 0.0
+        and quota.reserved_gross_exposure_usd <= 0.0
+        and not quota.reserved_notional_by_symbol
+    ):
+        return portfolio
+    merged_sym = dict(portfolio.pending_open_notional_by_symbol or {})
+    for sym_k, amt in quota.reserved_notional_by_symbol.items():
+        merged_sym[sym_k] = merged_sym.get(sym_k, 0.0) + amt
+    return portfolio.model_copy(
+        update={
+            "pending_buy_notional_usd": portfolio.pending_buy_usd() + quota.reserved_buy_notional_usd,
+            "pending_open_notional_by_symbol": merged_sym,
+            "pending_gross_exposure_usd": portfolio.pending_gross_usd() + quota.reserved_gross_exposure_usd,
+        }
+    )
+
+
 class RiskFirewall:
-    """Stateful deterministic pre-trade risk firewall with trusted clock, provider, and rate/notional tracking."""
+    """Stateful deterministic pre-trade risk firewall with trusted clock, provider, and SQLite WAL quota tracking."""
 
     def __init__(
         self,
@@ -1156,6 +1322,8 @@ class RiskFirewall:
         enforce_server_clock: bool = False,
         clock: Callable[[], datetime] = utc_now,
         heartbeat_source: Optional[Callable[[], MonitorHeartbeat]] = None,
+        state_dir: Optional[str | Path] = None,
+        state_store: Optional[SQLiteFirewallStateStore] = None,
     ) -> None:
         self.policy = policy
         self.kill_switch = kill_switch
@@ -1164,9 +1332,14 @@ class RiskFirewall:
         self._max_snapshot_age_seconds = max_snapshot_age_seconds
         self.enforce_server_clock = enforce_server_clock
         self._clock = clock
-        self._lock = threading.Lock()
-        self._daily_notional_by_day: dict[str, float] = {}
-        self._recent_order_timestamps: deque[float] = deque()
+        self.state_dir = Path(state_dir) if state_dir is not None else None
+        self._lock = threading.RLock()
+        if state_store is not None:
+            self._state_store = state_store
+        elif self.state_dir is not None:
+            self._state_store = SQLiteFirewallStateStore(self.state_dir / "firewall_state.sqlite3")
+        else:
+            self._state_store = SQLiteFirewallStateStore(None)
 
     @property
     def max_snapshot_age_seconds(self) -> float:
@@ -1174,25 +1347,33 @@ class RiskFirewall:
             return self._max_snapshot_age_seconds
         return self.policy.max_snapshot_age_seconds
 
+    @property
+    def state_store(self) -> SQLiteFirewallStateStore:
+        return self._state_store
+
     def now(self) -> datetime:
         """Return the authoritative server UTC timestamp."""
         return self._clock().astimezone(timezone.utc)
 
-    def _prune_rate_window_locked(self, now_ts: float) -> None:
-        cutoff = now_ts - 60.0
-        while self._recent_order_timestamps and self._recent_order_timestamps[0] <= cutoff:
-            self._recent_order_timestamps.popleft()
-
-    def daily_cumulative_notional_usd(self, now: Optional[datetime] = None) -> float:
+    def daily_cumulative_notional_usd(
+        self,
+        now: Optional[datetime] = None,
+        *,
+        account_id: Optional[str] = "default",
+    ) -> float:
         day_key = (now or self.now()).astimezone(timezone.utc).date().isoformat()
         with self._lock:
-            return self._daily_notional_by_day.get(day_key, 0.0)
+            return self._state_store.get_daily_notional(account_id, day_key)
 
-    def recent_order_count_1m(self, now: Optional[datetime] = None) -> int:
+    def recent_order_count_1m(
+        self,
+        now: Optional[datetime] = None,
+        *,
+        account_id: Optional[str] = "default",
+    ) -> int:
         now_ts = (now or self.now()).astimezone(timezone.utc).timestamp()
         with self._lock:
-            self._prune_rate_window_locked(now_ts)
-            return len(self._recent_order_timestamps)
+            return self._state_store.get_recent_order_count(account_id, now_ts)
 
     def record_approved_order(
         self,
@@ -1200,25 +1381,101 @@ class RiskFirewall:
         *,
         is_reducing_position: bool = False,
         now: Optional[datetime] = None,
+        portfolio: Optional[PortfolioSnapshot] = None,
+        account_id: str = "default",
     ) -> None:
-        """Record an approved order into the UTC-day notional accumulator and 60s rate window."""
+        """Record an approved order into the SQLite WAL UTC-day notional accumulator and 60s rate window."""
         eval_now = (now or self.now()).astimezone(timezone.utc)
         now_ts = eval_now.timestamp()
         day_key = eval_now.date().isoformat()
-        contract_multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
-        notional = (
-            proposal.quantity * proposal.limit_price * contract_multiplier
-            if (proposal.limit_price is not None and proposal.limit_price > 0)
-            else 0.0
+        notional = _proposal_notional_usd(proposal, portfolio)
+        with self._lock, self._state_store.transaction():
+            self._state_store.record_committed_order(
+                account_key=account_id,
+                utc_day=day_key,
+                now_ts=now_ts,
+                notional_usd=notional,
+                is_reducing=is_reducing_position,
+            )
+
+    def reserve_order(
+        self,
+        reservation_id: str,
+        proposal: TradeProposal,
+        *,
+        portfolio: Optional[PortfolioSnapshot] = None,
+        status: Literal["HOLD_FOR_APPROVAL", "RESERVED"] = "RESERVED",
+        ttl_seconds: float = 120.0,
+        now: Optional[datetime] = None,
+        account_id: str = "default",
+        is_reducing_position: Optional[bool] = None,
+    ) -> None:
+        """Record or update an in-flight or held reservation in SQLite WAL storage."""
+        eval_now = (now or self.now()).astimezone(timezone.utc)
+        now_ts = eval_now.timestamp()
+        reducing = (
+            is_reducing_position
+            if is_reducing_position is not None
+            else (_proposal_is_reducing(proposal, portfolio) if portfolio is not None else False)
         )
-        with self._lock:
-            self._prune_rate_window_locked(now_ts)
-            if not is_reducing_position:
-                self._recent_order_timestamps.append(now_ts)
-                if notional > 0:
-                    self._daily_notional_by_day[day_key] = (
-                        self._daily_notional_by_day.get(day_key, 0.0) + notional
+        notional = _proposal_notional_usd(proposal, portfolio)
+        with self._lock, self._state_store.transaction():
+            self._state_store.upsert_reservation(
+                reservation_id=reservation_id,
+                account_key=account_id,
+                symbol=proposal.symbol,
+                side=proposal.side.value,
+                quantity=proposal.quantity,
+                notional_usd=notional,
+                status=status,
+                order_hash=canonical_order_hash(proposal),
+                is_reducing=reducing,
+                ttl_seconds=ttl_seconds,
+                now_ts=now_ts,
+            )
+
+    def commit_reservation(
+        self,
+        reservation_id: str,
+        *,
+        now: Optional[datetime] = None,
+        fallback_proposal: Optional[TradeProposal] = None,
+        fallback_portfolio: Optional[PortfolioSnapshot] = None,
+        is_reducing_position: Optional[bool] = None,
+    ) -> bool:
+        """Promote a held/in-flight reservation into committed daily notional and rate history."""
+        eval_now = (now or self.now()).astimezone(timezone.utc)
+        now_ts = eval_now.timestamp()
+        day_key = eval_now.date().isoformat()
+        with self._lock, self._state_store.transaction():
+            committed = self._state_store.commit_reservation(
+                reservation_id,
+                utc_day=day_key,
+                now_ts=now_ts,
+            )
+            if not committed and fallback_proposal is not None:
+                reducing = (
+                    is_reducing_position
+                    if is_reducing_position is not None
+                    else (
+                        _proposal_is_reducing(fallback_proposal, fallback_portfolio)
+                        if fallback_portfolio is not None
+                        else False
                     )
+                )
+                self.record_approved_order(
+                    fallback_proposal,
+                    is_reducing_position=reducing,
+                    now=eval_now,
+                    portfolio=fallback_portfolio,
+                )
+                return True
+            return committed
+
+    def release_reservation(self, reservation_id: str) -> bool:
+        """Release an unused or rejected reservation without consuming daily quota."""
+        with self._lock, self._state_store.transaction():
+            return self._state_store.release_reservation(reservation_id)
 
     def read_monitor_heartbeat(self) -> tuple[Optional[MonitorHeartbeat], Optional[str]]:
         """Return (heartbeat, error). Never raises: any failure becomes an error string (fail closed)."""
@@ -1288,65 +1545,85 @@ class RiskFirewall:
         force_server_clock: bool = False,
         rule_context: Optional[Mapping[str, Any]] = None,
         approved_hold_codes: Optional[Iterable[str]] = None,
+        reserve_id: Optional[str] = None,
+        reserve_status: Literal["HOLD_FOR_APPROVAL", "RESERVED"] = "RESERVED",
+        reserve_ttl_seconds: float = 120.0,
+        exclude_reservation_id: Optional[str] = None,
     ) -> RiskDecision:
-        """Evaluate a proposal enforcing trusted clock, trusted portfolio provider, concentration, daily notional, and rate caps."""
+        """Evaluate a proposal atomically under lock enforcing trusted clock, provider, reservations, daily notional, and rate caps."""
         eval_now = (now or self.now()).astimezone(timezone.utc)
         effective_proposal = (
             proposal.model_copy(update={"created_at": eval_now})
             if (self.enforce_server_clock or force_server_clock)
             else proposal
         )
-
-        resolved_portfolio, provider_err, meta = self.resolve_portfolio(portfolio, now=eval_now)
-        if provider_err is not None:
-            code, reason = provider_err
-            return RiskDecision(
-                proposal_id=effective_proposal.proposal_id,
-                status=DecisionStatus.VETOED,
-                approved=False,
-                reason_codes=[code],
-                reasons=[reason],
-                metrics={"policy_version": self.policy.policy_version, **meta},
-                evaluated_at=eval_now,
-            )
-
-        assert resolved_portfolio is not None
         day_key = eval_now.date().isoformat()
         now_ts = eval_now.timestamp()
 
-        with self._lock:
-            self._prune_rate_window_locked(now_ts)
-            cum_notional = self._daily_notional_by_day.get(day_key, 0.0)
-            recent_count = len(self._recent_order_timestamps)
+        with self._lock, self._state_store.transaction():
+            resolved_portfolio, provider_err, meta = self.resolve_portfolio(portfolio, now=eval_now)
+            if provider_err is not None:
+                code, reason = provider_err
+                return RiskDecision(
+                    proposal_id=effective_proposal.proposal_id,
+                    status=DecisionStatus.VETOED,
+                    approved=False,
+                    reason_codes=[code],
+                    reasons=[reason],
+                    metrics={"policy_version": self.policy.policy_version, **meta},
+                    evaluated_at=eval_now,
+                )
 
-        hb: Optional[MonitorHeartbeat] = None
-        hb_err: Optional[str] = None
-        if self.policy.require_monitor_heartbeat:
-            hb, hb_err = self.read_monitor_heartbeat()
-
-        decision = evaluate_proposal(
-            proposal=effective_proposal,
-            portfolio=resolved_portfolio,
-            policy=self.policy,
-            kill_switch=self.kill_switch,
-            daily_cumulative_notional_usd=cum_notional,
-            recent_order_count_1m=recent_count,
-            monitor_heartbeat=hb,
-            monitor_heartbeat_error=hb_err,
-            rule_context=rule_context,
-            now=eval_now,
-            approved_hold_codes=approved_hold_codes,
-        )
-        decision.metrics.update(meta)
-        decision.evaluated_at = eval_now
-
-        if decision.approved and record_approval:
-            held_qty = resolved_portfolio.held_quantity(effective_proposal.symbol)
-            is_reducing = effective_proposal.side == Side.SELL and held_qty >= effective_proposal.quantity
-            self.record_approved_order(
-                effective_proposal,
-                is_reducing_position=is_reducing,
-                now=eval_now,
+            assert resolved_portfolio is not None
+            quota = self._state_store.read_quota_state(
+                account_key="default",
+                utc_day=day_key,
+                now_ts=now_ts,
+                exclude_reservation_id=exclude_reservation_id,
             )
+            cum_notional = quota.daily_notional_usd + quota.reserved_daily_notional_usd
+            recent_count = quota.recent_order_count_1m + quota.reserved_count_1m
+            eval_portfolio = _merge_quota_into_snapshot(resolved_portfolio, quota)
 
-        return decision
+            hb: Optional[MonitorHeartbeat] = None
+            hb_err: Optional[str] = None
+            if self.policy.require_monitor_heartbeat:
+                hb, hb_err = self.read_monitor_heartbeat()
+
+            decision = evaluate_proposal(
+                proposal=effective_proposal,
+                portfolio=eval_portfolio,
+                policy=self.policy,
+                kill_switch=self.kill_switch,
+                daily_cumulative_notional_usd=cum_notional,
+                recent_order_count_1m=recent_count,
+                monitor_heartbeat=hb,
+                monitor_heartbeat_error=hb_err,
+                rule_context=rule_context,
+                now=eval_now,
+                approved_hold_codes=approved_hold_codes,
+            )
+            decision.metrics.update(meta)
+            decision.evaluated_at = eval_now
+
+            if decision.approved:
+                is_reducing = _proposal_is_reducing(effective_proposal, resolved_portfolio)
+                if record_approval:
+                    self.record_approved_order(
+                        effective_proposal,
+                        is_reducing_position=is_reducing,
+                        now=eval_now,
+                        portfolio=resolved_portfolio,
+                    )
+                elif reserve_id:
+                    self.reserve_order(
+                        reserve_id,
+                        effective_proposal,
+                        portfolio=resolved_portfolio,
+                        status=reserve_status,
+                        ttl_seconds=reserve_ttl_seconds,
+                        now=eval_now,
+                        is_reducing_position=is_reducing,
+                    )
+
+            return decision

@@ -88,6 +88,7 @@ class UpstreamMCPAdapter(ABC):
     name: str
     venue: str
     upstream_schema_sha256: Optional[str] = None
+    upstream_env_allowlist: tuple[str, ...] = ()
 
     @abstractmethod
     def classify_tool(self, tool_name: str) -> ToolKind:
@@ -141,8 +142,39 @@ class UpstreamMCPAdapter(ABC):
         return None
 
     def preferred_orders_list_tool(self, available_tools: set[str]) -> Optional[str]:
-        """Optional upstream orders-list tool used to verify cancel safety."""
+        """Optional upstream orders-list tool used to verify cancel safety and open-order exposure."""
         del available_tools
+        return None
+
+    def preferred_quote_tool(self, available_tools: set[str]) -> Optional[str]:
+        """Optional upstream quote/market-price read tool used for MARKET / marketable reference pricing."""
+        del available_tools
+        return None
+
+    def quote_symbol_arg(self, quote_tool: str) -> str:
+        """Parameter name expected by `quote_tool` when fetching a live quote for a symbol."""
+        del quote_tool
+        return "symbol"
+
+    def parse_quote_response(
+        self,
+        tool_name: str,
+        result: dict[str, Any],
+        symbol: str,
+    ) -> Optional[float]:
+        """Parse an upstream quote response into a positive finite float price (or None)."""
+        del tool_name, result, symbol
+        return None
+
+    def parse_orders_response(
+        self,
+        tool_name: str,
+        result: dict[str, Any],
+        *,
+        now: Optional[datetime] = None,
+    ) -> Optional[list[dict[str, Any]]]:
+        """Parse an upstream open-orders read response into normalized order dicts (or None)."""
+        del tool_name, result, now
         return None
 
     def order_lookup_id_arg(self, lookup_tool: str) -> str:

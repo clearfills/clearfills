@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from calendar import monthrange
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from clearfills_firewall import (  # noqa: E402
     SleevePolicy,
     TradeProposal,
     VenueType,
+    contract_multiplier_for,
     default_allocation_sleeves,
     evaluate_proposal,
     is_z3_available,
@@ -45,22 +47,27 @@ def _evaluate_counterexample(
     eval_date_int = int(ctx.get("eval_date_yyyymmdd") or 20260616)
     yyyy, mmdd = divmod(eval_date_int, 10000)
     mm, dd = divmod(mmdd, 100)
+    mm_clamped = max(1, min(12, mm))
+    dd_clamped = max(1, min(monthrange(yyyy, mm_clamped)[1], dd))
     eval_mins = int(ctx.get("eval_et_minutes") or 630)
     hh, minute = divmod(eval_mins, 60)
-    now_dt = datetime(yyyy, max(1, min(12, mm)), max(1, min(28, dd)), hh, minute, tzinfo=timezone.utc)
+    now_dt = datetime(yyyy, mm_clamped, dd_clamped, hh, minute, tzinfo=timezone.utc)
 
     held_qty = float(pf.get("held_quantity") or 0.0)
     held_notional = float(pf.get("held_notional_usd") or 0.0)
+    raw_ref_px = order.get("reference_price_usd")
+    ref_px = float(raw_ref_px) if raw_ref_px is not None else None
+    sym = str(order["symbol"])
+    vtype = VenueType(order["venue_type"])
     open_positions = []
     if held_qty != 0:
         from clearfills_firewall import Position
 
-        vtype = VenueType(order["venue_type"])
-        mult = 100.0 if vtype == VenueType.OPTIONS else 1.0
-        unit_px = max(1e-6, held_notional / (abs(held_qty) * mult)) if held_notional > 0 else 100.0
+        mult = contract_multiplier_for(sym, vtype)
+        unit_px = max(1e-6, held_notional / (abs(held_qty) * mult)) if held_notional > 0 else (ref_px or 100.0)
         open_positions.append(
             Position(
-                symbol=order["symbol"],
+                symbol=sym,
                 venue=order["venue"],
                 venue_type=vtype,
                 quantity=held_qty,
@@ -76,19 +83,21 @@ def _evaluate_counterexample(
         cash_usd=max(0.0, float(pf["cash_usd"])),
         daily_pnl_usd=float(pf["daily_pnl_usd"]),
         open_positions=open_positions,
+        reference_prices={sym: ref_px} if ref_px is not None else None,
         timestamp=now_dt,
     )
     proposal = TradeProposal(
         agent_id="smt-replay",
         venue=order["venue"],
-        venue_type=VenueType(order["venue_type"]),
-        symbol=order["symbol"],
+        venue_type=vtype,
+        symbol=sym,
         side=Side(order["side"]),
         order_type=OrderType(order["order_type"]),
         quantity=max(1e-6, float(order["quantity"])),
         limit_price=order["limit_price"],
         stop_price=order["stop_price"],
         target_price=order["target_price"],
+        reference_price_usd=ref_px,
         confidence=float(order["confidence"]),
         asset_class=order.get("asset_class"),
         listing_country=order.get("listing_country"),
@@ -138,7 +147,7 @@ def test_smt_prover_all_five_theorems_on_strict_policy_and_sleeves() -> None:
     assert report.proof_mode == "z3_smt_formal_proof"
     assert report.proof_scope == SMT_PROOF_SCOPE
     assert report.passed is True
-    assert report.theorems_passed == report.theorems_total == 5
+    assert report.theorems_passed == report.theorems_total == 6
 
     by_id = _by_id(report)
     assert by_id["SMT-01"].solver_result == "unsat"
@@ -152,6 +161,8 @@ def test_smt_prover_all_five_theorems_on_strict_policy_and_sleeves() -> None:
     assert by_id["SMT-05"].solver_result == "sat"
     assert by_id["SMT-05"].passed is True
     assert by_id["SMT-05"].witness is not None
+    assert by_id["SMT-06"].solver_result == "unsat"
+    assert by_id["SMT-06"].passed is True
 
 
 def test_smt_01_market_order_counterexamples_and_rule_veto() -> None:
@@ -352,3 +363,108 @@ def test_smt_05_detects_vacuous_overblocking_contradictions() -> None:
     r_vac3 = prove_policy_smt(vacuous_notional)
     assert _by_id(r_vac3)["SMT-05"].passed is False
     assert _by_id(r_vac3)["SMT-05"].solver_result == "unsat"
+
+
+def test_smt_lattice_veto_to_hold_catchall_hold_case_parity_and_smt06(tmp_path: Path) -> None:
+    # 1. SMT-04 3-valued lattice: downgrading TSLA VETO -> HOLD_FOR_APPROVAL MUST fail SMT-04!
+    base_tsla_veto = RiskPolicy(
+        composable_rules=[
+            ClearFillsRule(
+                id="veto-tsla",
+                when={"field": "order.symbol", "op": "eq", "value": "TSLA"},
+                action="VETO",
+                reason_code="TSLA_VETO",
+            )
+        ]
+    )
+    cand_tsla_hold = RiskPolicy(
+        composable_rules=[
+            ClearFillsRule(
+                id="hold-tsla",
+                when={"field": "order.symbol", "op": "eq", "value": "TSLA"},
+                action="HOLD_FOR_APPROVAL",
+                reason_code="TSLA_HOLD",
+            )
+        ]
+    )
+    rep_lattice = prove_policy_smt(cand_tsla_hold, baseline_policy=base_tsla_veto)
+    t4_lat = _by_id(rep_lattice)["SMT-04"]
+    assert rep_lattice.passed is False
+    assert t4_lat.passed is False
+    assert t4_lat.solver_result == "sat"
+    assert t4_lat.counterexample is not None
+    assert t4_lat.counterexample["order"]["symbol"] == "TSLA"
+
+    # 2. SMT-05: legitimate catch-all HOLD_FOR_APPROVAL rule MUST pass SMT-05 (not_vetoed is sat)!
+    hold_catchall = RiskPolicy(
+        composable_rules=[
+            ClearFillsRule(
+                id="hold-all-orders",
+                when={"field": "order.quantity", "op": "gt", "value": 0.0},
+                action="HOLD_FOR_APPROVAL",
+                reason_code="HOLD_EVERYTHING_FOR_HUMAN",
+            )
+        ]
+    )
+    rep_hold = prove_policy_smt(hold_catchall)
+    t5_hold = _by_id(rep_hold)["SMT-05"]
+    assert rep_hold.passed is True
+    assert t5_hold.passed is True
+    assert t5_hold.solver_result == "sat"
+
+    # 3. String-case parity: asset_class="etf" vs "ETF" agrees 100% between Python and Z3
+    etf_policy = RiskPolicy(
+        allowed_asset_classes=["etf"],
+        composable_rules=[
+            ClearFillsRule(
+                id="hold-cad-etf",
+                when={
+                    "all": [
+                        {"field": "order.asset_class", "op": "eq", "value": "ETF"},
+                        {"field": "instrument.currency", "op": "eq", "value": "cad"},
+                    ]
+                },
+                action="HOLD_FOR_APPROVAL",
+                reason_code="HOLD_CAD_ETF",
+            )
+        ],
+    )
+    rep_case = prove_policy_smt(etf_policy)
+    assert rep_case.passed is True
+
+    # Verify Python == Z3 ground for mixed-case inputs ("  etf " / "CAD")
+    from clearfills_firewall.smt_prover import evaluate_policy_z3_ground
+
+    now_dt = datetime(2026, 6, 16, 14, 30, tzinfo=timezone.utc)
+    pf = PortfolioSnapshot(account_id="CASE", nav_usd=100_000.0, cash_usd=100_000.0, timestamp=now_dt)
+    prop_etf = TradeProposal(
+        agent_id="case-test",
+        venue="ibkr",
+        symbol="SPY",
+        side=Side.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=10,
+        limit_price=100.0,
+        stop_price=95.0,
+        asset_class="etf",
+        created_at=now_dt,
+    )
+    ks = KillSwitch(tmp_path / "ks_case.json")
+    ks.initialize_armed(actor="test", reason="case")
+    py_dec = evaluate_proposal(prop_etf, pf, etf_policy, ks, rule_context={"instrument": {"currency": "CAD"}}, now=now_dt)
+    z3_verdict = evaluate_policy_z3_ground(prop_etf, pf, etf_policy, rule_context={"instrument": {"currency": "CAD"}}, now=now_dt)
+    assert py_dec.metrics.get("hold_for_approval") is True
+    assert z3_verdict == "HOLD_FOR_APPROVAL"
+
+    # 4. SMT-06 catches sleeve loosening max_risk_per_trade_pct above global
+    loose_risk_pol = RiskPolicy(
+        max_risk_per_trade_pct=1.0,
+        sleeves={"rogue": SleevePolicy(symbols=["NVDA"], max_risk_per_trade_pct=2.5)},
+    )
+    rep_smt6 = prove_policy_smt(loose_risk_pol)
+    t6 = _by_id(rep_smt6)["SMT-06"]
+    assert rep_smt6.passed is False
+    assert t6.passed is False
+    assert t6.solver_result == "sat"
+    assert t6.counterexample is not None
+    assert t6.counterexample["order"]["symbol"] == "NVDA"

@@ -138,7 +138,7 @@ def test_validate_adapter_spec_strict_and_adversarial_dry_run() -> None:
     assert res["valid"] is True
     assert res["schema_valid"] is True
     assert res["venue"] == "custom_exchange"
-    assert res["adversarial_checks_passed"] == res["adversarial_checks_total"] == 7
+    assert res["adversarial_checks_passed"] == res["adversarial_checks_total"] == 9
 
     # Bad adapter with unknown key (extra="forbid") fails closed
     bad_adapter = dict(good_adapter, unexpected_top_key=True)
@@ -347,8 +347,8 @@ def test_v099_adapter_disjoint_kalshi_and_prove_01_never_skipped(tmp_path: Path)
     kalshi_res = validate_adapter_spec(adp_path)
     assert kalshi_res["valid"] is True
     assert kalshi_res["venue"] == "kalshi"
-    assert kalshi_res["adversarial_checks_passed"] == 5
-    assert kalshi_res["adversarial_checks_total"] == 5
+    assert kalshi_res["adversarial_checks_passed"] == 6
+    assert kalshi_res["adversarial_checks_total"] == 6
     by_adp_id = {c["id"]: c for c in kalshi_res["checks"]}
     assert by_adp_id["ADAPTER-04"]["passed"] is True
     assert "bounded-collateral" in by_adp_id["ADAPTER-04"]["name"].lower()
@@ -446,7 +446,7 @@ def test_v0910_multi_tool_adapter_defaults_hold_actual_and_inspect_px() -> None:
     res_multi = validate_adapter_spec(multi_valid_adapter)
     assert res_multi["valid"] is True
     assert res_multi["errors"] == []
-    assert res_multi["adversarial_checks_passed"] == res_multi["adversarial_checks_total"] == 9
+    assert res_multi["adversarial_checks_passed"] == res_multi["adversarial_checks_total"] == 10
     by_multi_id = {c["id"]: c for c in res_multi["checks"]}
     for tool_name in ("place_equity_order", "place_event_order"):
         for cid in ("ADAPTER-02", "ADAPTER-03", "ADAPTER-04", "ADAPTER-05"):
@@ -511,7 +511,7 @@ def test_v0910_multi_tool_adapter_defaults_hold_actual_and_inspect_px() -> None:
     }
     res_safe_def = validate_adapter_spec(safe_default_adapter)
     assert res_safe_def["valid"] is True
-    assert res_safe_def["adversarial_checks_passed"] == res_safe_def["adversarial_checks_total"] == 5
+    assert res_safe_def["adversarial_checks_passed"] == res_safe_def["adversarial_checks_total"] == 6
 
     # 2. validate_and_prove_policy reports actual="HOLD_FOR_APPROVAL" when hold_for_approval=True (and no hard vetoes)
     rule_actual_policy = {

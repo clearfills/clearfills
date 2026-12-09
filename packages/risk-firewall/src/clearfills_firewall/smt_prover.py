@@ -2,18 +2,37 @@
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
-from datetime import date, time as dtime
+from datetime import date, datetime, timezone
 from typing import Any, Literal, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict
 
-from .policy import RiskPolicy, SleevePolicy
-from .rule_ast import ClearFillsRule, CompositeNode, PredicateNode, RuleNode
+from .models import (
+    FUTURES_MULTIPLIERS,
+    OrderType,
+    PortfolioSnapshot,
+    Side,
+    TradeProposal,
+    VenueType,
+    contract_multiplier_for,
+    resolve_reference_price,
+)
+from .policy import (
+    _CANADIAN_EXCHANGE_SUFFIXES,
+    _ET,
+    _compute_effective_portfolio_heat_pct,
+    _position_risk_usd,
+    RiskPolicy,
+    SleevePolicy,
+)
+from .rule_ast import ClearFillsRule, CompositeNode, PredicateNode, RuleNode, _lookup_context
 
 SMT_PROOF_SCOPE = (
-    "Formal Z3 SMT proof covers declarative RiskPolicy bounds and clearfills.rule/v1 AST constraints; "
+    "Formal Z3 SMT proof covers declarative RiskPolicy bounds and clearfills.rule/v1 AST "
+    "constraints under the 3-valued verdict lattice (ALLOW < HOLD_FOR_APPROVAL < VETO); "
     "imperative runtime/broker checks are verified by unit and property tests."
 )
 
@@ -42,7 +61,7 @@ class SMTTheoremResult(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    id: Literal["SMT-01", "SMT-02", "SMT-03", "SMT-04", "SMT-05"]
+    id: Literal["SMT-01", "SMT-02", "SMT-03", "SMT-04", "SMT-05", "SMT-06"]
     name: str
     goal: Literal["unsat", "sat"]
     solver_result: Literal["unsat", "sat", "unknown", "skipped"]
@@ -68,6 +87,19 @@ class SMTProofReport(BaseModel):
     theorems: list[SMTTheoremResult]
 
 
+@dataclass(frozen=True)
+class PolicyVerdictFormulas:
+    """Three-valued SMT verdict encoding matching ALLOW < HOLD_FOR_APPROVAL < VETO."""
+
+    allows: Any
+    not_vetoed: Any
+    held: Any
+    core_ok: Any
+    veto_rules_hit: Any
+    hold_rules_hit: Any
+    meta: dict[str, Any]
+
+
 @dataclass
 class _SymbolicState:
     """Symbolic Z3 variables modeling an arbitrary (TradeProposal, PortfolioSnapshot, rule_context)."""
@@ -81,6 +113,8 @@ class _SymbolicState:
     quantity: Any
     has_limit_price: Any
     limit_price: Any
+    has_ref_price: Any
+    ref_price: Any
     has_stop_price: Any
     stop_price: Any
     has_target_price: Any
@@ -88,8 +122,10 @@ class _SymbolicState:
     confidence: Any
     has_ctx_notional: Any
     ctx_notional: Any
+    mult: Any
     has_notional: Any
     notional_usd: Any
+    sizing_price: Any
 
     nav_usd: Any
     cash_usd: Any
@@ -103,6 +139,9 @@ class _SymbolicState:
     signed_mv_usd: Any
     other_pm_exposure_usd: Any
     existing_pm_exposure_usd: Any
+    pending_buy_usd: Any
+    pending_sym_notional: Any
+    pending_gross_usd: Any
     position_weight_pct: Any
     open_position_count: Any
     daily_pnl_usd: Any
@@ -120,6 +159,9 @@ class _SymbolicState:
     is_early_close: Any
     mins_before_early_close: Any
     eval_et_minutes: Any
+    eval_year: Any
+    eval_month: Any
+    eval_day: Any
     eval_date_yyyymmdd: Any
     heartbeat_ok: Any
 
@@ -163,71 +205,105 @@ class _SymbolicState:
     corr_buckets: dict[float, Any]
 
 
-def _collect_policy_string_chars(policies: list[RiskPolicy]) -> tuple[set[str], set[str]]:
-    """Collect extra characters from uppercase/lowercase literals so symbolic Regex stays complete."""
-    upper_extra: set[str] = set()
-    lower_extra: set[str] = set()
+def _real(z3: Any, value: float) -> Any:
+    return z3.RealVal(repr(float(value)))
 
-    def _scan_node(node: RuleNode) -> None:
-        if isinstance(node, PredicateNode):
-            vals = node.value if isinstance(node.value, list) else [node.value]
-            for v in vals:
-                if isinstance(v, str):
-                    for ch in v.strip().upper():
-                        if not ("A" <= ch <= "Z" or "0" <= ch <= "9" or ch in "._-/"):
-                            upper_extra.add(ch)
-                    for ch in v.strip().lower():
-                        if not ("a" <= ch <= "z" or "0" <= ch <= "9" or ch in "._-/"):
-                            lower_extra.add(ch)
-        elif isinstance(node, CompositeNode):
-            if node.all:
-                for c in node.all:
-                    _scan_node(c)
-            elif node.any:
-                for c in node.any:
-                    _scan_node(c)
-            elif node.not_ is not None:
-                _scan_node(node.not_)
 
+def _z3_occ_re(z3: Any) -> Any:
+    az = z3.Range("A", "Z")
+    d = z3.Range("0", "9")
+    return z3.Concat(
+        az,
+        z3.Option(az),
+        z3.Option(az),
+        z3.Option(az),
+        z3.Option(az),
+        z3.Option(az),
+        d,
+        d,
+        d,
+        d,
+        d,
+        d,
+        z3.Union(z3.Re("C"), z3.Re("P")),
+        d,
+        d,
+        d,
+        d,
+        d,
+        d,
+        d,
+        d,
+    )
+
+
+def _z3_futures_mult_expr(z3: Any, symbol: Any) -> Any:
+    d = z3.Range("0", "9")
+    month_code = z3.Union(*(z3.Re(ch) for ch in "FGHJKMNQUVXZ"))
+    d1_4 = z3.Concat(d, z3.Option(d), z3.Option(d), z3.Option(d))
+    upper_tail = z3.Star(
+        z3.Union(z3.Range("A", "Z"), d, z3.Re("-"), z3.Re("_"), z3.Re("/"), z3.Re("="), z3.Re("."))
+    )
+    tail_re = z3.Union(
+        z3.Re(""),
+        z3.Concat(month_code, d1_4),
+        z3.Re("=F"),
+        z3.Concat(z3.Union(z3.Re("-"), z3.Re("_"), z3.Re("/")), upper_tail),
+        z3.Plus(d),
+    )
+    expr = z3.RealVal(1)
+    for root, mult in sorted(FUTURES_MULTIPLIERS.items(), key=lambda kv: (len(kv[0]), kv[0])):
+        pat_re = z3.Concat(z3.Re(root), tail_re)
+        expr = z3.If(z3.InRe(symbol, pat_re), _real(z3, mult), expr)
+    return expr
+
+
+def _iter_rule_predicates(node: RuleNode) -> list[PredicateNode]:
+    """Yield every `PredicateNode` inside a `RuleNode` AST."""
+    preds: list[PredicateNode] = []
+
+    def _walk(cur: RuleNode) -> None:
+        if isinstance(cur, PredicateNode):
+            preds.append(cur)
+        elif isinstance(cur, CompositeNode):
+            if cur.all:
+                for ch in cur.all:
+                    _walk(ch)
+            elif cur.any:
+                for ch in cur.any:
+                    _walk(ch)
+            elif cur.not_ is not None:
+                _walk(cur.not_)
+
+    _walk(node)
+    return preds
+
+
+def _collect_referenced_optional_fields(policies: list[RiskPolicy]) -> set[str]:
+    """Return optional string fields actually referenced across `policies` or their AST rules."""
+    refs: set[str] = set()
     for pol in policies:
-        for seq in (
-            pol.allowed_symbols,
-            pol.blocked_symbols,
-            pol.pfic_symbols,
-            pol.recent_loss_sale_symbols,
-            pol.wash_sale_restricted_symbols,
-            pol.allowed_asset_classes or [],
-            pol.allowed_listing_countries or [],
-        ):
-            for item in seq:
-                for ch in str(item).strip().upper():
-                    if not ("A" <= ch <= "Z" or "0" <= ch <= "9" or ch in "._-/"):
-                        upper_extra.add(ch)
-        for sl in pol.sleeves.values():
-            for item in sl.symbols:
-                for ch in str(item).strip().upper():
-                    if not ("A" <= ch <= "Z" or "0" <= ch <= "9" or ch in "._-/"):
-                        upper_extra.add(ch)
-        for v in pol.allowed_venues:
-            for ch in str(v).strip().lower():
-                if not ("a" <= ch <= "z" or "0" <= ch <= "9" or ch in "._-/"):
-                    lower_extra.add(ch)
-        for w in pol.insider_blackout_windows:
-            for ch in str(w.get("symbol", "")).strip().upper():
-                if not ("A" <= ch <= "Z" or "0" <= ch <= "9" or ch in "._-/"):
-                    upper_extra.add(ch)
-        for rule in pol.composable_rules:
-            _scan_node(rule.when)
-
-    # Forbid lowercase ASCII inside upper_extra so upper-normalized Z3 domains never admit lowercase
-    upper_extra = {ch for ch in upper_extra if not ("a" <= ch <= "z")}
-    lower_extra = {ch for ch in lower_extra if not ("A" <= ch <= "Z")}
-    return upper_extra, lower_extra
+        if pol.allowed_asset_classes is not None:
+            refs.add("order.asset_class")
+        if pol.allowed_listing_countries is not None:
+            refs.add("order.listing_country")
+        if pol.require_day_time_in_force:
+            refs.add("order.time_in_force")
+        for r in pol.composable_rules:
+            for pred in _iter_rule_predicates(r.when):
+                refs.add(pred.field)
+    return refs
 
 
-def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState:
+def _build_symbolic_state(
+    z3: Any,
+    policies: list[RiskPolicy],
+    *,
+    concrete_mult: Optional[float] = None,
+) -> _SymbolicState:
     _ASCII_LOWER = "abcdefghijklmnopqrstuvwxyz"
     _ASCII_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    _WHITESPACE_CHARS = (" ", "\t", "\n", "\r")
 
     symbol = z3.String("order_symbol")
     side = z3.String("order_side")
@@ -237,6 +313,8 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
     quantity = z3.Real("order_quantity")
     has_limit_price = z3.Bool("order_has_limit_price")
     limit_price = z3.Real("order_limit_price")
+    has_ref_price = z3.Bool("order_has_ref_price")
+    ref_price = z3.Real("order_ref_price")
     has_stop_price = z3.Bool("order_has_stop_price")
     stop_price = z3.Real("order_stop_price")
     has_target_price = z3.Bool("order_has_target_price")
@@ -245,13 +323,14 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
     has_ctx_notional = z3.Bool("ctx_has_notional_usd")
     ctx_notional = z3.Real("ctx_notional_usd")
 
-    mult = z3.If(venue_type == "OPTIONS", z3.RealVal(100), z3.RealVal(1))
-    has_notional = z3.Or(has_limit_price, has_ctx_notional)
-    notional_usd = z3.If(
-        has_limit_price,
-        quantity * limit_price * mult,
-        z3.If(has_ctx_notional, ctx_notional, z3.RealVal(0)),
-    )
+    mult = z3.Real("order_mult")
+
+    is_mkt = order_type == "MARKET"
+    ref_slip = ref_price * _real(z3, 1.01)
+    sizing_price = z3.Real("order_sizing_price")
+    has_sizing_price = z3.If(is_mkt, z3.Or(has_limit_price, has_ref_price), has_limit_price)
+    has_notional = z3.Or(has_sizing_price, has_ctx_notional)
+    notional_usd = z3.Real("order_notional_usd")
 
     nav_usd = z3.Real("pf_nav_usd")
     cash_usd = z3.Real("pf_cash_usd")
@@ -270,6 +349,9 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         venue == "polymarket",
     )
     existing_pm_exposure_usd = other_pm_exposure_usd + z3.If(this_is_pm_pos, held_notional_usd, z3.RealVal(0))
+    pending_buy_usd = z3.Real("pf_pending_buy_usd")
+    pending_sym_notional = z3.Real("pf_pending_sym_notional")
+    pending_gross_usd = z3.Real("pf_pending_gross_usd")
 
     position_weight_pct = z3.Real("pf_position_weight_pct")
     delta_usd = z3.If(has_notional, z3.If(side == "BUY", notional_usd, -notional_usd), z3.RealVal(0))
@@ -325,13 +407,14 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
     eff_has_domicile = z3.Or(ctx_has_domicile, has_listing_country)
     eff_domicile = z3.If(ctx_has_domicile, ctx_domicile, listing_country)
 
-    is_ca_suffix = z3.Or(
-        z3.SuffixOf(z3.StringVal(".TO"), symbol),
-        z3.SuffixOf(z3.StringVal(".V"), symbol),
-        z3.SuffixOf(z3.StringVal(".CN"), symbol),
-        z3.SuffixOf(z3.StringVal(".NE"), symbol),
-        z3.SuffixOf(z3.StringVal(".TSX"), symbol),
-    )
+    referenced = _collect_referenced_optional_fields(policies)
+
+    if "instrument.currency" in referenced:
+        is_ca_suffix = z3.Or(
+            *[z3.SuffixOf(z3.StringVal(sfx), symbol) for sfx in _CANADIAN_EXCHANGE_SUFFIXES]
+        )
+    else:
+        is_ca_suffix = z3.BoolVal(False)
     ctx_has_currency = z3.Bool("ctx_has_currency")
     ctx_currency = z3.String("ctx_currency")
     eff_has_currency = z3.Or(ctx_has_currency, is_ca_suffix)
@@ -361,17 +444,64 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
     pf_recent_loss_sale = z3.Bool("pf_recent_loss_sale")
     tax_superficial_loss_risk = z3.Bool("tax_superficial_loss_risk")
 
-    corr_thresholds = sorted({float(p.correlation_merge_threshold) for p in policies if p.correlation_merge_threshold is not None})
+    corr_thresholds = sorted(
+        {float(p.correlation_merge_threshold) for p in policies if p.correlation_merge_threshold is not None}
+    )
     corr_buckets: dict[float, Any] = {
         th: z3.Real(f"pf_corr_risk_bucket_{i}") for i, th in enumerate(corr_thresholds)
     }
 
+    def _upper_no_lower_ws(var: Any, present: Any) -> list[Any]:
+        checks = [
+            z3.Implies(present, z3.Length(var) >= 1),
+            *[z3.Implies(present, z3.Not(z3.Contains(var, z3.StringVal(ch)))) for ch in _ASCII_LOWER],
+            *[z3.Implies(present, z3.Not(z3.Contains(var, z3.StringVal(ws)))) for ws in _WHITESPACE_CHARS],
+        ]
+        return checks
+
+    optional_str_constraints: list[Any] = []
+    if "order.asset_class" in referenced:
+        optional_str_constraints.extend(_upper_no_lower_ws(asset_class, has_asset_class))
+        optional_str_constraints.extend(_upper_no_lower_ws(ctx_asset_class, ctx_has_asset_class))
+    else:
+        optional_str_constraints.append(z3.Implies(has_asset_class, z3.Length(asset_class) >= 1))
+        optional_str_constraints.append(z3.Implies(ctx_has_asset_class, z3.Length(ctx_asset_class) >= 1))
+
+    if "order.listing_country" in referenced or "instrument.domicile" in referenced:
+        optional_str_constraints.extend(_upper_no_lower_ws(listing_country, has_listing_country))
+        optional_str_constraints.extend(_upper_no_lower_ws(ctx_domicile, ctx_has_domicile))
+    else:
+        optional_str_constraints.append(z3.Implies(has_listing_country, z3.Length(listing_country) >= 1))
+        optional_str_constraints.append(z3.Implies(ctx_has_domicile, z3.Length(ctx_domicile) >= 1))
+
+    if "instrument.currency" in referenced:
+        optional_str_constraints.extend(_upper_no_lower_ws(ctx_currency, ctx_has_currency))
+    else:
+        optional_str_constraints.append(z3.Implies(ctx_has_currency, z3.Length(ctx_currency) >= 1))
+
+    if "order.time_in_force" in referenced:
+        optional_str_constraints.extend(_upper_no_lower_ws(time_in_force, has_time_in_force))
+    else:
+        optional_str_constraints.append(z3.Implies(has_time_in_force, z3.Length(time_in_force) >= 1))
+
+    if concrete_mult is not None:
+        mult_constraint = mult == _real(z3, concrete_mult)
+    else:
+        is_occ = z3.InRe(symbol, _z3_occ_re(z3))
+        fut_mult = _z3_futures_mult_expr(z3, symbol)
+        mult_constraint = z3.If(
+            z3.Or(venue_type == "OPTIONS", is_occ),
+            mult == z3.RealVal(100),
+            z3.If(venue_type == "FUTURES", mult == fut_mult, mult == z3.RealVal(1)),
+        )
+
     constraints = [
-        z3.Length(symbol) >= 1,
-        *[z3.Not(z3.Contains(symbol, z3.StringVal(ch))) for ch in _ASCII_LOWER],
+        *_upper_no_lower_ws(symbol, z3.BoolVal(True)),
         z3.Or(side == "BUY", side == "SELL"),
         z3.Length(venue) >= 1,
         *[z3.Not(z3.Contains(venue, z3.StringVal(ch))) for ch in _ASCII_UPPER],
+        *[z3.Not(z3.Contains(venue, z3.StringVal(ws))) for ws in _WHITESPACE_CHARS],
+        *optional_str_constraints,
         z3.Or(
             venue_type == "EQUITY",
             venue_type == "OPTIONS",
@@ -380,8 +510,29 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
             venue_type == "FUTURES",
         ),
         z3.Or(order_type == "LIMIT", order_type == "MARKET", order_type == "STOP", order_type == "STOP_LIMIT"),
+        mult_constraint,
+        sizing_price == z3.If(
+            is_mkt,
+            z3.If(
+                has_ref_price,
+                z3.If(z3.And(has_limit_price, limit_price > ref_slip), limit_price, ref_slip),
+                limit_price,
+            ),
+            z3.If(
+                z3.And(has_ref_price, ref_price > limit_price),
+                ref_price,
+                limit_price,
+            ),
+        ),
+        notional_usd == z3.If(
+            has_sizing_price,
+            quantity * sizing_price * mult,
+            z3.If(has_ctx_notional, ctx_notional, z3.RealVal(0)),
+        ),
         quantity > 0,
         z3.Implies(has_limit_price, limit_price > 0),
+        z3.Implies(has_ref_price, ref_price > 0),
+        z3.Implies(held_qty != 0, has_ref_price),
         z3.Implies(has_stop_price, stop_price > 0),
         z3.Implies(has_target_price, target_price > 0),
         confidence >= 0,
@@ -398,6 +549,10 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         other_signed_mv_usd <= other_gross_exposure_usd,
         other_pm_exposure_usd >= 0,
         other_pm_exposure_usd <= other_gross_exposure_usd,
+        pending_buy_usd >= 0,
+        pending_sym_notional >= 0,
+        pending_gross_usd >= 0,
+        pending_gross_usd >= pending_sym_notional,
         position_weight_pct * nav_usd == abs_proj_sym_signed * 100,
         open_position_count >= 0,
         z3.Implies(held_qty != 0, open_position_count >= 1),
@@ -420,7 +575,7 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         eval_day >= 1,
         z3.If(
             eval_month == 2,
-            eval_day <= 28,
+            eval_day <= 29,
             z3.If(
                 z3.Or(eval_month == 4, eval_month == 6, eval_month == 9, eval_month == 11),
                 eval_day <= 30,
@@ -429,12 +584,6 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         ),
         mins_before_early_close >= -720,
         mins_before_early_close <= 720,
-        z3.Implies(has_asset_class, z3.Length(asset_class) >= 1),
-        z3.Implies(ctx_has_asset_class, z3.Length(ctx_asset_class) >= 1),
-        z3.Implies(has_listing_country, z3.Length(listing_country) >= 1),
-        z3.Implies(ctx_has_domicile, z3.Length(ctx_domicile) >= 1),
-        z3.Implies(ctx_has_currency, z3.Length(ctx_currency) >= 1),
-        z3.Implies(has_time_in_force, z3.Length(time_in_force) >= 1),
         z3.Implies(has_equity_peak, equity_peak_usd > 0),
         consecutive_losses >= 0,
         stale_bars_age >= 0,
@@ -458,6 +607,8 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         quantity=quantity,
         has_limit_price=has_limit_price,
         limit_price=limit_price,
+        has_ref_price=has_ref_price,
+        ref_price=ref_price,
         has_stop_price=has_stop_price,
         stop_price=stop_price,
         has_target_price=has_target_price,
@@ -465,8 +616,10 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         confidence=confidence,
         has_ctx_notional=has_ctx_notional,
         ctx_notional=ctx_notional,
+        mult=mult,
         has_notional=has_notional,
         notional_usd=notional_usd,
+        sizing_price=sizing_price,
         nav_usd=nav_usd,
         cash_usd=cash_usd,
         held_qty=held_qty,
@@ -479,6 +632,9 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         signed_mv_usd=signed_mv_usd,
         other_pm_exposure_usd=other_pm_exposure_usd,
         existing_pm_exposure_usd=existing_pm_exposure_usd,
+        pending_buy_usd=pending_buy_usd,
+        pending_sym_notional=pending_sym_notional,
+        pending_gross_usd=pending_gross_usd,
         position_weight_pct=position_weight_pct,
         open_position_count=open_position_count,
         daily_pnl_usd=daily_pnl_usd,
@@ -496,6 +652,9 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         mins_before_early_close=mins_before_early_close,
         eval_et_minutes=eval_et_minutes,
         eval_date_yyyymmdd=eval_date_yyyymmdd,
+        eval_year=eval_year,
+        eval_month=eval_month,
+        eval_day=eval_day,
         heartbeat_ok=heartbeat_ok,
         has_signal_score=has_signal_score,
         signal_score=signal_score,
@@ -536,10 +695,6 @@ def _build_symbolic_state(z3: Any, policies: list[RiskPolicy]) -> _SymbolicState
         tax_superficial_loss_risk=tax_superficial_loss_risk,
         corr_buckets=corr_buckets,
     )
-
-
-def _real(z3: Any, value: float) -> Any:
-    return z3.RealVal(repr(float(value)))
 
 
 def _build_sleeve_match_chain(
@@ -677,7 +832,9 @@ def _translate_predicate(z3: Any, pred: PredicateNode, state: _SymbolicState) ->
             return z3.BoolVal(False)
         return z3.Or(*[_eq_item(item) for item in rhs])
     if op == "not_in":
-        if not isinstance(rhs, list) or not rhs:
+        if not isinstance(rhs, list):
+            return z3.BoolVal(False)
+        if not rhs:
             return z3.BoolVal(True)
         return z3.And(*[z3.Not(_eq_item(item)) for item in rhs])
     if op == "contains":
@@ -731,14 +888,14 @@ def _parse_date_yyyymmdd(raw: Any) -> Optional[int]:
         return None
 
 
-def encode_policy_approved(
+def encode_policy_verdict(
     z3: Any,
     state: _SymbolicState,
     policy: RiskPolicy,
     *,
     include_composable_rules: bool = True,
-) -> tuple[Any, dict[str, Any]]:
-    """Encode declarative RiskPolicy bounds + clearfills.rule/v1 AST into a Z3 approval formula."""
+) -> PolicyVerdictFormulas:
+    """Encode RiskPolicy bounds + clearfills.rule/v1 AST into the 3-valued verdict lattice."""
     chain = _build_sleeve_match_chain(z3, state, policy)
 
     eff_require_stop = _resolve_sleeve_attr(z3, chain, "require_stop_loss", policy.require_stop_loss, kind="bool")
@@ -774,11 +931,12 @@ def encode_policy_approved(
     if allowed_syms:
         conjuncts.append(z3.Or(*[state.symbol == z3.StringVal(s) for s in allowed_syms]))
 
-    # 3a. PFIC veto (BUY for US tax persons)
+    # 3a. PFIC veto (BUY for US tax persons; sync all 5 Canadian suffixes)
     if policy.is_us_tax_person:
         pfic_syms = [s.strip().upper() for s in policy.pfic_symbols if isinstance(s, str) and s.strip()]
         pfic_hit = [state.symbol == z3.StringVal(s) for s in pfic_syms]
-        pfic_hit.append(z3.SuffixOf(z3.StringVal(".TO"), state.symbol))
+        for sfx in _CANADIAN_EXCHANGE_SUFFIXES:
+            pfic_hit.append(z3.SuffixOf(z3.StringVal(sfx), state.symbol))
         conjuncts.append(z3.Implies(state.side == "BUY", z3.Not(z3.Or(*pfic_hit))))
 
     # 3b-tax. Wash sale / superficial loss (BUY)
@@ -811,30 +969,37 @@ def encode_policy_approved(
     # 3b. Order-type enforcement (LIMIT-only unless allow_market_orders=True)
     conjuncts.append(z3.Implies(z3.Not(eff_allow_market), state.order_type == "LIMIT"))
 
-    # 4. Shorting check
-    is_reducing_position = z3.And(state.side == "SELL", state.held_qty >= state.quantity)
-    reduces_exposure = z3.Or(
-        is_reducing_position,
-        z3.And(state.side == "BUY", state.held_qty < 0, state.quantity <= -state.held_qty),
+    # 4. Shorting check + unified exposure-reduction / flip predicates
+    is_reducing_long = z3.And(state.side == "SELL", state.held_qty > 0, state.quantity <= state.held_qty)
+    is_covering_short = z3.And(state.side == "BUY", state.held_qty < 0, state.quantity <= -state.held_qty)
+    reduces_exposure = z3.Or(is_reducing_long, is_covering_short)
+    is_flipping = z3.Or(
+        z3.And(state.side == "SELL", state.held_qty > 0, state.quantity > state.held_qty),
+        z3.And(state.side == "BUY", state.held_qty < 0, state.quantity > -state.held_qty),
     )
     conjuncts.append(z3.Implies(z3.And(state.side == "SELL", z3.Not(eff_allow_shorting)), state.held_qty >= state.quantity))
 
-    # 5. Daily loss circuit breaker (worst of reported daily P&L and drawdown vs day_start_equity)
+    # 5. Daily loss circuit breaker (exits allowed)
     daily_loss_usd = z3.If(state.daily_pnl_usd >= 0, z3.RealVal(0), -state.daily_pnl_usd)
     max_dl_pct = _real(z3, policy.max_daily_loss_pct)
-    conjuncts.append(daily_loss_usd * 100 < max_dl_pct * state.nav_usd)
+    conjuncts.append(z3.Implies(z3.Not(reduces_exposure), daily_loss_usd * 100 < max_dl_pct * state.nav_usd))
     day_start_loss_usd = z3.If(
         state.nav_usd >= state.day_start_equity_usd,
         z3.RealVal(0),
         state.day_start_equity_usd - state.nav_usd,
     )
-    conjuncts.append(z3.Implies(state.has_day_start_equity, day_start_loss_usd * 100 < max_dl_pct * state.day_start_equity_usd))
+    conjuncts.append(
+        z3.Implies(
+            z3.And(z3.Not(reduces_exposure), state.has_day_start_equity),
+            day_start_loss_usd * 100 < max_dl_pct * state.day_start_equity_usd,
+        )
+    )
 
     # 5a. Day-start equity requirement
     if policy.require_day_start_equity:
         conjuncts.append(
             z3.Implies(
-                z3.Not(is_reducing_position),
+                z3.Not(reduces_exposure),
                 z3.And(state.has_day_start_equity, state.day_start_session_valid),
             )
         )
@@ -846,21 +1011,21 @@ def encode_policy_approved(
     if policy.max_entries_per_session is not None:
         conjuncts.append(
             z3.Implies(
-                z3.And(z3.Not(is_reducing_position), z3.Not(exempt_entry_cap)),
+                z3.And(z3.Not(reduces_exposure), z3.Not(exempt_entry_cap)),
                 state.session_entries < policy.max_entries_per_session,
             )
         )
     if policy.block_last_session_of_week:
         conjuncts.append(
             z3.Implies(
-                z3.And(z3.Not(is_reducing_position), z3.Not(exempt_last_session)),
+                z3.And(z3.Not(reduces_exposure), z3.Not(exempt_last_session)),
                 z3.Not(state.is_last_session_of_week),
             )
         )
     if policy.early_close_entry_cutoff_minutes is not None:
         conjuncts.append(
             z3.Implies(
-                z3.And(z3.Not(is_reducing_position), z3.Not(exempt_cutoff), state.is_early_close),
+                z3.And(z3.Not(reduces_exposure), z3.Not(exempt_cutoff), state.is_early_close),
                 state.mins_before_early_close > policy.early_close_entry_cutoff_minutes,
             )
         )
@@ -868,14 +1033,14 @@ def encode_policy_approved(
     if cutoff_mins is not None:
         conjuncts.append(
             z3.Implies(
-                z3.And(z3.Not(is_reducing_position), z3.Not(exempt_cutoff)),
+                z3.And(z3.Not(reduces_exposure), z3.Not(exempt_cutoff)),
                 state.eval_et_minutes < cutoff_mins,
             )
         )
 
     # 6c. Monitor heartbeat
     if policy.require_monitor_heartbeat:
-        conjuncts.append(z3.Implies(z3.Not(is_reducing_position), state.heartbeat_ok))
+        conjuncts.append(z3.Implies(z3.Not(reduces_exposure), state.heartbeat_ok))
 
     # 6d. Opt-in desk entry rules (new exposure only)
     if policy.min_signal_score is not None:
@@ -940,27 +1105,55 @@ def encode_policy_approved(
             )
         )
 
-    # 7. Reference / limit price required for deterministic sizing
-    conjuncts.append(state.has_limit_price)
-    mult = z3.If(state.venue_type == "OPTIONS", z3.RealVal(100), z3.RealVal(1))
-    order_notional = state.quantity * state.limit_price * mult
+    # 7. Reference / entry / sizing price & marketable limit deviation
+    is_mkt = state.order_type == "MARKET"
+    has_entry_price = z3.If(is_mkt, z3.Or(state.has_limit_price, state.has_ref_price), state.has_limit_price)
+    conjuncts.append(has_entry_price)
+    entry_price = z3.If(
+        is_mkt,
+        z3.If(state.has_limit_price, state.limit_price, state.ref_price),
+        state.limit_price,
+    )
+    sizing_price = state.sizing_price
+    conjuncts.append(
+        z3.Implies(
+            z3.And(z3.Not(is_mkt), state.has_limit_price, state.has_ref_price),
+            z3.If(
+                state.side == "SELL",
+                state.limit_price * 10_000 >= state.ref_price * _real(z3, 10_000.0 - policy.max_marketable_deviation_bps),
+                state.limit_price * 10_000 <= state.ref_price * _real(z3, 10_000.0 + policy.max_marketable_deviation_bps),
+            ),
+        )
+    )
+
+    order_notional = state.quantity * sizing_price * state.mult
+    abs_held_qty = z3.If(state.held_qty >= 0, state.held_qty, -state.held_qty)
+    post_flip_notional = (state.quantity - abs_held_qty) * sizing_price * state.mult
+    post_symbol_notional = z3.If(is_flipping, post_flip_notional, state.held_notional_usd + order_notional)
+    proj_gross_no_pending = z3.If(
+        is_flipping,
+        state.other_gross_exposure_usd + post_flip_notional,
+        state.gross_exposure_usd + order_notional,
+    )
+    proj_gross_usd = proj_gross_no_pending + state.pending_gross_usd
 
     # 8. Max order notional cap
     conjuncts.append(order_notional <= eff_max_notional)
 
     # 8a. Cash check
+    eff_cash = z3.If(state.cash_usd >= state.pending_buy_usd, state.cash_usd - state.pending_buy_usd, z3.RealVal(0))
     conjuncts.append(
         z3.Implies(
-            z3.And(state.side == "BUY", z3.Not(is_reducing_position), z3.Not(eff_allow_margin)),
-            order_notional <= state.cash_usd,
+            z3.And(state.side == "BUY", z3.Not(reduces_exposure), z3.Not(eff_allow_margin)),
+            order_notional <= eff_cash,
         )
     )
 
     # 8b. Max gross exposure cap
     conjuncts.append(
         z3.Implies(
-            z3.And(eff_has_max_gross, z3.Not(is_reducing_position)),
-            (state.gross_exposure_usd + order_notional) * 100 <= eff_max_gross_pct * state.nav_usd,
+            z3.And(eff_has_max_gross, z3.Not(reduces_exposure)),
+            proj_gross_usd * 100 <= eff_max_gross_pct * state.nav_usd,
         )
     )
 
@@ -975,18 +1168,18 @@ def encode_policy_approved(
             )
         )
 
-    # 8c. Position concentration cap
+    # 8c. Position concentration cap (with flip deduplication + pending symbol notional)
     conjuncts.append(
         z3.Implies(
-            z3.Not(is_reducing_position),
-            (state.held_notional_usd + order_notional) * 100 <= eff_max_conc_pct * state.nav_usd,
+            z3.Not(reduces_exposure),
+            (post_symbol_notional + state.pending_sym_notional) * 100 <= eff_max_conc_pct * state.nav_usd,
         )
     )
 
     # 8d. Daily cumulative notional cap
     conjuncts.append(
         z3.Implies(
-            z3.Not(is_reducing_position),
+            z3.Not(reduces_exposure),
             state.daily_cum_notional_usd + order_notional <= eff_max_daily_cum,
         )
     )
@@ -994,7 +1187,7 @@ def encode_policy_approved(
     # 8e. Sliding 60-second rate limit
     conjuncts.append(
         z3.Implies(
-            z3.Not(is_reducing_position),
+            z3.Not(reduces_exposure),
             state.recent_orders_1m < policy.max_orders_per_minute,
         )
     )
@@ -1005,27 +1198,28 @@ def encode_policy_approved(
         state.venue == "kalshi",
         state.venue == "polymarket",
     )
+    risk_anchor_price = z3.If(z3.And(is_mkt, state.side == "BUY"), sizing_price, entry_price)
     valid_stop_dir = z3.If(
         state.side == "BUY",
-        state.stop_price < state.limit_price,
-        state.stop_price > state.limit_price,
+        state.stop_price < entry_price,
+        state.stop_price > entry_price,
     )
     conjuncts.append(z3.Implies(state.has_stop_price, valid_stop_dir))
     conjuncts.append(
         z3.Implies(
-            z3.And(eff_require_stop, z3.Not(is_pm), z3.Not(is_reducing_position)),
+            z3.And(eff_require_stop, z3.Not(is_pm), z3.Not(reduces_exposure)),
             state.has_stop_price,
         )
     )
 
     pm_stop_dist = z3.If(
         state.side == "BUY",
-        state.limit_price,
-        z3.If(1.0 - state.limit_price > 0, 1.0 - state.limit_price, z3.RealVal(0)),
+        sizing_price,
+        z3.If(1.0 - entry_price > 0, 1.0 - entry_price, z3.RealVal(0)),
     )
     stop_distance = z3.If(
         state.has_stop_price,
-        z3.If(state.side == "BUY", state.limit_price - state.stop_price, state.stop_price - state.limit_price),
+        z3.If(state.side == "BUY", risk_anchor_price - state.stop_price, state.stop_price - risk_anchor_price),
         z3.If(is_pm, pm_stop_dist, z3.RealVal(0)),
     )
     has_stop_distance = z3.Or(
@@ -1033,7 +1227,7 @@ def encode_policy_approved(
         z3.And(z3.Not(state.has_stop_price), is_pm, pm_stop_dist > 0),
     )
 
-    trade_risk_usd = stop_distance * state.quantity * mult
+    trade_risk_usd = stop_distance * state.quantity * state.mult
     eff_heat_usd = state.stopped_or_pm_heat_usd + state.unstopped_equity_mv_usd * _real(
         z3, policy.unstopped_position_heat_pct / 100.0
     )
@@ -1056,7 +1250,7 @@ def encode_policy_approved(
         cluster_risk_usd = z3.Sum(*cluster_terms) if cluster_terms else z3.RealVal(0)
         conjuncts.append(
             z3.Implies(
-                z3.And(z3.Not(is_reducing_position), z3.Not(has_stop_distance), state.open_position_count > 0),
+                z3.And(z3.Not(reduces_exposure), z3.Not(has_stop_distance), state.open_position_count > 0),
                 z3.BoolVal(False),
             )
         )
@@ -1070,8 +1264,8 @@ def encode_policy_approved(
     # 12. Target direction & Fractional-Kelly sizing
     valid_target_dir = z3.If(
         state.side == "BUY",
-        state.target_price > state.limit_price,
-        state.target_price < state.limit_price,
+        state.target_price > entry_price,
+        state.target_price < entry_price,
     )
     conjuncts.append(z3.Implies(z3.And(has_stop_distance, state.has_target_price), valid_target_dir))
 
@@ -1082,9 +1276,11 @@ def encode_policy_approved(
             p_prop = z3.If(state.confidence <= max_conf, state.confidence, max_conf)
             target_dist = z3.If(
                 state.side == "BUY",
-                state.target_price - state.limit_price,
-                state.limit_price - state.target_price,
+                state.target_price - entry_price,
+                entry_price - state.target_price,
             )
+            # Section 10 already enforces trade_risk_pct <= eff_max_risk_pct, so when
+            # enforce_trusted_kelly=True, <= min(raw_kelly, eff_max) holds iff <= raw_kelly.
             kelly_ok = z3.And(
                 p_prop * target_dist > (1.0 - p_prop) * stop_distance,
                 trade_risk_usd * target_dist <= state.nav_usd * frac_mult * (p_prop * target_dist - (1.0 - p_prop) * stop_distance),
@@ -1105,26 +1301,84 @@ def encode_policy_approved(
             )
 
     # 13. Prediction market exposure cap
+    proj_pm_usd = z3.If(
+        is_flipping,
+        z3.If(
+            state.existing_pm_exposure_usd >= state.held_notional_usd,
+            state.existing_pm_exposure_usd - state.held_notional_usd,
+            z3.RealVal(0),
+        )
+        + post_symbol_notional
+        + state.pending_sym_notional,
+        state.existing_pm_exposure_usd + order_notional + state.pending_sym_notional,
+    )
     conjuncts.append(
         z3.Implies(
-            is_pm,
-            (state.existing_pm_exposure_usd + order_notional) * 100
-            <= _real(z3, policy.max_prediction_market_exposure_pct) * state.nav_usd,
+            z3.And(is_pm, z3.Not(reduces_exposure)),
+            proj_pm_usd * 100 <= _real(z3, policy.max_prediction_market_exposure_pct) * state.nav_usd,
         )
     )
 
-    # 14. Composable AST rules (clearfills.rule/v1)
+    core_ok = z3.And(*conjuncts)
+
+    # 14. Composable AST rules separated into 3-valued verdict actions
+    veto_hits: list[Any] = []
+    hold_hits: list[Any] = []
     if include_composable_rules and policy.composable_rules:
         for rule in policy.composable_rules:
-            conjuncts.append(z3.Not(_translate_rule_node(z3, rule.when, state)))
+            cond = _translate_rule_node(z3, rule.when, state)
+            if rule.action == "HOLD_FOR_APPROVAL":
+                hold_hits.append(cond)
+            else:
+                veto_hits.append(cond)
+
+    veto_rules_hit = z3.Or(*veto_hits) if veto_hits else z3.BoolVal(False)
+    hold_rules_hit = z3.Or(*hold_hits) if hold_hits else z3.BoolVal(False)
+
+    not_vetoed = z3.And(core_ok, z3.Not(veto_rules_hit))
+    allows = z3.And(not_vetoed, z3.Not(hold_rules_hit))
+    held = z3.And(not_vetoed, hold_rules_hit)
 
     meta = {
         "eff_max_notional": eff_max_notional,
+        "eff_max_risk_pct": eff_max_risk_pct,
         "eff_require_stop": eff_require_stop,
         "in_stop_exempt_sleeve": in_stop_exempt_sleeve,
         "is_pm": is_pm,
+        "reduces_exposure": reduces_exposure,
+        "mult": state.mult,
+        "order_notional": order_notional,
+        "sizing_price": sizing_price,
+        "entry_price": entry_price,
+        "stop_distance": stop_distance,
+        "has_stop_distance": has_stop_distance,
     }
-    return z3.And(*conjuncts), meta
+    return PolicyVerdictFormulas(
+        allows=allows,
+        not_vetoed=not_vetoed,
+        held=held,
+        core_ok=core_ok,
+        veto_rules_hit=veto_rules_hit,
+        hold_rules_hit=hold_rules_hit,
+        meta=meta,
+    )
+
+
+def encode_policy_approved(
+    z3: Any,
+    state: _SymbolicState,
+    policy: RiskPolicy,
+    *,
+    include_composable_rules: bool = True,
+) -> tuple[Any, dict[str, Any]]:
+    """Backward-compatible wrapper returning (allows_formula, metadata)."""
+    verdict = encode_policy_verdict(
+        z3,
+        state,
+        policy,
+        include_composable_rules=include_composable_rules,
+    )
+    return verdict.allows, verdict.meta
 
 
 def _z3_model_value(z3: Any, model: Any, expr: Any) -> Any:
@@ -1144,29 +1398,43 @@ def _z3_model_value(z3: Any, model: Any, expr: Any) -> Any:
 
 
 def _extract_witness(z3: Any, model: Any, state: _SymbolicState) -> dict[str, Any]:
-    """Extract a clean, human-readable concrete (proposal, portfolio, context) witness from a Z3 model."""
+    """Extract a human-readable concrete (proposal, portfolio, context) witness from a Z3 model."""
     has_limit = _z3_model_value(z3, model, state.has_limit_price)
+    has_ref = _z3_model_value(z3, model, state.has_ref_price)
     has_stop = _z3_model_value(z3, model, state.has_stop_price)
     has_target = _z3_model_value(z3, model, state.has_target_price)
     lmt = _z3_model_value(z3, model, state.limit_price) if has_limit else None
+    ref_px = _z3_model_value(z3, model, state.ref_price) if has_ref else None
     stp = _z3_model_value(z3, model, state.stop_price) if has_stop else None
     tgt = _z3_model_value(z3, model, state.target_price) if has_target else None
     qty = _z3_model_value(z3, model, state.quantity)
+    sym = _z3_model_value(z3, model, state.symbol)
     vtype = _z3_model_value(z3, model, state.venue_type)
-    mult = 100.0 if vtype == "OPTIONS" else 1.0
-    notional = (qty * lmt * mult) if (lmt is not None) else (
-        _z3_model_value(z3, model, state.ctx_notional) if _z3_model_value(z3, model, state.has_ctx_notional) else None
-    )
+    mult = contract_multiplier_for(sym, VenueType(vtype))
+    otype = _z3_model_value(z3, model, state.order_type)
+    if otype == "MARKET":
+        eff_s_px = max(lmt or 0.0, (ref_px * 1.01) if ref_px is not None else 0.0)
+        notional = (qty * eff_s_px * mult) if eff_s_px > 0 else None
+    elif lmt is not None:
+        eff_s_px = max(lmt, ref_px) if ref_px is not None else lmt
+        notional = qty * eff_s_px * mult
+    else:
+        notional = (
+            _z3_model_value(z3, model, state.ctx_notional)
+            if _z3_model_value(z3, model, state.has_ctx_notional)
+            else None
+        )
 
     out: dict[str, Any] = {
         "order": {
-            "symbol": _z3_model_value(z3, model, state.symbol),
+            "symbol": sym,
             "side": _z3_model_value(z3, model, state.side),
             "venue": _z3_model_value(z3, model, state.venue),
             "venue_type": vtype,
-            "order_type": _z3_model_value(z3, model, state.order_type),
+            "order_type": otype,
             "quantity": qty,
             "limit_price": lmt,
+            "reference_price_usd": ref_px,
             "stop_price": stp,
             "target_price": tgt,
             "notional_usd": notional,
@@ -1232,12 +1500,65 @@ def _run_solver_check(
     formula: Any,
     *,
     timeout_ms: int,
+    prefer_witness_hint: bool = False,
+    witness_symbols: Optional[list[str]] = None,
+    pin_default_nav: bool = True,
 ) -> tuple[str, Optional[dict[str, Any]], float]:
     t0 = time.perf_counter()
     solver = z3.Solver()
     solver.set("timeout", timeout_ms)
     solver.add(state.domain)
     solver.add(formula)
+
+    if prefer_witness_hint:
+        base_hints = [
+            state.held_qty == 0,
+            state.open_position_count == 0,
+            z3.Not(state.has_ref_price),
+            z3.Not(state.has_target_price),
+            state.pending_buy_usd == 0,
+            state.pending_sym_notional == 0,
+            state.pending_gross_usd == 0,
+            state.daily_pnl_usd == 0,
+        ]
+        # Phase 1: try candidate symbols + EQUITY first (still formally checked by Z3 against full policy & AST!)
+        for cand_sym in (witness_symbols or ["AAPL"]):
+            if pin_default_nav:
+                solver.push()
+                solver.set("timeout", min(timeout_ms, 200))
+                solver.add(
+                    *base_hints,
+                    state.nav_usd == _real(z3, 100_000.0),
+                    state.venue_type == z3.StringVal("EQUITY"),
+                    state.symbol == z3.StringVal(cand_sym),
+                )
+                if solver.check() == z3.sat:
+                    elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
+                    return "sat", _extract_witness(z3, solver.model(), state), elapsed
+                solver.pop()
+
+            solver.push()
+            solver.set("timeout", min(timeout_ms, 250))
+            solver.add(
+                *base_hints,
+                state.venue_type == z3.StringVal("EQUITY"),
+                state.symbol == z3.StringVal(cand_sym),
+            )
+            if solver.check() == z3.sat:
+                elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
+                return "sat", _extract_witness(z3, solver.model(), state), elapsed
+            solver.pop()
+
+        # Phase 2: unpinned symbol with clean baseline scalars
+        solver.push()
+        solver.set("timeout", min(timeout_ms, 500))
+        solver.add(*base_hints)
+        if solver.check() == z3.sat:
+            elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
+            return "sat", _extract_witness(z3, solver.model(), state), elapsed
+        solver.pop()
+        solver.set("timeout", timeout_ms)
+
     res = solver.check()
     elapsed = round((time.perf_counter() - t0) * 1000.0, 3)
     if res == z3.unsat:
@@ -1247,27 +1568,286 @@ def _run_solver_check(
     return "unknown", None, elapsed
 
 
+def evaluate_policy_z3_ground(
+    proposal: TradeProposal,
+    portfolio: PortfolioSnapshot,
+    policy: RiskPolicy,
+    *,
+    rule_context: Optional[Mapping[str, Any]] = None,
+    now: Optional[datetime] = None,
+    daily_cumulative_notional_usd: float = 0.0,
+    recent_order_count_1m: int = 0,
+    heartbeat_ok: bool = True,
+    timeout_ms: int = 2000,
+) -> Literal["ALLOW", "HOLD_FOR_APPROVAL", "VETO"]:
+    """Evaluate a concrete (TradeProposal, PortfolioSnapshot, RiskPolicy) in Z3 for differential testing."""
+    z3 = _require_z3()
+    state = _build_symbolic_state(z3, [policy], concrete_mult=proposal.contract_multiplier)
+    verdict = encode_policy_verdict(z3, state, policy)
+
+    eval_dt = (now or proposal.created_at).astimezone(timezone.utc)
+    eval_et = eval_dt.astimezone(_ET)
+    sym = proposal.symbol.strip().upper()
+    venue = proposal.venue.strip().lower()
+    held_qty = portfolio.held_quantity(sym)
+    held_notional = portfolio.held_notional_usd(sym)
+    other_gross = max(0.0, portfolio.gross_exposure_usd - held_notional)
+
+    this_signed_mv = sum(
+        pos.quantity * pos.current_price * pos.contract_multiplier
+        for pos in portfolio.open_positions
+        if pos.symbol == sym and pos.quantity != 0
+    )
+    other_signed_mv = (
+        sum(
+            pos.quantity * pos.current_price * pos.contract_multiplier
+            for pos in portfolio.open_positions
+            if pos.quantity != 0
+        )
+        - this_signed_mv
+    )
+    other_pm = sum(
+        pos.market_value_usd
+        for pos in portfolio.open_positions
+        if pos.symbol != sym
+        and pos.quantity != 0
+        and (pos.venue_type == VenueType.PREDICTION_MARKET or pos.venue in {"polymarket", "kalshi"})
+    )
+
+    ref_px = resolve_reference_price(proposal, portfolio)
+    ctx_notional = _lookup_context(rule_context, "order.notional_usd")
+    has_ctx_notional = isinstance(ctx_notional, (int, float)) and not isinstance(ctx_notional, bool) and math.isfinite(float(ctx_notional)) and float(ctx_notional) > 0
+
+    ctx_ac = _lookup_context(rule_context, "order.asset_class")
+    ctx_dom = _lookup_context(rule_context, "instrument.domicile")
+    ctx_ccy = _lookup_context(rule_context, "instrument.currency")
+    ctx_yield = _lookup_context(rule_context, "instrument.yield_pct")
+    has_yield = isinstance(ctx_yield, (int, float)) and not isinstance(ctx_yield, bool) and math.isfinite(float(ctx_yield))
+    ctx_sup = _lookup_context(rule_context, "tax.superficial_loss_risk")
+
+    if isinstance(ctx_sup, bool):
+        sup_risk = ctx_sup
+    else:
+        sup_risk = False
+        if proposal.side == Side.BUY and portfolio.recent_loss_sales:
+            prop_utc = eval_dt.date()
+            for sale in portfolio.recent_loss_sales:
+                if sale.symbol.strip().upper() != sym:
+                    continue
+                sold_dt = sale.sold_at if sale.sold_at.tzinfo else sale.sold_at.replace(tzinfo=timezone.utc)
+                if abs((prop_utc - sold_dt.astimezone(timezone.utc).date()).days) <= 30:
+                    sup_risk = True
+                    break
+
+    pf_recent_sale = False
+    if proposal.side == Side.BUY and portfolio.recent_loss_sales:
+        prop_utc = eval_dt.date()
+        for sale in portfolio.recent_loss_sales:
+            if sale.symbol.strip().upper() != sym:
+                continue
+            sold_dt = sale.sold_at if sale.sold_at.tzinfo else sale.sold_at.replace(tzinfo=timezone.utc)
+            if abs((prop_utc - sold_dt.astimezone(timezone.utc).date()).days) <= 30:
+                pf_recent_sale = True
+                break
+
+    stopped_or_pm_heat = 0.0
+    unstopped_eq_mv = 0.0
+    for pos in portfolio.open_positions:
+        if pos.quantity == 0:
+            continue
+        if pos.stop_price is not None:
+            stopped_or_pm_heat += abs(pos.current_price - pos.stop_price) * abs(pos.quantity) * pos.contract_multiplier
+        elif pos.venue_type == VenueType.PREDICTION_MARKET or pos.venue in {"polymarket", "kalshi"}:
+            stopped_or_pm_heat += abs(pos.quantity) * pos.current_price
+        else:
+            _, pos_sl = policy.resolve_sleeve(pos.symbol)
+            if pos_sl is None or pos_sl.require_stop_loss is not False:
+                unstopped_eq_mv += pos.market_value_usd
+
+    cal = policy.exchange_calendar()
+    try:
+        is_last_week = cal.is_last_session_of_week(eval_et.date()) if policy.block_last_session_of_week else False
+    except Exception:
+        is_last_week = True
+    try:
+        early = cal.is_early_close(eval_et.date()) if policy.early_close_entry_cutoff_minutes is not None else False
+        close_t = cal.close_time(eval_et.date()) if early else None
+        mins_before = (
+            int((close_t.hour * 60 + close_t.minute) - (eval_et.hour * 60 + eval_et.minute))
+            if (early and close_t is not None)
+            else 720
+        )
+    except Exception:
+        early = True
+        mins_before = -1
+
+    dse_valid = False
+    if portfolio.day_start_equity_usd is not None and portfolio.day_start_session is not None:
+        try:
+            dse_valid = portfolio.day_start_session == cal.previous_session(eval_et.date())
+        except Exception:
+            dse_valid = False
+
+    consec_losses = 0
+    if portfolio.recent_trade_wins is not None and policy.max_consecutive_losses is not None:
+        n = policy.max_consecutive_losses
+        rec = list(portfolio.recent_trade_wins)
+        consec_losses = n if (len(rec) >= n and not any(rec[-n:])) else 0
+
+    sec_positions = 0
+    if proposal.sector:
+        sec_cf = proposal.sector.strip().casefold()
+        for pos in portfolio.open_positions:
+            if pos.quantity != 0 and (not pos.sector or pos.sector.strip().casefold() == sec_cf):
+                sec_positions += 1
+
+    corr_vals: dict[float, float] = {}
+    if policy.correlation_merge_threshold is not None:
+        for th in state.corr_buckets:
+            bucket = 0.0
+            for pos in portfolio.open_positions:
+                if pos.quantity == 0:
+                    continue
+                rho = 1.0 if pos.symbol == sym else portfolio.correlation(sym, pos.symbol)
+                if rho is None or rho > th:
+                    bucket += _position_risk_usd(pos, policy)
+            corr_vals[th] = bucket
+
+    def _norm_upper(val: Any) -> Optional[str]:
+        if isinstance(val, str) and val.strip():
+            return val.strip().upper()
+        return None
+
+    ac_str = _norm_upper(proposal.asset_class)
+    ctx_ac_str = _norm_upper(ctx_ac)
+    lc_str = _norm_upper(proposal.listing_country)
+    ctx_dom_str = _norm_upper(ctx_dom)
+    ctx_ccy_str = _norm_upper(ctx_ccy)
+    tif_str = _norm_upper(proposal.time_in_force)
+
+    base_eqs = [
+        state.symbol == z3.StringVal(sym),
+        state.side == z3.StringVal(proposal.side.value),
+        state.venue == z3.StringVal(venue),
+        state.venue_type == z3.StringVal(proposal.venue_type.value),
+        state.order_type == z3.StringVal(proposal.order_type.value),
+        state.quantity == _real(z3, proposal.quantity),
+        state.has_limit_price == z3.BoolVal(proposal.limit_price is not None and proposal.limit_price > 0),
+        state.limit_price == _real(z3, proposal.limit_price if (proposal.limit_price is not None and proposal.limit_price > 0) else 1.0),
+        state.has_ref_price == z3.BoolVal(ref_px is not None and ref_px > 0),
+        state.ref_price == _real(z3, ref_px if (ref_px is not None and ref_px > 0) else 1.0),
+        state.has_stop_price == z3.BoolVal(proposal.stop_price is not None and proposal.stop_price > 0),
+        state.stop_price == _real(z3, proposal.stop_price if (proposal.stop_price is not None and proposal.stop_price > 0) else 1.0),
+        state.has_target_price == z3.BoolVal(proposal.target_price is not None and proposal.target_price > 0),
+        state.target_price == _real(z3, proposal.target_price if (proposal.target_price is not None and proposal.target_price > 0) else 1.0),
+        state.confidence == _real(z3, proposal.confidence),
+        state.has_ctx_notional == z3.BoolVal(has_ctx_notional),
+        state.ctx_notional == _real(z3, float(ctx_notional) if has_ctx_notional else 1.0),
+        state.nav_usd == _real(z3, portfolio.nav_usd),
+        state.cash_usd == _real(z3, portfolio.cash_usd),
+        state.held_qty == _real(z3, held_qty),
+        state.held_notional_usd == _real(z3, held_notional),
+        state.other_gross_exposure_usd == _real(z3, other_gross),
+        state.other_signed_mv_usd == _real(z3, other_signed_mv),
+        state.other_pm_exposure_usd == _real(z3, other_pm),
+        state.pending_buy_usd == _real(z3, portfolio.pending_buy_usd()),
+        state.pending_sym_notional == _real(z3, portfolio.pending_notional_for(sym)),
+        state.pending_gross_usd == _real(z3, max(portfolio.pending_gross_usd(), portfolio.pending_notional_for(sym))),
+        state.open_position_count == z3.IntVal(portfolio.open_position_count),
+        state.daily_pnl_usd == _real(z3, portfolio.daily_pnl_usd),
+        state.has_day_start_equity == z3.BoolVal(portfolio.day_start_equity_usd is not None),
+        state.day_start_equity_usd == _real(z3, portfolio.day_start_equity_usd if portfolio.day_start_equity_usd is not None else portfolio.nav_usd),
+        state.day_start_session_valid == z3.BoolVal(dse_valid),
+        state.session_entries == z3.IntVal(portfolio.session_entries),
+        state.daily_cum_notional_usd == _real(z3, daily_cumulative_notional_usd),
+        state.recent_orders_1m == z3.IntVal(recent_order_count_1m),
+        state.stopped_or_pm_heat_usd == _real(z3, stopped_or_pm_heat),
+        state.unstopped_equity_mv_usd == _real(z3, min(unstopped_eq_mv, portfolio.gross_exposure_usd)),
+        state.is_last_session_of_week == z3.BoolVal(is_last_week),
+        state.is_early_close == z3.BoolVal(early),
+        state.mins_before_early_close == z3.IntVal(mins_before),
+        state.eval_et_minutes == z3.IntVal(eval_et.hour * 60 + eval_et.minute),
+        state.eval_year == z3.IntVal(eval_et.year),
+        state.eval_month == z3.IntVal(eval_et.month),
+        state.eval_day == z3.IntVal(eval_et.day),
+        state.heartbeat_ok == z3.BoolVal(heartbeat_ok),
+        state.has_signal_score == z3.BoolVal(proposal.signal_score is not None),
+        state.signal_score == _real(z3, proposal.signal_score if proposal.signal_score is not None else 0.0),
+        state.has_asset_class == z3.BoolVal(ac_str is not None),
+        state.asset_class == z3.StringVal(ac_str or ""),
+        state.ctx_has_asset_class == z3.BoolVal(ctx_ac_str is not None),
+        state.ctx_asset_class == z3.StringVal(ctx_ac_str or ""),
+        state.has_listing_country == z3.BoolVal(lc_str is not None),
+        state.listing_country == z3.StringVal(lc_str or ""),
+        state.ctx_has_domicile == z3.BoolVal(ctx_dom_str is not None),
+        state.ctx_domicile == z3.StringVal(ctx_dom_str or ""),
+        state.ctx_has_currency == z3.BoolVal(ctx_ccy_str is not None),
+        state.ctx_currency == z3.StringVal(ctx_ccy_str or ""),
+        state.has_yield_pct == z3.BoolVal(has_yield),
+        state.yield_pct == _real(z3, float(ctx_yield) if has_yield else 0.0),
+        state.has_time_in_force == z3.BoolVal(tif_str is not None),
+        state.time_in_force == z3.StringVal(tif_str or ""),
+        state.has_outside_rth == z3.BoolVal(proposal.outside_rth is not None),
+        state.outside_rth == z3.BoolVal(bool(proposal.outside_rth) if proposal.outside_rth is not None else True),
+        state.has_equity_peak == z3.BoolVal(portfolio.equity_peak_usd is not None),
+        state.equity_peak_usd == _real(z3, portfolio.equity_peak_usd if portfolio.equity_peak_usd is not None else portfolio.nav_usd),
+        state.has_recent_trade_wins == z3.BoolVal(portfolio.recent_trade_wins is not None),
+        state.consecutive_losses == z3.IntVal(consec_losses),
+        state.has_data_as_of == z3.BoolVal(proposal.data_as_of is not None),
+        state.stale_bars_age == z3.IntVal(0),
+        state.has_sector == z3.BoolVal(bool(proposal.sector)),
+        state.sector_positions == z3.IntVal(sec_positions),
+        state.has_measured_kelly == z3.BoolVal(
+            portfolio.measured_win_rate is not None and portfolio.measured_payoff_ratio is not None
+        ),
+        state.measured_win_rate == _real(z3, portfolio.measured_win_rate if portfolio.measured_win_rate is not None else 0.5),
+        state.measured_payoff_ratio == _real(z3, portfolio.measured_payoff_ratio if portfolio.measured_payoff_ratio is not None else 2.0),
+        state.pf_recent_loss_sale == z3.BoolVal(pf_recent_sale),
+        state.tax_superficial_loss_risk == z3.BoolVal(sup_risk),
+    ]
+    for th, expr in state.corr_buckets.items():
+        base_eqs.append(expr == _real(z3, corr_vals.get(th, 0.0)))
+
+    solver = z3.Solver()
+    solver.set("timeout", timeout_ms)
+    solver.add(state.domain)
+    solver.add(*base_eqs)
+
+    solver.push()
+    solver.add(verdict.not_vetoed)
+    res_nv = solver.check()
+    solver.pop()
+    if res_nv != z3.sat:
+        return "VETO"
+
+    solver.push()
+    solver.add(verdict.allows)
+    res_allow = solver.check()
+    solver.pop()
+    return "ALLOW" if res_allow == z3.sat else "HOLD_FOR_APPROVAL"
+
+
 def prove_policy_smt(
     policy: RiskPolicy,
     *,
     baseline_policy: Optional[RiskPolicy] = None,
     timeout_ms: int = 5000,
 ) -> SMTProofReport:
-    """Formally prove 5 RiskPolicy + clearfills.rule/v1 AST theorems using the Z3 SMT solver."""
+    """Formally prove 6 RiskPolicy + clearfills.rule/v1 AST theorems using the Z3 SMT solver."""
     z3 = _require_z3()
     t_start = time.perf_counter()
 
     policies = [policy] + ([baseline_policy] if baseline_policy is not None else [])
     state = _build_symbolic_state(z3, policies)
-    policy_ok, meta = encode_policy_approved(z3, state, policy)
+    v_cand = encode_policy_verdict(z3, state, policy)
 
     theorems: list[SMTTheoremResult] = []
 
-    # SMT-01: NO_MARKET_ORDER_APPROVED
+    # SMT-01: NO_MARKET_ORDER_APPROVED (neither ALLOW nor HOLD_FOR_APPROVAL)
     res1, model1, ms1 = _run_solver_check(
         z3,
         state,
-        z3.And(policy_ok, state.order_type == z3.StringVal("MARKET")),
+        z3.And(v_cand.not_vetoed, state.order_type == z3.StringVal("MARKET")),
         timeout_ms=timeout_ms,
     )
     if res1 == "unsat":
@@ -1278,7 +1858,7 @@ def prove_policy_smt(
                 goal="unsat",
                 solver_result="unsat",
                 passed=True,
-                detail="Proved unsat over all possible orders/portfolios: no order with order_type=='MARKET' can be approved.",
+                detail="Proved unsat over all possible orders/portfolios: no order with order_type=='MARKET' can escape veto.",
                 elapsed_ms=ms1,
             )
         )
@@ -1291,7 +1871,7 @@ def prove_policy_smt(
                 solver_result=res1,  # type: ignore[arg-type]
                 passed=False,
                 detail=(
-                    "Falsified: policy (or a sleeve override) permits approving a MARKET order."
+                    "Falsified: policy (or a sleeve override) permits non-veto for a MARKET order."
                     if res1 == "sat"
                     else "Z3 solver returned unknown within timeout."
                 ),
@@ -1304,7 +1884,7 @@ def prove_policy_smt(
     res2, model2, ms2 = _run_solver_check(
         z3,
         state,
-        z3.And(policy_ok, state.notional_usd > meta["eff_max_notional"]),
+        z3.And(v_cand.not_vetoed, v_cand.meta["order_notional"] > v_cand.meta["eff_max_notional"]),
         timeout_ms=timeout_ms,
     )
     if res2 == "unsat":
@@ -1317,7 +1897,7 @@ def prove_policy_smt(
                 solver_result="unsat",
                 passed=True,
                 detail=(
-                    f"Proved unsat over all possible orders/portfolios: no approved order exceeds "
+                    f"Proved unsat over all possible orders/portfolios: no non-vetoed order exceeds "
                     f"effective max_order_notional_usd (${policy.max_order_notional_usd:,.2f}{sleeve_note})."
                 ),
                 elapsed_ms=ms2,
@@ -1332,7 +1912,7 @@ def prove_policy_smt(
                 solver_result=res2,  # type: ignore[arg-type]
                 passed=False,
                 detail=(
-                    "Falsified: found approved order exceeding effective notional cap."
+                    "Falsified: found non-vetoed order exceeding effective notional cap."
                     if res2 == "sat"
                     else "Z3 solver returned unknown within timeout."
                 ),
@@ -1341,14 +1921,15 @@ def prove_policy_smt(
             )
         )
 
-    # SMT-03: NO_UNSTOPPED_ACTIVE_BUY
+    # SMT-03: NO_UNSTOPPED_ACTIVE_BUY (new/expanding equity BUY without stop_price must be vetoed)
     non_exempt_equity_buy_no_stop = z3.And(
-        policy_ok,
+        v_cand.not_vetoed,
         state.venue_type == z3.StringVal("EQUITY"),
-        z3.Not(meta["is_pm"]),
+        z3.Not(v_cand.meta["is_pm"]),
+        z3.Not(v_cand.meta["reduces_exposure"]),
         state.side == z3.StringVal("BUY"),
         z3.Not(state.has_stop_price),
-        z3.Not(meta["in_stop_exempt_sleeve"]),
+        z3.Not(v_cand.meta["in_stop_exempt_sleeve"]),
     )
     res3, model3, ms3 = _run_solver_check(
         z3,
@@ -1364,7 +1945,7 @@ def prove_policy_smt(
                 goal="unsat",
                 solver_result="unsat",
                 passed=True,
-                detail="Proved unsat over all non-exempt equity BUY orders: stop-loss is strictly mandatory.",
+                detail="Proved unsat over all non-exempt active equity BUY entries: stop-loss is strictly mandatory.",
                 elapsed_ms=ms3,
             )
         )
@@ -1377,7 +1958,7 @@ def prove_policy_smt(
                 solver_result=res3,  # type: ignore[arg-type]
                 passed=False,
                 detail=(
-                    "Falsified: non-exempt equity BUY order without stop_price can be approved (require_stop_loss=False)."
+                    "Falsified: non-exempt equity BUY entry without stop_price can escape veto (require_stop_loss=False)."
                     if res3 == "sat"
                     else "Z3 solver returned unknown within timeout."
                 ),
@@ -1386,7 +1967,7 @@ def prove_policy_smt(
             )
         )
 
-    # SMT-04: MONOTONE_TIGHTEN_ONLY
+    # SMT-04: MONOTONE_TIGHTEN_ONLY on 3-valued verdict lattice (ALLOW < HOLD_FOR_APPROVAL < VETO)
     if baseline_policy is None:
         theorems.append(
             SMTTheoremResult(
@@ -1400,12 +1981,47 @@ def prove_policy_smt(
             )
         )
     else:
-        baseline_ok, _ = encode_policy_approved(z3, state, baseline_policy)
+        v_base = encode_policy_verdict(z3, state, baseline_policy)
+        loosened_lattice = z3.Or(
+            z3.And(v_cand.allows, z3.Not(v_base.allows)),
+            z3.And(v_cand.not_vetoed, z3.Not(v_base.not_vetoed)),
+        )
+        smt04_hints: list[str] = []
+        for pol_src in (policy, baseline_policy):
+            for s in (*pol_src.allowed_symbols, *pol_src.blocked_symbols):
+                clean_s = str(s).strip().upper()
+                if clean_s and clean_s not in smt04_hints:
+                    smt04_hints.append(clean_s)
+            for win in pol_src.insider_blackout_windows:
+                if isinstance(win, Mapping) and win.get("symbol"):
+                    clean_s = str(win["symbol"]).strip().upper()
+                    if clean_s and clean_s not in smt04_hints:
+                        smt04_hints.append(clean_s)
+            for sl in pol_src.sleeves.values():
+                for s in sl.symbols:
+                    clean_s = str(s).strip().upper()
+                    if clean_s and clean_s not in smt04_hints:
+                        smt04_hints.append(clean_s)
+            for rule in pol_src.composable_rules:
+                for p in _iter_rule_predicates(rule.when):
+                    if p.field == "order.symbol":
+                        vals = p.value if isinstance(p.value, list) else [p.value]
+                        for s in vals:
+                            if isinstance(s, str) and s.strip():
+                                clean_s = s.strip().upper()
+                                if clean_s not in smt04_hints:
+                                    smt04_hints.append(clean_s)
+        for fallback_s in ("AAPL", "MSFT", "NVDA", "SPY"):
+            if fallback_s not in smt04_hints:
+                smt04_hints.append(fallback_s)
         res4, model4, ms4 = _run_solver_check(
             z3,
             state,
-            z3.And(policy_ok, z3.Not(baseline_ok)),
+            loosened_lattice,
             timeout_ms=timeout_ms,
+            prefer_witness_hint=True,
+            witness_symbols=smt04_hints[:6],
+            pin_default_nav=False,
         )
         if res4 == "unsat":
             theorems.append(
@@ -1415,7 +2031,7 @@ def prove_policy_smt(
                     goal="unsat",
                     solver_result="unsat",
                     passed=True,
-                    detail="Proved unsat: every order/portfolio approved by policy is also approved by baseline_policy.",
+                    detail="Proved unsat across ALLOW < HOLD_FOR_APPROVAL < VETO: every verdict under candidate is at least as strict as baseline_policy.",
                     elapsed_ms=ms4,
                 )
             )
@@ -1428,7 +2044,7 @@ def prove_policy_smt(
                     solver_result=res4,  # type: ignore[arg-type]
                     passed=False,
                     detail=(
-                        "Falsified (policy loosened): counterexample is approved by new policy but rejected by baseline_policy."
+                        "Falsified (policy loosened): counterexample achieves a less strict verdict (ALLOW or HOLD_FOR_APPROVAL) than under baseline_policy."
                         if res4 == "sat"
                         else "Z3 solver returned unknown within timeout."
                     ),
@@ -1437,12 +2053,24 @@ def prove_policy_smt(
                 )
             )
 
-    # SMT-05: NON_VACUOUS_POLICY
+    # SMT-05: NON_VACUOUS_POLICY (at least one order reaches ALLOW or HOLD_FOR_APPROVAL)
+    blocked_or_pfic = {s.strip().upper() for s in policy.blocked_symbols}
+    if policy.is_us_tax_person:
+        blocked_or_pfic |= {s.strip().upper() for s in policy.pfic_symbols}
+    cand_syms: list[str] = []
+    for sym_candidate in (*policy.allowed_symbols, "AAPL", "MSFT", "QQQ", "ZZZCLEAN"):
+        clean_s = str(sym_candidate).strip().upper()
+        if clean_s and clean_s not in blocked_or_pfic and clean_s not in cand_syms:
+            cand_syms.append(clean_s)
+        if len(cand_syms) >= 3:
+            break
     res5, model5, ms5 = _run_solver_check(
         z3,
         state,
-        policy_ok,
+        v_cand.not_vetoed,
         timeout_ms=timeout_ms,
+        prefer_witness_hint=True,
+        witness_symbols=cand_syms or ["AAPL"],
     )
     if res5 == "sat":
         sym = (model5 or {}).get("order", {}).get("symbol", "NVDA")
@@ -1455,7 +2083,7 @@ def prove_policy_smt(
                 goal="sat",
                 solver_result="sat",
                 passed=True,
-                detail=f"Proved sat: at least one valid order satisfies policy + all composable_rules (witness: {sym}{n_str}).",
+                detail=f"Proved sat: at least one valid order satisfies policy without veto (witness: {sym}{n_str}).",
                 elapsed_ms=ms5,
                 witness=model5,
             )
@@ -1469,11 +2097,66 @@ def prove_policy_smt(
                 solver_result=res5,  # type: ignore[arg-type]
                 passed=False,
                 detail=(
-                    "Falsified (vacuous / overblocking contradiction): no valid order can ever satisfy policy + composable_rules."
+                    "Falsified (vacuous / overblocking contradiction): every possible order is hard-VETOed by policy + composable_rules."
                     if res5 == "unsat"
                     else "Z3 solver returned unknown within timeout."
                 ),
                 elapsed_ms=ms5,
+            )
+        )
+
+    # SMT-06: WORST_CASE_TRADE_RISK_BOUND
+    # Cross-rule check verifying that no sleeve override or arithmetic path permits a stopped equity
+    # entry with (limit_price, stop_price) whose risk exceeds policy.max_risk_per_trade_pct * nav / 100.
+    worst_case_risk_breach = z3.And(
+        v_cand.not_vetoed,
+        state.venue_type == z3.StringVal("EQUITY"),
+        z3.Not(v_cand.meta["is_pm"]),
+        z3.Not(v_cand.meta["reduces_exposure"]),
+        state.has_limit_price,
+        state.has_stop_price,
+        z3.If(state.side == "BUY", state.limit_price - state.stop_price, state.stop_price - state.limit_price)
+        * state.quantity
+        * v_cand.meta["mult"]
+        * 100
+        > _real(z3, policy.max_risk_per_trade_pct) * state.nav_usd,
+    )
+    res6, model6, ms6 = _run_solver_check(
+        z3,
+        state,
+        worst_case_risk_breach,
+        timeout_ms=timeout_ms,
+    )
+    if res6 == "unsat":
+        theorems.append(
+            SMTTheoremResult(
+                id="SMT-06",
+                name="WORST_CASE_TRADE_RISK_BOUND",
+                goal="unsat",
+                solver_result="unsat",
+                passed=True,
+                detail=(
+                    f"Proved unsat over all stopped equity entries: per-trade stop risk never exceeds "
+                    f"max_risk_per_trade_pct ({policy.max_risk_per_trade_pct:.2f}% of NAV)."
+                ),
+                elapsed_ms=ms6,
+            )
+        )
+    else:
+        theorems.append(
+            SMTTheoremResult(
+                id="SMT-06",
+                name="WORST_CASE_TRADE_RISK_BOUND",
+                goal="unsat",
+                solver_result=res6,  # type: ignore[arg-type]
+                passed=False,
+                detail=(
+                    "Falsified: found non-vetoed stopped equity entry exceeding global max_risk_per_trade_pct."
+                    if res6 == "sat"
+                    else "Z3 solver returned unknown within timeout."
+                ),
+                elapsed_ms=ms6,
+                counterexample=model6,
             )
         )
 
@@ -1491,10 +2174,13 @@ def prove_policy_smt(
 
 
 __all__ = [
+    "PolicyVerdictFormulas",
     "SMTProofReport",
     "SMTTheoremResult",
     "SMT_PROOF_SCOPE",
     "encode_policy_approved",
+    "encode_policy_verdict",
+    "evaluate_policy_z3_ground",
     "is_z3_available",
     "prove_policy_smt",
 ]

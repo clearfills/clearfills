@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -31,8 +31,9 @@ from .models import (
     TradeProposal,
     utc_now,
 )
-from .policy import RiskFirewall, RiskPolicy, evaluate_proposal
+from .policy import RiskFirewall, RiskPolicy, _proposal_is_reducing, evaluate_proposal
 from .providers import PortfolioProvider
+from .state_store import SQLiteFirewallStateStore
 
 
 def _principal_entry(principal: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -113,6 +114,8 @@ class FirewallService:
         enforce_server_clock: bool = True,
         clock: Callable[[], datetime] = utc_now,
         heartbeat_source: Optional[Callable[[], "MonitorHeartbeat"]] = None,
+        state_dir: Optional[str | Path] = None,
+        state_store: Optional[SQLiteFirewallStateStore] = None,
     ) -> None:
         self.policy = policy
         self.kill_switch = kill_switch
@@ -126,6 +129,8 @@ class FirewallService:
             enforce_server_clock=enforce_server_clock,
             clock=clock,
             heartbeat_source=heartbeat_source,
+            state_dir=state_dir,
+            state_store=state_store,
         )
         self._custom_guards: dict[str, CustomGuardFn] = {}
         self._declarative_rules: dict[str, DeclarativeGuardRule] = {}
@@ -206,6 +211,14 @@ class FirewallService:
             ttl_seconds=ttl_seconds,
             spent_nonces_path=base / "spent_nonces.json",
         )
+        pub_path = base / "authority_ed25519.pub"
+        pub_pem = authority.public_key_pem()
+        try:
+            if not pub_path.exists() or pub_path.read_text(encoding="utf-8") != pub_pem:
+                pub_path.write_text(pub_pem, encoding="utf-8")
+                os.chmod(pub_path, 0o644)
+        except OSError:
+            pass
         resolved_webhook_url = (
             checkpoint_webhook_url
             if checkpoint_webhook_url is not None
@@ -227,6 +240,7 @@ class FirewallService:
             enforce_server_clock=enforce_server_clock,
             clock=clock,
             heartbeat_source=heartbeat_source,
+            state_dir=base,
         )
 
     def propose(
@@ -240,40 +254,147 @@ class FirewallService:
         record_approval: bool = True,
         rule_context: Optional[Mapping[str, Any]] = None,
         approved_hold_codes: Optional[Iterable[str]] = None,
+        reserve_id: Optional[str] = None,
+        reserve_status: Literal["HOLD_FOR_APPROVAL", "RESERVED"] = "RESERVED",
+        reserve_ttl_seconds: float = 120.0,
+        exclude_reservation_id: Optional[str] = None,
     ) -> RiskDecision:
-        """Evaluate proposal, issue Ed25519 attestation if approved, and append to audit ledger.
+        """Evaluate proposal atomically, issue Ed25519 attestation if approved, and append to audit ledger.
 
         `principal` is who submitted the proposal as established by the host (credential type, key
         prefix, OAuth app, MCP client). It is recorded in the hash-chained entry, unlike `agent_id`,
         which the agent writes itself.
         """
-        # Keep RiskFirewall references in sync if caller mutated service.policy / service.kill_switch
-        self.firewall.policy = self.policy
-        self.firewall.kill_switch = self.kill_switch
+        with self.firewall._lock, self.firewall._state_store.transaction():
+            # Keep RiskFirewall references in sync if caller mutated service.policy / service.kill_switch
+            self.firewall.policy = self.policy
+            self.firewall.kill_switch = self.kill_switch
 
-        eval_now = self.firewall.now()
-        effective_proposal = (
-            proposal.model_copy(update={"created_at": eval_now})
-            if (self.firewall.enforce_server_clock or force_server_clock)
-            else proposal
-        )
-
-        resolved_portfolio, provider_err, provider_meta = self.firewall.resolve_portfolio(
-            portfolio, now=eval_now
-        )
-        if provider_err is not None:
-            code, reason = provider_err
-            decision = RiskDecision(
-                proposal_id=effective_proposal.proposal_id,
-                status=DecisionStatus.VETOED,
-                approved=False,
-                reason_codes=[code],
-                reasons=[reason],
-                metrics={"policy_version": self.policy.policy_version, **provider_meta},
-                evaluated_at=eval_now,
+            eval_now = self.firewall.now()
+            effective_proposal = (
+                proposal.model_copy(update={"created_at": eval_now})
+                if (self.firewall.enforce_server_clock or force_server_clock)
+                else proposal
             )
+
+            resolved_portfolio, provider_err, provider_meta = self.firewall.resolve_portfolio(
+                portfolio, now=eval_now
+            )
+            if provider_err is not None:
+                code, reason = provider_err
+                decision = RiskDecision(
+                    proposal_id=effective_proposal.proposal_id,
+                    status=DecisionStatus.VETOED,
+                    approved=False,
+                    reason_codes=[code],
+                    reasons=[reason],
+                    metrics={"policy_version": self.policy.policy_version, **provider_meta},
+                    evaluated_at=eval_now,
+                )
+                self.ledger.append(
+                    event_type="PROPOSAL_VETOED",
+                    actor=effective_proposal.agent_id,
+                    payload={
+                        "decision_id": decision.decision_id,
+                        "proposal_id": effective_proposal.proposal_id,
+                        "venue": effective_proposal.venue,
+                        "symbol": effective_proposal.symbol,
+                        "side": effective_proposal.side.value,
+                        "quantity": effective_proposal.quantity,
+                        "limit_price": effective_proposal.limit_price,
+                        "stop_price": effective_proposal.stop_price,
+                        "target_price": effective_proposal.target_price,
+                        "approved": False,
+                        "reason_codes": decision.reason_codes,
+                        "attestation_id": None,
+                        "order_hash": canonical_order_hash(effective_proposal),
+                        **_principal_entry(principal),
+                        **(dict(audit_metadata) if audit_metadata else {}),
+                    },
+                )
+                return decision
+
+            assert resolved_portfolio is not None
+            decision = self.firewall.evaluate_proposal(
+                proposal=effective_proposal,
+                portfolio=resolved_portfolio,
+                now=eval_now,
+                record_approval=False,
+                force_server_clock=False,
+                rule_context=rule_context,
+                approved_hold_codes=approved_hold_codes,
+                exclude_reservation_id=exclude_reservation_id,
+            )
+
+            # Evaluate extensible declarative rules and Python custom guards (fail closed on error)
+            custom_violations: list[GuardViolation] = []
+            for rule in self._declarative_rules.values():
+                try:
+                    v = evaluate_declarative_rule(rule, effective_proposal, resolved_portfolio)
+                    if v is not None:
+                        custom_violations.append(v)
+                except Exception as exc:
+                    custom_violations.append(
+                        GuardViolation(
+                            code="CUSTOM_GUARD_ERROR",
+                            reason=f"Declarative rule '{rule.rule_id}' raised {type(exc).__name__}: {exc}",
+                            guard_name=rule.name,
+                        )
+                    )
+
+            for gname, gfn in self._custom_guards.items():
+                try:
+                    res = gfn(effective_proposal, resolved_portfolio)
+                    if isinstance(res, GuardViolation):
+                        custom_violations.append(res)
+                    elif isinstance(res, list):
+                        custom_violations.extend(v for v in res if isinstance(v, GuardViolation))
+                except Exception as exc:
+                    custom_violations.append(
+                        GuardViolation(
+                            code="CUSTOM_GUARD_ERROR",
+                            reason=f"Custom guard '{gname}' raised {type(exc).__name__}: {exc}",
+                            guard_name=gname,
+                        )
+                    )
+
+            if custom_violations:
+                decision.approved = False
+                decision.status = DecisionStatus.VETOED
+                existing_hard = list(decision.metrics.get("hard_veto_reason_codes") or [])
+                for v in custom_violations:
+                    if v.code not in decision.reason_codes:
+                        decision.reason_codes.append(v.code)
+                    if v.code not in existing_hard:
+                        existing_hard.append(v.code)
+                    decision.reasons.append(f"[{v.guard_name}] {v.reason}")
+                if decision.metrics.get("hold_for_approval"):
+                    decision.metrics["hold_for_approval"] = False
+                decision.metrics["hard_veto_reason_codes"] = existing_hard
+
+            if decision.approved:
+                is_reducing = _proposal_is_reducing(effective_proposal, resolved_portfolio)
+                if record_approval:
+                    self.firewall.record_approved_order(
+                        effective_proposal,
+                        is_reducing_position=is_reducing,
+                        now=eval_now,
+                        portfolio=resolved_portfolio,
+                    )
+                elif reserve_id:
+                    self.firewall.reserve_order(
+                        reserve_id,
+                        effective_proposal,
+                        portfolio=resolved_portfolio,
+                        status=reserve_status,
+                        ttl_seconds=reserve_ttl_seconds,
+                        now=eval_now,
+                        is_reducing_position=is_reducing,
+                    )
+                decision.attestation = self.authority.issue(effective_proposal, now=eval_now)
+
             self.ledger.append(
-                event_type="PROPOSAL_VETOED",
+                event_type="PROPOSAL_APPROVED" if decision.approved else "PROPOSAL_VETOED",
                 actor=effective_proposal.agent_id,
                 payload={
                     "decision_id": decision.decision_id,
@@ -285,106 +406,15 @@ class FirewallService:
                     "limit_price": effective_proposal.limit_price,
                     "stop_price": effective_proposal.stop_price,
                     "target_price": effective_proposal.target_price,
-                    "approved": False,
+                    "approved": decision.approved,
                     "reason_codes": decision.reason_codes,
-                    "attestation_id": None,
-                    "order_hash": canonical_order_hash(effective_proposal),
+                    "attestation_id": decision.attestation.attestation_id if decision.attestation else None,
+                    "order_hash": decision.attestation.order_hash if decision.attestation else canonical_order_hash(effective_proposal),
                     **_principal_entry(principal),
                     **(dict(audit_metadata) if audit_metadata else {}),
                 },
             )
             return decision
-
-        assert resolved_portfolio is not None
-        decision = self.firewall.evaluate_proposal(
-            proposal=effective_proposal,
-            portfolio=resolved_portfolio,
-            now=eval_now,
-            record_approval=False,
-            force_server_clock=False,
-            rule_context=rule_context,
-            approved_hold_codes=approved_hold_codes,
-        )
-
-        # Evaluate extensible declarative rules and Python custom guards (fail closed on error)
-        custom_violations: list[GuardViolation] = []
-        for rule in self._declarative_rules.values():
-            try:
-                v = evaluate_declarative_rule(rule, effective_proposal, resolved_portfolio)
-                if v is not None:
-                    custom_violations.append(v)
-            except Exception as exc:
-                custom_violations.append(
-                    GuardViolation(
-                        code="CUSTOM_GUARD_ERROR",
-                        reason=f"Declarative rule '{rule.rule_id}' raised {type(exc).__name__}: {exc}",
-                        guard_name=rule.name,
-                    )
-                )
-
-        for gname, gfn in self._custom_guards.items():
-            try:
-                res = gfn(effective_proposal, resolved_portfolio)
-                if isinstance(res, GuardViolation):
-                    custom_violations.append(res)
-                elif isinstance(res, list):
-                    custom_violations.extend(v for v in res if isinstance(v, GuardViolation))
-            except Exception as exc:
-                custom_violations.append(
-                    GuardViolation(
-                        code="CUSTOM_GUARD_ERROR",
-                        reason=f"Custom guard '{gname}' raised {type(exc).__name__}: {exc}",
-                        guard_name=gname,
-                    )
-                )
-
-        if custom_violations:
-            decision.approved = False
-            decision.status = DecisionStatus.VETOED
-            existing_hard = list(decision.metrics.get("hard_veto_reason_codes") or [])
-            for v in custom_violations:
-                if v.code not in decision.reason_codes:
-                    decision.reason_codes.append(v.code)
-                if v.code not in existing_hard:
-                    existing_hard.append(v.code)
-                decision.reasons.append(f"[{v.guard_name}] {v.reason}")
-            if decision.metrics.get("hold_for_approval"):
-                decision.metrics["hold_for_approval"] = False
-            decision.metrics["hard_veto_reason_codes"] = existing_hard
-
-        if decision.approved:
-            if record_approval:
-                held_qty = resolved_portfolio.held_quantity(effective_proposal.symbol)
-                is_reducing = effective_proposal.side == Side.SELL and held_qty >= effective_proposal.quantity
-                self.firewall.record_approved_order(
-                    effective_proposal,
-                    is_reducing_position=is_reducing,
-                    now=eval_now,
-                )
-            decision.attestation = self.authority.issue(effective_proposal, now=eval_now)
-
-        self.ledger.append(
-            event_type="PROPOSAL_APPROVED" if decision.approved else "PROPOSAL_VETOED",
-            actor=effective_proposal.agent_id,
-            payload={
-                "decision_id": decision.decision_id,
-                "proposal_id": effective_proposal.proposal_id,
-                "venue": effective_proposal.venue,
-                "symbol": effective_proposal.symbol,
-                "side": effective_proposal.side.value,
-                "quantity": effective_proposal.quantity,
-                "limit_price": effective_proposal.limit_price,
-                "stop_price": effective_proposal.stop_price,
-                "target_price": effective_proposal.target_price,
-                "approved": decision.approved,
-                "reason_codes": decision.reason_codes,
-                "attestation_id": decision.attestation.attestation_id if decision.attestation else None,
-                "order_hash": decision.attestation.order_hash if decision.attestation else canonical_order_hash(effective_proposal),
-                **_principal_entry(principal),
-                **(dict(audit_metadata) if audit_metadata else {}),
-            },
-        )
-        return decision
 
     def dispatch_check(
         self,

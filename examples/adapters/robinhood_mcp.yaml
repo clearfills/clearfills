@@ -7,6 +7,10 @@
 schema: clearfills.adapter/v1
 venue: robinhood
 venue_type: EQUITY
+env_allowlist:
+  - ROBINHOOD_API_KEY
+  - ROBINHOOD_PRIVATE_KEY_BASE64
+  - ROBINHOOD_ACCESS_TOKEN
 
 # Optional integrity pin: populate via `clearfills proxy --inspect "<cmd>"`
 # upstream_schema_sha256: "<64-char sha256 from tools/list>"

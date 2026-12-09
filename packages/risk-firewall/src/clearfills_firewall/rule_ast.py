@@ -16,7 +16,7 @@ from pydantic import (
     model_validator,
 )
 
-from .models import PortfolioSnapshot, Side, TradeProposal, VenueType
+from .models import OrderType, PortfolioSnapshot, Side, TradeProposal, resolve_reference_price, VenueType
 
 SCHEMA_ID = "clearfills.rule/v1"
 MAX_RULE_DEPTH = 8
@@ -292,10 +292,16 @@ def _build_field_env(
 ) -> dict[str, Any]:
     """Compute the deterministic typed field dictionary once per evaluation."""
     sym = proposal.symbol.strip().upper()
-    mult = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
+    mult = proposal.contract_multiplier
+    ref_px = resolve_reference_price(proposal, portfolio)
     order_notional_usd: Optional[float] = None
-    if proposal.limit_price is not None and proposal.limit_price > 0:
-        order_notional_usd = proposal.quantity * proposal.limit_price * mult
+    if proposal.order_type == OrderType.MARKET:
+        eff_px = (ref_px * 1.01) if (ref_px is not None and ref_px > 0) else proposal.limit_price
+        if eff_px is not None and eff_px > 0:
+            order_notional_usd = proposal.quantity * eff_px * mult
+    elif proposal.limit_price is not None and proposal.limit_price > 0:
+        sizing_px = max(proposal.limit_price, ref_px) if (ref_px is not None and ref_px > 0) else proposal.limit_price
+        order_notional_usd = proposal.quantity * sizing_px * mult
     else:
         ctx_notional = _lookup_context(context, "order.notional_usd")
         if _is_finite_number(ctx_notional):

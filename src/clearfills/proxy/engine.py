@@ -45,6 +45,7 @@ from clearfills_firewall import (
     TradeProposal,
     VenueType,
     canonical_order_hash,
+    contract_multiplier_for,
 )
 from clearfills_firewall.mcp_server import client_header_value, client_info_from_initialize
 from pydantic import BaseModel
@@ -57,8 +58,74 @@ from .store import (
     compute_arguments_hash,
 )
 
-DEFAULT_CLOUD_API_URL = "https://clearfills-api.fly.dev"
+DEFAULT_CLOUD_API_URL = "https://api.clearfills.com"
 _UNSET_CONFIRM: Any = object()
+
+_SAFE_SUBPROCESS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "SHELL",
+        "TERM",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TZ",
+        "SSL_CERT_FILE",
+        "SSL_CERT_DIR",
+        "REQUESTS_CA_BUNDLE",
+        "CURL_CA_BUNDLE",
+        "NODE_EXTRA_CA_CERTS",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PYTHONIOENCODING",
+        "PYTHONUTF8",
+        "UV_CACHE_DIR",
+        "UV_PYTHON",
+        "UV_TOOL_DIR",
+        "UV_INDEX_URL",
+        "PIP_INDEX_URL",
+        "NPM_CONFIG_REGISTRY",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "SYSTEMROOT",
+        "COMSPEC",
+        "PATHEXT",
+        "WINDIR",
+        # Test harness fixtures for mock stdio servers in unit/integration tests
+        "MOCK_UPSTREAM_LOG",
+        "MOCK_ACCOUNT_EQUITY",
+        "MOCK_ACCOUNT_CASH",
+        "MOCK_LAST_EQUITY",
+        "MOCK_POSITIONS_JSON",
+    }
+)
+
+_CLEARFILLS_CHECK_HOLD_TOOL: dict[str, Any] = {
+    "name": "clearfills_check_hold",
+    "description": (
+        "Check status of a ClearFills held order (e.g. Touch ID approval or async hold) and "
+        "dispatch upstream once approved."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "hold_id": {
+                "type": "string",
+                "description": "The ClearFills hold_id returned with status HELD_FOR_CONFIRMATION.",
+            }
+        },
+        "required": ["hold_id"],
+    },
+}
 
 
 class CloudBridgeHTTPError(RuntimeError):
@@ -240,7 +307,13 @@ class UpstreamTransport(Protocol):
 class SubprocessMCPClient:
     """Line-delimited JSON-RPC 2.0 stdio subprocess client for an upstream MCP server."""
 
-    def __init__(self, command: str | list[str], *, env: Optional[dict[str, str]] = None) -> None:
+    def __init__(
+        self,
+        command: str | list[str],
+        *,
+        env: Optional[dict[str, str]] = None,
+        env_allowlist: Optional[list[str] | tuple[str, ...]] = None,
+    ) -> None:
         if isinstance(command, str):
             argv = shlex.split(command)
         else:
@@ -249,7 +322,14 @@ class SubprocessMCPClient:
             raise ValueError("Upstream MCP command must be non-empty.")
 
         self.argv = argv
-        proc_env = os.environ.copy()
+        allowed = set(_SAFE_SUBPROCESS_ENV_KEYS)
+        if env_allowlist:
+            allowed.update(str(k).strip() for k in env_allowlist if isinstance(k, str) and str(k).strip())
+        extra_env_raw = os.environ.get("CLEARFILLS_UPSTREAM_ENV_ALLOWLIST", "")
+        if extra_env_raw.strip():
+            allowed.update(tok.strip() for tok in extra_env_raw.split(",") if tok.strip())
+
+        proc_env: dict[str, str] = {k: v for k, v in os.environ.items() if k in allowed}
         if env:
             proc_env.update(env)
         proc_stderr: Any = subprocess.DEVNULL
@@ -386,6 +466,8 @@ class MCPProxyEngine:
         allow_unpinned_cloud: bool = False,
         webauthn_rp_id: str = DEFAULT_WEBAUTHN_RP_ID,
         webauthn_origin: str = DEFAULT_WEBAUTHN_ORIGIN,
+        async_holds: bool = False,
+        wait_for_approval_seconds: Optional[float] = None,
         stdout: Optional[TextIO] = None,
         stderr: TextIO = sys.stderr,
         on_upstream_notification: Optional[Callable[[dict[str, Any]], None]] = None,
@@ -432,7 +514,18 @@ class MCPProxyEngine:
         self.cloud = cloud
         self.cloud_url = (cloud_url or DEFAULT_CLOUD_API_URL).strip().rstrip("/")
         self.cloud_api_key = resolved_api_key
-        self.cloud_timeout_seconds = max(0.05, float(cloud_timeout_seconds))
+        self.wait_for_approval_seconds: Optional[float] = (
+            float(wait_for_approval_seconds) if wait_for_approval_seconds is not None else None
+        )
+        self.async_holds: bool = bool(async_holds) or (
+            self.wait_for_approval_seconds is not None and self.wait_for_approval_seconds <= 0.0
+        )
+        effective_wait = (
+            self.wait_for_approval_seconds
+            if (self.wait_for_approval_seconds is not None and self.wait_for_approval_seconds > 0.0)
+            else float(cloud_timeout_seconds)
+        )
+        self.cloud_timeout_seconds = max(0.05, effective_wait)
         self.cloud_poll_interval_seconds = max(0.01, float(cloud_poll_interval_seconds))
         self.cloud_heartbeat_interval_seconds = max(0.01, float(cloud_heartbeat_interval_seconds))
         self._cloud_transport = cloud_transport
@@ -455,6 +548,7 @@ class MCPProxyEngine:
         self._principal: Optional[dict[str, Any]] = None
         self._upstream_initialized: bool = False
         self._last_seen_prices: dict[str, float] = {}
+        self._last_schema_check_local_ms: float = 0.0
 
     def _agent_id(self) -> str:
         if self._principal and isinstance(self._principal.get("client"), dict):
@@ -518,6 +612,7 @@ class MCPProxyEngine:
 
     def _verify_upstream_schema_pin(self, tool_name: str, *, latency_ms: float = 0.0) -> Optional[dict[str, Any]]:
         """Verify live upstream `tools/list` matches pinned `upstream_schema_sha256` before order tools."""
+        self._last_schema_check_local_ms = 0.0
         pinned = getattr(self.adapter, "upstream_schema_sha256", None)
         if not pinned or self.upstream is None:
             return None
@@ -528,6 +623,7 @@ class MCPProxyEngine:
             self._upstream_schema_discovery_error = str(exc)
             self._upstream_schema_sha256 = None
 
+        t_cmp0 = time.perf_counter()
         actual = self._upstream_schema_sha256
         if self._upstream_schema_discovery_error or actual is None:
             detail = self._upstream_schema_discovery_error or "missing tools/list response"
@@ -536,12 +632,14 @@ class MCPProxyEngine:
                 f"({pinned[:12]}...): {detail} (fail closed)."
             )
         elif hmac.compare_digest(actual, pinned):
+            self._last_schema_check_local_ms = (time.perf_counter() - t_cmp0) * 1000.0
             return None
         else:
             reason = (
                 f"Upstream MCP tools/list schema SHA-256 drifted from pinned adapter hash "
                 f"(expected={pinned}, actual={actual}). Re-audit tools with `clearfills proxy --inspect`."
             )
+        self._last_schema_check_local_ms = (time.perf_counter() - t_cmp0) * 1000.0
 
         if self.observe:
             drift_key = f"{pinned}:{actual or 'error'}"
@@ -632,6 +730,85 @@ class MCPProxyEngine:
                     for pos in positions:
                         if pos.current_price > 0:
                             self._last_seen_prices[pos.symbol] = pos.current_price
+                            self.portfolio_provider.update_reference_price(pos.symbol, pos.current_price)
+
+        orders_tool = (
+            self.adapter.preferred_orders_list_tool(self._available_tools)
+            if hasattr(self.adapter, "preferred_orders_list_tool")
+            else None
+        )
+        if orders_tool:
+            try:
+                ord_resp = self._call_upstream_tool(orders_tool, {})
+                ord_res = ord_resp.get("result")
+                if isinstance(ord_res, dict) and not ord_res.get("isError"):
+                    open_orders = (
+                        self.adapter.parse_orders_response(orders_tool, ord_res, now=now)
+                        if hasattr(self.adapter, "parse_orders_response")
+                        else None
+                    )
+                    if open_orders is not None:
+                        self.portfolio_provider.update_open_orders(open_orders)
+            except Exception:
+                pass
+
+    def _attach_reference_price(self, proposal: TradeProposal) -> TradeProposal:
+        """Populate trusted live reference price from snapshot, cached quotes, or upstream quote tool."""
+        sym = proposal.symbol.strip().upper()
+        snap = self.portfolio_provider.current_snapshot()
+        ref_px: Optional[float] = snap.reference_price_for(sym) if snap is not None else None
+        if ref_px is None:
+            cached = self._last_seen_prices.get(sym)
+            if cached is not None and cached > 0:
+                ref_px = cached
+
+        _, sleeve = self.service.policy.resolve_sleeve(sym)
+        eff_allow_market = (
+            sleeve.allow_market_orders
+            if (sleeve is not None and sleeve.allow_market_orders is not None)
+            else self.service.policy.allow_market_orders
+        )
+        has_explicit_quote_cfg = bool(getattr(self.adapter, "_quote_tools", None))
+        need_quote_call = (
+            self.upstream is not None
+            and (
+                has_explicit_quote_cfg
+                or (ref_px is None and proposal.order_type == OrderType.MARKET and eff_allow_market)
+            )
+        )
+        if need_quote_call and hasattr(self.adapter, "preferred_quote_tool"):
+            try:
+                self._discover_tools_if_needed()
+                quote_tool = self.adapter.preferred_quote_tool(self._available_tools)
+                if quote_tool:
+                    sym_arg = (
+                        self.adapter.quote_symbol_arg(quote_tool)
+                        if hasattr(self.adapter, "quote_symbol_arg")
+                        else "symbol"
+                    )
+                    q_resp = self._call_upstream_tool(quote_tool, {sym_arg: sym})
+                    q_res = q_resp.get("result")
+                    if isinstance(q_res, dict) and not q_res.get("isError") and "error" not in q_resp:
+                        parsed_px = (
+                            self.adapter.parse_quote_response(quote_tool, q_res, sym)
+                            if hasattr(self.adapter, "parse_quote_response")
+                            else None
+                        )
+                        if parsed_px is not None and parsed_px > 0:
+                            ref_px = parsed_px
+                            self._last_seen_prices[sym] = parsed_px
+                        else:
+                            self._cache_market_price_from_response(quote_tool, {sym_arg: sym}, q_resp)
+                            ref_px = self._last_seen_prices.get(sym) or ref_px
+            except Exception:
+                pass
+
+        if ref_px is not None and ref_px > 0:
+            self._last_seen_prices[sym] = ref_px
+            self.portfolio_provider.update_reference_price(sym, ref_px)
+            if proposal.reference_price_usd != ref_px:
+                return proposal.model_copy(update={"reference_price_usd": ref_px})
+        return proposal
 
     def _evaluate_propose_no_record(
         self,
@@ -640,6 +817,10 @@ class MCPProxyEngine:
         principal: Optional[dict[str, Any]],
         audit_metadata: Optional[dict[str, Any]] = None,
         approved_hold_codes: Optional[list[str]] = None,
+        reserve_id: Optional[str] = None,
+        reserve_status: str = "RESERVED",
+        reserve_ttl_seconds: float = 60.0,
+        exclude_reservation_id: Optional[str] = None,
     ) -> RiskDecision:
         propose_fn = self.service.propose
         try:
@@ -647,9 +828,13 @@ class MCPProxyEngine:
             has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
             supports_record = "record_approval" in sig.parameters or has_var_kw
             supports_hold_codes = "approved_hold_codes" in sig.parameters or has_var_kw
+            supports_reserve = "reserve_id" in sig.parameters or has_var_kw
+            supports_exclude = "exclude_reservation_id" in sig.parameters or has_var_kw
         except (TypeError, ValueError):
             supports_record = False
             supports_hold_codes = False
+            supports_reserve = False
+            supports_exclude = False
         kwargs: dict[str, Any] = {
             "proposal": proposal,
             "portfolio": None,
@@ -662,7 +847,23 @@ class MCPProxyEngine:
             kwargs["record_approval"] = False
         if approved_hold_codes and supports_hold_codes:
             kwargs["approved_hold_codes"] = list(approved_hold_codes)
+        if reserve_id and supports_reserve:
+            kwargs["reserve_id"] = reserve_id
+            kwargs["reserve_status"] = reserve_status
+            kwargs["reserve_ttl_seconds"] = reserve_ttl_seconds
+        if exclude_reservation_id and supports_exclude:
+            kwargs["exclude_reservation_id"] = exclude_reservation_id
         return propose_fn(**kwargs)
+
+    @staticmethod
+    def _is_reducing_proposal(
+        proposal: TradeProposal,
+        snapshot: Optional[PortfolioSnapshot],
+    ) -> bool:
+        held_qty = snapshot.held_quantity(proposal.symbol) if snapshot is not None else 0.0
+        return (proposal.side.value == "SELL" and held_qty > 0 and proposal.quantity <= held_qty) or (
+            proposal.side.value == "BUY" and held_qty < 0 and proposal.quantity <= -held_qty
+        )
 
     def _record_dispatched_quota(
         self,
@@ -670,18 +871,32 @@ class MCPProxyEngine:
         proposal: TradeProposal,
         snapshot_before_dispatch: Optional[PortfolioSnapshot],
         decision: RiskDecision,
+        reservation_id: Optional[str] = None,
     ) -> None:
-        held_qty = (
-            snapshot_before_dispatch.held_quantity(proposal.symbol)
-            if snapshot_before_dispatch is not None
-            else 0.0
-        )
-        is_reducing = proposal.side.value == "SELL" and held_qty >= proposal.quantity
-        self.service.firewall.record_approved_order(
-            proposal,
-            is_reducing_position=is_reducing,
-            now=decision.evaluated_at,
-        )
+        if reservation_id and hasattr(self.service.firewall, "commit_reservation"):
+            if self.service.firewall.commit_reservation(reservation_id, now=decision.evaluated_at):
+                return
+        is_reducing = self._is_reducing_proposal(proposal, snapshot_before_dispatch)
+        try:
+            sig = inspect.signature(self.service.firewall.record_approved_order)
+            has_kw = "portfolio" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+        except (TypeError, ValueError):
+            has_kw = False
+        if has_kw:
+            self.service.firewall.record_approved_order(
+                proposal,
+                is_reducing_position=is_reducing,
+                portfolio=snapshot_before_dispatch,
+                now=decision.evaluated_at,
+            )
+        else:
+            self.service.firewall.record_approved_order(
+                proposal,
+                is_reducing_position=is_reducing,
+                now=decision.evaluated_at,
+            )
 
     def _normalize_order_with_policy(
         self,
@@ -732,6 +947,7 @@ class MCPProxyEngine:
             px = self._opt_pos_float(payload.get(key))
             if px is not None:
                 self._last_seen_prices[sym] = px
+                self.portfolio_provider.update_reference_price(sym, px)
                 return
 
     def _estimate_exposure_usd(
@@ -776,30 +992,45 @@ class MCPProxyEngine:
             return 0.0
 
         multiplier = (
-            (100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0)
+            proposal.contract_multiplier
             if proposal is not None
-            else (100.0 if cleaned_tool == "place_option_order" else 1.0)
+            else (
+                100.0
+                if cleaned_tool == "place_option_order"
+                else contract_multiplier_for(sym or "UNKNOWN", VenueType.EQUITY)
+            )
         )
 
         if proposal is not None:
+            ref_px = proposal.reference_price_usd or (snap.reference_price_for(sym) if snap is not None else None) or self._last_seen_prices.get(sym)
             if proposal.order_type != OrderType.MARKET and proposal.limit_price is not None and proposal.limit_price > 0:
-                return round(qty * proposal.limit_price * multiplier, 2)
+                sz_px = max(proposal.limit_price, ref_px) if (ref_px is not None and ref_px > 0) else proposal.limit_price
+                return round(qty * sz_px * multiplier, 2)
             if decision is not None and decision.metrics.get("order_notional_usd"):
                 est = self._opt_pos_float(decision.metrics.get("order_notional_usd"))
                 if est is not None:
                     return round(est, 2)
+            if proposal.order_type == OrderType.MARKET and ref_px is not None and ref_px > 0:
+                return round(qty * ref_px * 1.01 * multiplier, 2)
         else:
-            raw_type = str(arguments.get("order_type") or arguments.get("type") or "").strip().lower()
+            raw_type = str(
+                arguments.get("order_type")
+                or arguments.get("orderType")
+                or arguments.get("type")
+                or arguments.get("ord_type")
+                or ""
+            ).strip().lower()
             if raw_type not in {"market", "mkt"}:
                 lmt = self._opt_pos_float(arguments.get("limit_price") or arguments.get("price"))
                 if lmt is not None:
-                    return round(qty * lmt * multiplier, 2)
+                    ref_px = (snap.reference_price_for(sym) if snap is not None and sym else None) or (self._last_seen_prices.get(sym) if sym else None)
+                    sz_px = max(lmt, ref_px) if (ref_px is not None and ref_px > 0) else lmt
+                    return round(qty * sz_px * multiplier, 2)
 
         if sym and snap is not None:
             for pos in snap.open_positions:
                 if pos.symbol == sym and pos.current_price > 0:
-                    pos_mult = 100.0 if pos.venue_type == VenueType.OPTIONS else 1.0
-                    return round(qty * pos.current_price * pos_mult, 2)
+                    return round(qty * pos.current_price * pos.contract_multiplier, 2)
         if sym and sym in self._last_seen_prices:
             return round(qty * self._last_seen_prices[sym] * multiplier, 2)
         stop_px = (
@@ -888,6 +1119,16 @@ class MCPProxyEngine:
                     for pos in positions:
                         if pos.current_price > 0:
                             self._last_seen_prices[pos.symbol] = pos.current_price
+                            self.portfolio_provider.update_reference_price(pos.symbol, pos.current_price)
+            orders_tool = (
+                self.adapter.preferred_orders_list_tool(self._available_tools)
+                if hasattr(self.adapter, "preferred_orders_list_tool")
+                else None
+            )
+            if orders_tool and tool_name.strip().lower() == orders_tool.strip().lower() and hasattr(self.adapter, "parse_orders_response"):
+                open_orders = self.adapter.parse_orders_response(tool_name, result, now=now)
+                if open_orders is not None:
+                    self.portfolio_provider.update_open_orders(open_orders)
         return resp if "id" in resp else _jsonrpc_result(req_id, result)
 
     def _observe_and_forward(
@@ -1222,6 +1463,9 @@ class MCPProxyEngine:
         held: HeldOrder,
         proposal: TradeProposal,
         eval_latency_ms: float,
+        *,
+        decision_approved: bool = True,
+        proxy_overhead_ms: Optional[float] = None,
     ) -> dict[str, Any]:
         params_obj = request.get("params") if isinstance(request, dict) else None
         meta_obj = params_obj.get("_meta") if isinstance(params_obj, dict) else None
@@ -1320,6 +1564,9 @@ class MCPProxyEngine:
             )
 
         approval_url = str(create_resp.get("approval_url") or f"{self.cloud_url}/approvals/{approval_id}")
+        held = self.held_store.update(
+            held.model_copy(update={"approval_id": approval_id, "approval_url": approval_url})
+        )
         px_display = f"${proposal.limit_price:g}" if proposal.limit_price is not None else proposal.order_type.value
         self._stderr.write(
             f"[clearfills-proxy] Touch ID approval required ({proposal.side.value} {proposal.quantity:g} "
@@ -1327,7 +1574,7 @@ class MCPProxyEngine:
         )
         self._stderr.flush()
 
-        self.service.ledger.append(
+        req_entry = self.service.ledger.append(
             event_type="CLOUD_APPROVAL_REQUESTED",
             actor=self._agent_id(),
             payload={
@@ -1341,6 +1588,35 @@ class MCPProxyEngine:
                 "quantity": proposal.quantity,
             },
         )
+
+        if self.async_holds:
+            lat_out = round(proxy_overhead_ms if proxy_overhead_ms is not None else eval_latency_ms, 3)
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "HELD_FOR_CONFIRMATION",
+                        "approved": bool(decision_approved),
+                        "forwarded": False,
+                        "async_hold": True,
+                        "hold_id": held.hold_id,
+                        "approval_id": approval_id,
+                        "approval_url": approval_url,
+                        "order_hash": held.order_hash,
+                        "order_notional_usd": held.order_notional_usd,
+                        "confirm_above_usd": self.confirm_above_usd,
+                        "latency_ms": lat_out,
+                        "eval_latency_ms": eval_latency_ms,
+                        "ledger_seq": req_entry.seq,
+                        "ledger_entry_hash": req_entry.entry_hash,
+                        "message": (
+                            f"Order held for async approval ({held.hold_id}). "
+                            f"Approve at {approval_url} and call `clearfills_check_hold` with hold_id={held.hold_id!r}."
+                        ),
+                    },
+                    is_error=False,
+                ),
+            )
 
         started_at = time.monotonic()
         deadline = started_at + self.cloud_timeout_seconds
@@ -1552,6 +1828,268 @@ class MCPProxyEngine:
 
         return upstream_resp
 
+    def _handle_check_hold_tool(self, req_id: Any, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Poll or resume an asynchronously held order (`clearfills_check_hold`)."""
+        hold_id = str(arguments.get("hold_id") or "").strip()
+        if not hold_id:
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "INVALID_HOLD_ID",
+                        "confirmed": False,
+                        "forwarded": False,
+                        "reason_codes": ["INVALID_HOLD_ID"],
+                        "reasons": ["clearfills_check_hold requires a non-empty 'hold_id'."],
+                    },
+                    is_error=True,
+                ),
+            )
+
+        try:
+            held = self.held_store.get(hold_id)
+        except Exception as exc:
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "HELD_ORDER_INTEGRITY_ERROR",
+                        "hold_id": hold_id,
+                        "confirmed": False,
+                        "forwarded": False,
+                        "reason_codes": ["HELD_ORDER_INTEGRITY_ERROR"],
+                        "reasons": [f"Failed integrity verification for held order {hold_id!r}: {exc}"],
+                    },
+                    is_error=True,
+                ),
+            )
+
+        if held is None:
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "HOLD_NOT_FOUND",
+                        "hold_id": hold_id,
+                        "confirmed": False,
+                        "forwarded": False,
+                        "reason_codes": ["HOLD_NOT_FOUND"],
+                        "reasons": [f"No held order found for hold_id={hold_id!r}."],
+                    },
+                    is_error=True,
+                ),
+            )
+
+        if held.status == "confirmed":
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "CONFIRMED_AND_FORWARDED",
+                        "hold_id": hold_id,
+                        "confirmed": True,
+                        "forwarded": True,
+                        "attestation_id": held.attestation_id,
+                        "upstream_result": held.upstream_result,
+                    },
+                    is_error=False,
+                ),
+            )
+
+        if held.status == "rejected":
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "REJECTED",
+                        "hold_id": hold_id,
+                        "confirmed": False,
+                        "forwarded": False,
+                        "reason_codes": ["HELD_ORDER_REJECTED"],
+                        "reasons": [held.decision_reason or "Held order was rejected."],
+                    },
+                    is_error=True,
+                ),
+            )
+
+        if self.cloud and held.approval_id:
+            approval_id = held.approval_id
+            approval_url = held.approval_url or f"{self.cloud_url}/approvals/{approval_id}"
+            try:
+                rec = self._poll_cloud_approval_record(approval_id)
+            except Exception as exc:
+                return _jsonrpc_result(
+                    req_id,
+                    _tool_result(
+                        {
+                            "clearfills_status": "CLOUD_ERROR",
+                            "hold_id": hold_id,
+                            "approval_id": approval_id,
+                            "approval_url": approval_url,
+                            "confirmed": False,
+                            "forwarded": False,
+                            "reason_codes": ["CLOUD_APPROVAL_POLL_FAILED"],
+                            "reasons": [f"Cloud approval poll failed: {exc}"],
+                        },
+                        is_error=True,
+                    ),
+                )
+
+            last_status = str((rec or {}).get("status") or "pending").strip().lower()
+            if rec is not None and last_status in {"rejected", "denied", "cancelled", "canceled", "expired"}:
+                reason = str(rec.get("decision_reason") or rec.get("reason") or f"Cloud approval {last_status}.")
+                self.reject_held_order(hold_id, actor=f"cloud:{approval_id}", reason=reason)
+                rej_entry = self.service.ledger.append(
+                    event_type="CLOUD_APPROVAL_REJECTED",
+                    actor=self._agent_id(),
+                    payload={
+                        "hold_id": hold_id,
+                        "approval_id": approval_id,
+                        "approval_url": approval_url,
+                        "status": last_status,
+                        "reason": reason,
+                    },
+                )
+                return _jsonrpc_result(
+                    req_id,
+                    _tool_result(
+                        {
+                            "clearfills_status": "CLOUD_REJECTED",
+                            "hold_id": hold_id,
+                            "approval_id": approval_id,
+                            "approval_url": approval_url,
+                            "confirmed": False,
+                            "forwarded": False,
+                            "reason_codes": ["CLOUD_APPROVAL_REJECTED"],
+                            "reasons": [reason],
+                            "ledger_seq": rej_entry.seq,
+                            "ledger_entry_hash": rej_entry.entry_hash,
+                        },
+                        is_error=True,
+                    ),
+                )
+
+            if rec is None or last_status != "approved":
+                return _jsonrpc_result(
+                    req_id,
+                    _tool_result(
+                        {
+                            "clearfills_status": "PENDING",
+                            "hold_id": hold_id,
+                            "approval_id": approval_id,
+                            "approval_url": approval_url,
+                            "status": last_status,
+                            "confirmed": False,
+                            "forwarded": False,
+                            "message": f"Order {hold_id} is still awaiting Touch ID approval at {approval_url}.",
+                        },
+                        is_error=False,
+                    ),
+                )
+
+            proposal = TradeProposal.model_validate(held.proposal)
+            verified_ok, verify_detail = self._verify_cloud_approval_record(rec, proposal, held)
+            if not verified_ok:
+                self.reject_held_order(hold_id, actor=f"cloud:{approval_id}", reason=verify_detail)
+                ver_entry = self.service.ledger.append(
+                    event_type="CLOUD_APPROVAL_VERIFICATION_FAILED",
+                    actor=self._agent_id(),
+                    payload={
+                        "hold_id": hold_id,
+                        "approval_id": approval_id,
+                        "order_hash": held.order_hash,
+                        "reason": verify_detail,
+                    },
+                )
+                return _jsonrpc_result(
+                    req_id,
+                    _tool_result(
+                        {
+                            "clearfills_status": "CLOUD_VERIFICATION_FAILED",
+                            "hold_id": hold_id,
+                            "approval_id": approval_id,
+                            "approval_url": approval_url,
+                            "confirmed": False,
+                            "forwarded": False,
+                            "reason_codes": ["CLOUD_APPROVAL_VERIFICATION_FAILED"],
+                            "reasons": [verify_detail],
+                            "ledger_seq": ver_entry.seq,
+                            "ledger_entry_hash": ver_entry.entry_hash,
+                        },
+                        is_error=True,
+                    ),
+                )
+
+            confirm_res = self.confirm_held_order(hold_id, actor=f"cloud:{approval_id}")
+            if not confirm_res.get("confirmed"):
+                return _jsonrpc_result(
+                    req_id,
+                    _tool_result(
+                        {
+                            "clearfills_status": "VETOED",
+                            "hold_id": hold_id,
+                            "approval_id": approval_id,
+                            "approval_url": approval_url,
+                            "confirmed": False,
+                            "forwarded": False,
+                            "reason_codes": confirm_res.get("reason_codes", ["DISPATCH_REJECTED"]),
+                            "reasons": confirm_res.get("reasons", ["Order rejected upon post-approval re-evaluation."]),
+                        },
+                        is_error=True,
+                    ),
+                )
+
+            upstream_resp = confirm_res["upstream_response"]
+            try:
+                quoted_id = urllib.parse.quote(approval_id, safe="")
+                self._cloud_request(
+                    "POST",
+                    f"/api/v1/cloud/approvals/{quoted_id}/executed",
+                    {
+                        "status": "executed",
+                        "hold_id": hold_id,
+                        "attestation_id": confirm_res["attestation_id"],
+                        "order_hash": confirm_res["order_hash"],
+                        "upstream_result": (upstream_resp or {}).get("result") if isinstance(upstream_resp, dict) else None,
+                    },
+                )
+            except Exception:
+                pass
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "CLOUD_APPROVED_AND_FORWARDED",
+                        "hold_id": hold_id,
+                        "approval_id": approval_id,
+                        "approval_url": approval_url,
+                        "confirmed": True,
+                        "forwarded": True,
+                        "attestation_id": confirm_res["attestation_id"],
+                        "order_hash": confirm_res["order_hash"],
+                        "ledger_seq": confirm_res["ledger_seq"],
+                        "ledger_entry_hash": confirm_res["ledger_entry_hash"],
+                        "upstream_result": (upstream_resp or {}).get("result") if isinstance(upstream_resp, dict) else None,
+                    },
+                    is_error=False,
+                ),
+            )
+
+        return _jsonrpc_result(
+            req_id,
+            _tool_result(
+                {
+                    "clearfills_status": "PENDING",
+                    "hold_id": hold_id,
+                    "status": held.status,
+                    "confirmed": False,
+                    "forwarded": False,
+                    "message": f"Held order {hold_id} is pending confirmation (`clearfills proxy --confirm {hold_id}`).",
+                },
+                is_error=False,
+            ),
+        )
+
     def _handle_order_tool(
         self,
         req_id: Any,
@@ -1572,6 +2110,7 @@ class MCPProxyEngine:
                     pass
             try:
                 proposal = self._normalize_order_with_policy(tool_name, arguments, agent_id=self._agent_id())
+                proposal = self._attach_reference_price(proposal)
             except OrderNormalizationError as exc:
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 est_usd = self._estimate_exposure_usd(tool_name, arguments)
@@ -1629,6 +2168,7 @@ class MCPProxyEngine:
             )
 
         drift_err = self._verify_upstream_schema_pin(tool_name)
+        schema_local_ms = self._last_schema_check_local_ms
         if drift_err is not None:
             return _jsonrpc_result(req_id, drift_err)
 
@@ -1661,12 +2201,12 @@ class MCPProxyEngine:
                         ),
                     )
 
-        # Measure pure local firewall evaluation latency (< 1ms target)
-        t0 = time.perf_counter()
+        # Normalize & resolve trusted upstream reference quote before timing pure local firewall math + ledger
+        t_norm0 = time.perf_counter()
         try:
             proposal = self._normalize_order_with_policy(tool_name, arguments, agent_id=self._agent_id())
         except OrderNormalizationError as exc:
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            elapsed_ms = schema_local_ms + (time.perf_counter() - t_norm0) * 1000.0
             est_usd = self._estimate_exposure_usd(tool_name, arguments)
             return _jsonrpc_result(
                 req_id,
@@ -1681,9 +2221,16 @@ class MCPProxyEngine:
                     estimated_exposure_usd=est_usd,
                 ),
             )
+        norm_ms = (time.perf_counter() - t_norm0) * 1000.0
 
+        # Resolve reference price (may perform upstream quote lookup for MARKET / read_tools.quote)
+        proposal = self._attach_reference_price(proposal)
+
+        t_local0 = time.perf_counter()
         est_proposal_usd = self._estimate_exposure_usd(tool_name, arguments, proposal=proposal)
         snap_before_dispatch = self.portfolio_provider.current_snapshot()
+        hold_id_cand = f"hold_{uuid4().hex[:16]}"
+        t_eval0 = time.perf_counter()
         decision = self._evaluate_propose_no_record(
             proposal=proposal,
             principal=self._principal,
@@ -1692,8 +2239,11 @@ class MCPProxyEngine:
                 if est_proposal_usd > 0
                 else None
             ),
+            reserve_id=hold_id_cand,
+            reserve_status="RESERVED",
+            reserve_ttl_seconds=60.0,
         )
-        eval_latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
+        eval_latency_ms = round((time.perf_counter() - t_eval0) * 1000.0, 3)
         checkpoint = self.service.ledger.get_checkpoint()
 
         hold_reason_codes = [
@@ -1713,6 +2263,7 @@ class MCPProxyEngine:
         )
 
         if not decision.approved and not rule_hold_only:
+            proxy_overhead_ms = round(schema_local_ms + norm_ms + (time.perf_counter() - t_local0) * 1000.0, 3)
             return _jsonrpc_result(
                 req_id,
                 _tool_result(
@@ -1728,7 +2279,8 @@ class MCPProxyEngine:
                             self._estimate_exposure_usd(tool_name, arguments, proposal=proposal, decision=decision),
                             2,
                         ),
-                        "latency_ms": eval_latency_ms,
+                        "latency_ms": proxy_overhead_ms,
+                        "eval_latency_ms": eval_latency_ms,
                         "ledger_seq": checkpoint["seq_no"],
                         "ledger_entry_hash": checkpoint["head_hash"],
                         "message": "Blocked locally by ClearFills pre-trade firewall; order was NOT sent to upstream broker.",
@@ -1737,35 +2289,51 @@ class MCPProxyEngine:
                 ),
             )
 
+        def _release_reserved_id() -> None:
+            if hasattr(self.service.firewall, "release_reservation"):
+                self.service.firewall.release_reservation(hold_id_cand)
+
         should_hold = rule_hold_only
         notional_usd = est_proposal_usd
+        ref_px = proposal.reference_price_usd or (
+            snap_before_dispatch.reference_price_for(proposal.symbol)
+            if snap_before_dispatch is not None
+            else None
+        )
+        sizing_px: Optional[float] = proposal.limit_price
+        if proposal.order_type == OrderType.MARKET:
+            if ref_px is not None and ref_px > 0:
+                sizing_px = max(sizing_px or 0.0, ref_px * 1.01)
+        elif sizing_px is not None and sizing_px > 0 and ref_px is not None and ref_px > 0:
+            sizing_px = max(sizing_px, ref_px)
+
         if self.confirm_above_usd is not None:
-            if proposal.order_type == OrderType.MARKET or proposal.limit_price is None or proposal.limit_price <= 0:
+            if sizing_px is None or sizing_px <= 0:
                 if not rule_hold_only:
+                    _release_reserved_id()
+                    proxy_overhead_ms = round(schema_local_ms + norm_ms + (time.perf_counter() - t_local0) * 1000.0, 3)
                     return _jsonrpc_result(
                         req_id,
                         self._veto_unhydrated_or_invalid(
                             code="MISSING_REFERENCE_PRICE",
                             reason=(
                                 "Order notional cannot be deterministically priced for confirm_above_usd "
-                                "(market order or missing positive limit_price); fail closed."
+                                "(market order or missing positive limit/reference price); fail closed."
                             ),
                             tool_name=tool_name,
                             symbol=proposal.symbol,
                             side=proposal.side.value,
                             quantity=proposal.quantity,
-                            latency_ms=eval_latency_ms,
+                            latency_ms=proxy_overhead_ms,
                             estimated_exposure_usd=est_proposal_usd,
                         ),
                     )
             else:
-                multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
-                notional_usd = proposal.quantity * proposal.limit_price * multiplier
+                notional_usd = proposal.quantity * sizing_px * proposal.contract_multiplier
                 if self.confirm_above_usd == 0.0 or notional_usd >= self.confirm_above_usd:
                     should_hold = True
-        elif proposal.limit_price is not None and proposal.limit_price > 0:
-            multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
-            notional_usd = proposal.quantity * proposal.limit_price * multiplier
+        elif sizing_px is not None and sizing_px > 0:
+            notional_usd = proposal.quantity * sizing_px * proposal.contract_multiplier
 
         if should_hold:
             args_copy = dict(arguments)
@@ -1780,6 +2348,7 @@ class MCPProxyEngine:
                 else None
             )
             held = HeldOrder(
+                hold_id=hold_id_cand,
                 created_at=self.service.now(),
                 tool_name=tool_name,
                 arguments=args_copy,
@@ -1793,6 +2362,16 @@ class MCPProxyEngine:
                 principal=dict(self._principal) if self._principal else None,
             )
             self.held_store.add(held)
+            if hasattr(self.service.firewall, "reserve_order"):
+                is_red = self._is_reducing_proposal(proposal, snap_before_dispatch)
+                self.service.firewall.reserve_order(
+                    reservation_id=held.hold_id,
+                    proposal=proposal,
+                    is_reducing_position=is_red,
+                    status="HOLD_FOR_APPROVAL",
+                    ttl_seconds=3600.0,
+                    now=decision.evaluated_at,
+                )
             hold_payload: dict[str, Any] = {
                 "hold_id": held.hold_id,
                 "decision_id": decision.decision_id,
@@ -1816,6 +2395,7 @@ class MCPProxyEngine:
                 actor=self._agent_id(),
                 payload=hold_payload,
             )
+            proxy_overhead_ms = round(schema_local_ms + norm_ms + (time.perf_counter() - t_local0) * 1000.0, 3)
             if self.cloud:
                 return self._handle_cloud_approval_bridge(
                     req_id=req_id,
@@ -1823,6 +2403,8 @@ class MCPProxyEngine:
                     held=held,
                     proposal=proposal,
                     eval_latency_ms=eval_latency_ms,
+                    decision_approved=bool(decision.approved),
+                    proxy_overhead_ms=proxy_overhead_ms,
                 )
             if rule_hold_only and (
                 self.confirm_above_usd is None
@@ -1849,7 +2431,8 @@ class MCPProxyEngine:
                 "order_hash": held.order_hash,
                 "order_notional_usd": held.order_notional_usd,
                 "confirm_above_usd": self.confirm_above_usd,
-                "latency_ms": eval_latency_ms,
+                "latency_ms": proxy_overhead_ms,
+                "eval_latency_ms": eval_latency_ms,
                 "ledger_seq": hold_entry.seq,
                 "ledger_entry_hash": hold_entry.entry_hash,
                 "message": hold_msg,
@@ -1870,7 +2453,9 @@ class MCPProxyEngine:
             principal=self._principal,
         )
         if not dispatch.allowed:
+            _release_reserved_id()
             cp = self.service.ledger.get_checkpoint()
+            proxy_overhead_ms = round(schema_local_ms + norm_ms + (time.perf_counter() - t_local0) * 1000.0, 3)
             return _jsonrpc_result(
                 req_id,
                 _tool_result(
@@ -1879,7 +2464,8 @@ class MCPProxyEngine:
                         "approved": False,
                         "reason_codes": [dispatch.reason],
                         "reasons": [f"Attestation dispatch_check rejected: {dispatch.reason}"],
-                        "latency_ms": eval_latency_ms,
+                        "latency_ms": proxy_overhead_ms,
+                        "eval_latency_ms": eval_latency_ms,
                         "ledger_seq": cp["seq_no"],
                         "ledger_entry_hash": cp["head_hash"],
                     },
@@ -1887,11 +2473,19 @@ class MCPProxyEngine:
                 ),
             )
 
-        upstream_resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+        pre_upstream_ms = (time.perf_counter() - t_local0) * 1000.0
+        try:
+            upstream_resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
+        except Exception:
+            _release_reserved_id()
+            raise
+
+        t_post0 = time.perf_counter()
         self._record_dispatched_quota(
             proposal=proposal,
             snapshot_before_dispatch=snap_before_dispatch,
             decision=decision,
+            reservation_id=hold_id_cand,
         )
         self.portfolio_provider.mark_dirty()
 
@@ -1914,6 +2508,8 @@ class MCPProxyEngine:
                 **({"principal": dict(self._principal)} if self._principal else {}),
             },
         )
+        post_upstream_ms = (time.perf_counter() - t_post0) * 1000.0
+        proxy_overhead_ms = round(schema_local_ms + norm_ms + pre_upstream_ms + post_upstream_ms, 3)
         if isinstance(upstream_resp.get("result"), dict):
             meta = dict(upstream_resp["result"].get("_meta") or {})
             meta["clearfills"] = {
@@ -1921,7 +2517,8 @@ class MCPProxyEngine:
                 "decision_id": decision.decision_id,
                 "attestation_id": decision.attestation.attestation_id,
                 "order_hash": dispatch.order_hash,
-                "latency_ms": eval_latency_ms,
+                "latency_ms": proxy_overhead_ms,
+                "eval_latency_ms": eval_latency_ms,
                 "ledger_seq": disp_entry.seq,
                 "ledger_entry_hash": disp_entry.entry_hash,
             }
@@ -1980,10 +2577,12 @@ class MCPProxyEngine:
                 self._hydrate_unhydrated_fallback()
 
             snap_before_dispatch = self.portfolio_provider.current_snapshot()
+            eval_proposal = self._attach_reference_price(proposal)
             decision = self._evaluate_propose_no_record(
-                proposal=proposal,
+                proposal=eval_proposal,
                 principal=held.principal,
                 approved_hold_codes=held.hold_reason_codes or None,
+                exclude_reservation_id=hold_id,
             )
             if not decision.approved or decision.attestation is None:
                 self.held_store.release_claim(hold_id)
@@ -1996,7 +2595,7 @@ class MCPProxyEngine:
 
             dispatch = self.service.dispatch_check(
                 attestation=decision.attestation,
-                proposal=proposal,
+                proposal=eval_proposal,
                 principal=held.principal,
             )
             if not dispatch.allowed:
@@ -2011,19 +2610,24 @@ class MCPProxyEngine:
             self.held_store.release_claim(hold_id)
             raise
 
-        upstream_resp = self._require_upstream().send_request(
-            {
-                "jsonrpc": "2.0",
-                "id": f"__clearfills_confirm_{uuid4().hex[:12]}",
-                "method": "tools/call",
-                "params": {"name": held.tool_name, "arguments": held.arguments},
-            },
-            on_notification=self._on_upstream_notification,
-        )
+        try:
+            upstream_resp = self._require_upstream().send_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": f"__clearfills_confirm_{uuid4().hex[:12]}",
+                    "method": "tools/call",
+                    "params": {"name": held.tool_name, "arguments": held.arguments},
+                },
+                on_notification=self._on_upstream_notification,
+            )
+        except Exception:
+            self.held_store.release_claim(hold_id)
+            raise
         self._record_dispatched_quota(
-            proposal=proposal,
+            proposal=eval_proposal,
             snapshot_before_dispatch=snap_before_dispatch,
             decision=decision,
+            reservation_id=hold_id,
         )
         self.portfolio_provider.mark_dirty()
 
@@ -2071,6 +2675,8 @@ class MCPProxyEngine:
             reason=reason,
             allow_confirming=True,
         )
+        if hasattr(self.service.firewall, "release_reservation"):
+            self.service.firewall.release_reservation(hold_id)
         self.service.ledger.append(
             event_type="HELD_ORDER_REJECTED",
             actor=actor,
@@ -2096,7 +2702,13 @@ class MCPProxyEngine:
                 f"Cancel tool {tool_name!r} requires a non-empty order_id / id.",
             )
         else:
-            raw_type = str(arguments.get("order_type") or arguments.get("type") or "").strip().lower()
+            raw_type = str(
+                arguments.get("order_type")
+                or arguments.get("orderType")
+                or arguments.get("type")
+                or arguments.get("ord_type")
+                or ""
+            ).strip().lower()
             if (
                 raw_type in {"stop", "stop_limit", "trailing_stop", "stp", "stp_lmt", "trail", "trail_limit"}
                 or arguments.get("is_protective_stop") is True
@@ -2252,9 +2864,17 @@ class MCPProxyEngine:
 
         if method == "tools/list":
             resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
-            if "error" not in resp:
-                tools = ((resp.get("result") or {}).get("tools")) or []
-                self._record_discovered_tools(tools)
+            if "error" not in resp and isinstance(resp.get("result"), dict):
+                raw_tools = list((resp["result"].get("tools")) or [])
+                self._record_discovered_tools(raw_tools)
+                exposed_tools = list(raw_tools)
+                if not any(isinstance(t, dict) and t.get("name") == "clearfills_check_hold" for t in exposed_tools):
+                    exposed_tools.append(dict(_CLEARFILLS_CHECK_HOLD_TOOL))
+                out_resp = dict(resp)
+                out_result = dict(resp["result"])
+                out_result["tools"] = exposed_tools
+                out_resp["result"] = out_result
+                return out_resp
             return resp
 
         if method == "tools/call":
@@ -2265,10 +2885,29 @@ class MCPProxyEngine:
             if not isinstance(arguments, dict):
                 arguments = {}
 
+            if tool_name.strip() == "clearfills_check_hold":
+                return self._handle_check_hold_tool(req_id, arguments)
+
             kind = self.adapter.classify_tool(tool_name)
             if kind == "passthrough":
                 resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
                 self._cache_market_price_from_response(tool_name, arguments, resp)
+                orders_tool = (
+                    self.adapter.preferred_orders_list_tool(self._available_tools)
+                    if hasattr(self.adapter, "preferred_orders_list_tool")
+                    else None
+                )
+                if (
+                    orders_tool
+                    and tool_name.strip().lower() == orders_tool.strip().lower()
+                    and hasattr(self.adapter, "parse_orders_response")
+                    and isinstance(resp.get("result"), dict)
+                    and not resp["result"].get("isError")
+                    and "error" not in resp
+                ):
+                    open_orders = self.adapter.parse_orders_response(tool_name, resp["result"], now=self.service.now())
+                    if open_orders is not None:
+                        self.portfolio_provider.update_open_orders(open_orders)
                 return resp
             if kind in ("account_read", "positions_read"):
                 return self._handle_read_tool(req_id, request, tool_name, kind)
@@ -2552,6 +3191,9 @@ def run_stdio_proxy(
     trusted_passkey_spki_b64: Optional[list[str]] = None,
     trusted_credential_ids: Optional[list[str]] = None,
     allow_unpinned_cloud: bool = False,
+    async_holds: bool = False,
+    wait_for_approval_seconds: Optional[float] = None,
+    upstream_env_allowlist: Optional[list[str] | tuple[str, ...]] = None,
     stdin: TextIO = sys.stdin,
     stdout: TextIO = sys.stdout,
     stderr: TextIO = sys.stderr,
@@ -2613,7 +3255,10 @@ def run_stdio_proxy(
         stdout.write(json.dumps(note) + "\n")
         stdout.flush()
 
-    upstream = SubprocessMCPClient(upstream_cmd)
+    adapter_env_allowlist = list(getattr(adapter, "upstream_env_allowlist", ()) or ())
+    if upstream_env_allowlist:
+        adapter_env_allowlist.extend(upstream_env_allowlist)
+    upstream = SubprocessMCPClient(upstream_cmd, env_allowlist=adapter_env_allowlist)
     engine = MCPProxyEngine(
         service=service,
         adapter=adapter,
@@ -2635,6 +3280,8 @@ def run_stdio_proxy(
         allow_unpinned_cloud=allow_unpinned_cloud,
         webauthn_rp_id=policy_cfg.webauthn_rp_id or DEFAULT_WEBAUTHN_RP_ID,
         webauthn_origin=policy_cfg.webauthn_origin or DEFAULT_WEBAUTHN_ORIGIN,
+        async_holds=async_holds,
+        wait_for_approval_seconds=wait_for_approval_seconds,
         stdout=stdout,
         stderr=stderr,
         on_upstream_notification=forward_notification,

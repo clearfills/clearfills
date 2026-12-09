@@ -39,6 +39,7 @@ RISK_POLICY_DIRECTIONS: dict[str, Direction] = {
     "max_daily_loss_pct": Direction.LOWER,
     "require_stop_loss": Direction.TRUE,
     "max_order_notional_usd": Direction.LOWER,
+    "max_marketable_deviation_bps": Direction.LOWER,
     "human_confirm_above_usd": Direction.OPTIONAL_LOWER,
     "max_position_concentration_pct": Direction.LOWER,
     "max_daily_cumulative_notional_usd": Direction.LOWER,

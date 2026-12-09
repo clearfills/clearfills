@@ -7,6 +7,12 @@
 schema: clearfills.adapter/v1
 venue: ibkr
 venue_type: EQUITY
+env_allowlist:
+  - IBKR_ACCOUNT_ID
+  - IBKR_HOST
+  - IBKR_PORT
+  - IBKR_GATEWAY_URL
+  - IBKR_PAPER
 
 # Optional integrity pin: populate via `clearfills proxy --inspect "<cmd>"`
 # upstream_schema_sha256: "<64-char sha256 from tools/list>"

@@ -2,6 +2,15 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.12 (2026-12-09)
+
+### Security & Hardening
+- **Marketable Limit Price Spoofing & Non-Finite Rejection (`models.py`, `policy.py`, `proxy/engine.py`):** Added strict finite numeric validation (`allow_inf_nan=False`), live quote hydration (`read_tools.quote`), conservative `max(limit_price, ref_price)` notional valuation, `MARKETABLE_LIMIT_PRICE_DEVIATION` checks (`max_marketable_deviation_bps`), and `MARKET` reference-price sizing (`ref_price * 1.01`) when `allow_market_orders=True`.
+- **Z3 SMT 3-Valued Lattice & Differential Parity (`smt_prover.py`, `schema_tools.py`, `test_smt_hypothesis.py`):** Modeled `ALLOW < HOLD_FOR_APPROVAL < VETO` explicitly in `SMT-04` (catching `VETO -> HOLD_FOR_APPROVAL` downgrades with concrete counterexamples) and `SMT-05`, fixed string `.strip().upper()` case parity with `rule_ast.py`, added cross-rule `SMT-06` (`WORST_CASE_TRADE_RISK_BOUND`), and verified parity with a 220-example Hypothesis differential test suite.
+- **Adapter Bypasses Closed (`alpaca.py`, `config_adapter.py`, `examples/adapters/*.yaml`, `schema_tools.py`):** Added `conditional_limit_price` (`yes_price`/`no_price`), `account_scale`/`position_scale` (`0.01` Kalshi cents), OCC 100x options multiplier detection + CME/ICE futures multipliers, IBKR camelCase `orderType: "STP"` cancel blocking, and Alpaca `order_class in {"bracket", "oto"}` with nested `stop_loss` parity.
+- **Persistent SQLite WAL Reservation Store & Open-Order Hydration (`state_store.py`, `policy.py`, `server.py`, `proxy/engine.py`, `proxy/wrap.py`):** Persisted daily cumulative notional, 60s order timestamps, and active reservations across restarts in `firewall_state.sqlite3` under `BEGIN IMMEDIATE` + lock serialization, hydrated working open orders (`read_tools.orders`) into projected exposure/cash, and pinned shared `--state-dir` paths in `clearfills wrap`.
+- **Subprocess Env Isolation, Async Holds, Auto Ed25519 Audit Verification & Latency Accounting (`proxy/engine.py`, `ledger.py`):** Replaced `os.environ.copy()` in `SubprocessMCPClient` with a strict allowlist, added `--async-holds` + `clearfills_check_hold`, auto-discovered `authority_ed25519.pub` in `verify_chain()` / `build_proxy_report()`, recorded full local proxy latency alongside `eval_latency_ms`, validated `no_entries_after_et`, synced PFIC suffixes, fixed short-cover `BUY` exposure checks, and updated `DEFAULT_CLOUD_API_URL` to `https://api.clearfills.com`.
+
 ## 0.9.11 (2026-12-09)
 
 ### Added

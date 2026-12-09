@@ -24,7 +24,9 @@ from clearfills_firewall import (
     PortfolioSnapshot,
     Position,
     TradeProposal,
+    VenueType,
     canonical_order_hash,
+    contract_multiplier_for,
 )
 from clearfills_firewall.canonical import canonical_json_bytes
 from pydantic import BaseModel, ConfigDict, Field
@@ -40,6 +42,34 @@ class PassivePortfolioProvider(PortfolioProvider):
         self._account_hydrated: bool = False
         self._positions_hydrated: bool = False
         self._dirty: bool = True
+        self._reference_prices: dict[str, float] = {}
+        self._pending_buy_notional_usd: Optional[float] = None
+        self._pending_open_notional_by_symbol: Optional[dict[str, float]] = None
+        self._pending_gross_exposure_usd: Optional[float] = None
+
+    def _with_overlay_locked(self, snap: PortfolioSnapshot) -> PortfolioSnapshot:
+        updates: dict[str, Any] = {}
+        merged_refs: dict[str, float] = {}
+        if snap.reference_prices:
+            merged_refs.update(snap.reference_prices)
+        merged_refs.update(self._reference_prices)
+        if merged_refs:
+            updates["reference_prices"] = merged_refs
+        if self._pending_buy_notional_usd is not None and self._pending_buy_notional_usd > 0:
+            updates["pending_buy_notional_usd"] = round(self._pending_buy_notional_usd, 4)
+        else:
+            updates["pending_buy_notional_usd"] = None
+        if self._pending_open_notional_by_symbol:
+            updates["pending_open_notional_by_symbol"] = {
+                k: round(v, 4) for k, v in self._pending_open_notional_by_symbol.items() if v > 0
+            }
+        else:
+            updates["pending_open_notional_by_symbol"] = None
+        if self._pending_gross_exposure_usd is not None and self._pending_gross_exposure_usd > 0:
+            updates["pending_gross_exposure_usd"] = round(self._pending_gross_exposure_usd, 4)
+        else:
+            updates["pending_gross_exposure_usd"] = None
+        return snap.model_copy(update=updates)
 
     def update_account(self, snapshot: PortfolioSnapshot) -> PortfolioSnapshot:
         """Record a freshly hydrated account snapshot; clears `_dirty` only once positions are also hydrated."""
@@ -50,7 +80,7 @@ class PassivePortfolioProvider(PortfolioProvider):
                 positions = list(snapshot.open_positions)
             else:
                 positions = []
-            merged = snapshot.model_copy(update={"open_positions": positions})
+            merged = self._with_overlay_locked(snapshot.model_copy(update={"open_positions": positions}))
             self._snapshot = merged
             self._pending_positions = None
             self._account_hydrated = True
@@ -62,11 +92,102 @@ class PassivePortfolioProvider(PortfolioProvider):
         with self._lock:
             copied = list(positions)
             self._positions_hydrated = True
+            for pos in copied:
+                if pos.current_price > 0:
+                    self._reference_prices.setdefault(pos.symbol, pos.current_price)
             if self._snapshot is not None:
-                self._snapshot = self._snapshot.model_copy(update={"open_positions": copied})
+                self._snapshot = self._with_overlay_locked(
+                    self._snapshot.model_copy(update={"open_positions": copied})
+                )
             if not self._account_hydrated:
                 self._pending_positions = copied
             self._dirty = not (self._account_hydrated and self._positions_hydrated)
+
+    def update_reference_price(self, symbol: str, price: float) -> None:
+        """Record a trusted live quote/reference price for `symbol`."""
+        sym = symbol.strip().upper()
+        if not sym or price <= 0:
+            return
+        with self._lock:
+            self._reference_prices[sym] = float(price)
+            if self._snapshot is not None:
+                self._snapshot = self._with_overlay_locked(self._snapshot)
+
+    def update_open_orders(self, open_orders: list[dict[str, Any]]) -> None:
+        """Fold non-reducing working broker orders into pending buy & exposure fields."""
+        with self._lock:
+            positions = (
+                list(self._snapshot.open_positions)
+                if self._snapshot is not None
+                else (list(self._pending_positions) if self._pending_positions is not None else [])
+            )
+            remaining_long: dict[str, float] = {}
+            remaining_short: dict[str, float] = {}
+            pos_prices: dict[str, float] = {}
+            for pos in positions:
+                if pos.quantity > 0:
+                    remaining_long[pos.symbol] = remaining_long.get(pos.symbol, 0.0) + pos.quantity
+                elif pos.quantity < 0:
+                    remaining_short[pos.symbol] = remaining_short.get(pos.symbol, 0.0) + abs(pos.quantity)
+                if pos.current_price > 0:
+                    pos_prices[pos.symbol] = pos.current_price
+
+            pending_buy = 0.0
+            pending_gross = 0.0
+            pending_by_sym: dict[str, float] = {}
+            for ord_item in open_orders:
+                if not isinstance(ord_item, dict):
+                    continue
+                if ord_item.get("is_protective_stop"):
+                    continue
+                sym = str(ord_item.get("symbol") or "").strip().upper()
+                side = str(ord_item.get("side") or "").strip().upper()
+                rem_qty = float(ord_item.get("remaining_qty") or 0.0)
+                if not sym or rem_qty <= 0 or side not in {"BUY", "SELL"}:
+                    continue
+
+                # Subtract any portion of the open order that strictly closes existing opposite inventory
+                exposure_qty = rem_qty
+                if side == "SELL":
+                    held_l = remaining_long.get(sym, 0.0)
+                    close_l = min(held_l, rem_qty)
+                    remaining_long[sym] = max(0.0, held_l - close_l)
+                    exposure_qty = max(0.0, rem_qty - close_l)
+                elif side == "BUY":
+                    held_s = remaining_short.get(sym, 0.0)
+                    close_s = min(held_s, rem_qty)
+                    remaining_short[sym] = max(0.0, held_s - close_s)
+                    # Note: a resting BUY cover still reserves BUY cash if not short-exempt,
+                    # while we only add net non-reducing exposure to gross/concentration.
+                    exposure_qty = max(0.0, rem_qty - close_s)
+
+                px = (
+                    ord_item.get("limit_price")
+                    or self._reference_prices.get(sym)
+                    or pos_prices.get(sym)
+                    or ord_item.get("stop_price")
+                )
+                if px is None or float(px) <= 0:
+                    continue
+                vtype = ord_item.get("venue_type")
+                resolved_vtype = vtype if isinstance(vtype, VenueType) else VenueType.EQUITY
+                mult = contract_multiplier_for(sym, resolved_vtype)
+                full_notional = rem_qty * float(px) * mult
+                exp_notional = exposure_qty * float(px) * mult
+
+                if side == "BUY" and exposure_qty > 0:
+                    pending_buy += exp_notional
+                elif side == "BUY":
+                    pending_buy += full_notional
+                if exp_notional > 0:
+                    pending_gross += exp_notional
+                    pending_by_sym[sym] = pending_by_sym.get(sym, 0.0) + exp_notional
+
+            self._pending_buy_notional_usd = pending_buy if pending_buy > 0 else None
+            self._pending_open_notional_by_symbol = pending_by_sym or None
+            self._pending_gross_exposure_usd = pending_gross if pending_gross > 0 else None
+            if self._snapshot is not None:
+                self._snapshot = self._with_overlay_locked(self._snapshot)
 
     def mark_dirty(self) -> None:
         """Invalidate cached cash/positions after an order is forwarded to upstream."""
@@ -75,6 +196,9 @@ class PassivePortfolioProvider(PortfolioProvider):
             self._account_hydrated = False
             self._positions_hydrated = False
             self._pending_positions = None
+            self._pending_buy_notional_usd = None
+            self._pending_open_notional_by_symbol = None
+            self._pending_gross_exposure_usd = None
 
     def current_snapshot(self) -> Optional[PortfolioSnapshot]:
         with self._lock:
@@ -126,6 +250,8 @@ class HeldOrder(BaseModel):
     order_notional_usd: float
     confirm_above_usd: Optional[float] = None
     hold_reason_codes: list[str] = Field(default_factory=list)
+    approval_id: Optional[str] = None
+    approval_url: Optional[str] = None
     principal: Optional[dict[str, Any]] = None
     upstream_result: Optional[dict[str, Any]] = None
 

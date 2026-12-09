@@ -78,10 +78,12 @@ class OrderToolMappingSpec(BaseModel):
 
     symbol: Optional[NonEmptyStr] = None
     side: Optional[NonEmptyStr] = None
+    side_field: Optional[NonEmptyStr] = None
     qty: Optional[NonEmptyStr] = None
     quantity: Optional[NonEmptyStr] = None
     notional: Optional[NonEmptyStr] = None
     limit_price: Optional[NonEmptyStr] = None
+    conditional_limit_price: Optional[dict[NonEmptyStr, NonEmptyStr]] = None
     price: Optional[NonEmptyStr] = None
     stop_price: Optional[NonEmptyStr] = None
     stop: Optional[NonEmptyStr] = None
@@ -99,6 +101,7 @@ class OrderToolMappingSpec(BaseModel):
     venue: Optional[NonEmptyStr] = None
     venue_type: Optional[NonEmptyStr] = None
     price_scale: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    require_order_class_for_stop: Optional[list[NonEmptyStr]] = None
     side_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     order_type_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     defaults: dict[NonEmptyStr, Any] = Field(default_factory=dict)
@@ -144,9 +147,12 @@ class ReadToolsSpec(BaseModel):
     order_lookup: Optional[Union[NonEmptyStr, list[Any], dict[NonEmptyStr, Any]]] = None
     order_lookup_id_arg: Optional[Union[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]]] = None
     order_id_arg: Optional[Union[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]]] = None
+    quote: Optional[Union[NonEmptyStr, list[Any], dict[NonEmptyStr, Any]]] = None
+    quote_read: Optional[Union[NonEmptyStr, list[Any], dict[NonEmptyStr, Any]]] = None
+    quote_symbol_arg: Optional[NonEmptyStr] = None
     passthrough: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
 
-    @field_validator("order_lookup")
+    @field_validator("order_lookup", "quote", "quote_read")
     @classmethod
     def _check_order_lookup(cls, v: Any) -> Any:
         return _validate_order_lookup_entries(v)
@@ -169,6 +175,8 @@ class BrokerAdapterSpec(BaseModel):
     schema_id: Literal["clearfills.adapter/v1"] = Field(default="clearfills.adapter/v1", alias="schema")
     venue: NonEmptyStr = Field(default="custom")
     venue_type: Optional[NonEmptyStr] = None
+    account_scale: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
+    position_scale: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
     upstream_schema_sha256: Optional[str] = None
     tools: dict[NonEmptyStr, OrderToolMappingSpec] = Field(..., min_length=1)
     read_tools: Optional[Union[list[NonEmptyStr], ReadToolsSpec]] = None
@@ -178,12 +186,16 @@ class BrokerAdapterSpec(BaseModel):
     order_lookup_id_arg: Optional[Union[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]]] = None
     order_id_arg: Optional[Union[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]]] = None
     orders_list_tool: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    quote_tool: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    quote_symbol_arg: Optional[NonEmptyStr] = None
+    env_allowlist: list[NonEmptyStr] = Field(default_factory=list)
+    upstream_env_allowlist: list[NonEmptyStr] = Field(default_factory=list)
     cancel_tools: Optional[Union[list[NonEmptyStr], dict[NonEmptyStr, CancelToolConfigSpec]]] = None
     blocked_tools: list[NonEmptyStr] = Field(default_factory=list)
     account_fields: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
     positions_fields: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
 
-    @field_validator("blocked_tools", mode="before")
+    @field_validator("blocked_tools", "env_allowlist", "upstream_env_allowlist", mode="before")
     @classmethod
     def _coerce_null_blocked_tools(cls, v: Any) -> Any:
         return _none_to_empty_list(v)
@@ -235,7 +247,11 @@ class BrokerAdapterSpec(BaseModel):
             if self.read_tools.order_lookup is not None:
                 lookup_names, _ = _parse_order_lookup_spec(self.read_tools.order_lookup)
                 read_tools.update(lookup_names)
-        for item in (self.account_tool, self.positions_tool, self.orders_list_tool):
+            for q_raw in (self.read_tools.quote, self.read_tools.quote_read):
+                if q_raw is not None:
+                    q_names, _ = _parse_order_lookup_spec(q_raw)
+                    read_tools.update(q_names)
+        for item in (self.account_tool, self.positions_tool, self.orders_list_tool, self.quote_tool):
             read_tools.update(t.lower() for t in _as_tool_list(item))
         if self.order_lookup_tool is not None:
             lookup_names, _ = _parse_order_lookup_spec(self.order_lookup_tool)
@@ -1298,6 +1314,16 @@ def validate_adapter_spec(
                     args["qty"] = 20
 
                 if (
+                    _tool_spec.get("conditional_limit_price")
+                    and isinstance(_tool_spec.get("conditional_limit_price"), dict)
+                ):
+                    cond_cfg = _tool_spec["conditional_limit_price"]
+                    pref_key = "yes" if "yes" in cond_cfg else next(iter(cond_cfg.keys()), "")
+                    if pref_key:
+                        if _tool_spec.get("side_field"):
+                            _set_nested_or_flat(args, _tool_spec["side_field"], pref_key, "side")
+                        _set_nested_or_flat(args, cond_cfg[pref_key], _raw_limit_val, "limit_price")
+                elif (
                     _tool_spec.get("limit_price")
                     or _tool_spec.get("price")
                     or ("limit_price" not in _defaults and "price" not in _defaults)
@@ -1319,6 +1345,9 @@ def validate_adapter_spec(
                         _raw_stop_val,
                         "stop_price",
                     )
+                    req_classes = _tool_spec.get("require_order_class_for_stop")
+                    if isinstance(req_classes, list) and req_classes and "order_class" not in args:
+                        args["order_class"] = str(req_classes[0]).strip().lower()
                 if order_type is not None:
                     ot_spec = _tool_spec.get("order_type") or _tool_spec.get("type")
                     _set_nested_or_flat(args, ot_spec, order_type, "type")
@@ -1482,6 +1511,166 @@ def validate_adapter_spec(
                     "expected": "APPROVED",
                     "actual": valid_detail,
                     "detail": f"Normalized tool '{tool_name}' through ConfigMCPAdapter + RiskPolicy",
+                }
+            )
+
+            # 5b. Conditional branch limit price check (e.g. Kalshi side='no' uses no_price, NEVER yes_price!)
+            cond_cfg = tool_spec.get("conditional_limit_price")
+            if isinstance(cond_cfg, Mapping) and "no" in cond_cfg and tool_spec.get("side_field"):
+                no_field = str(cond_cfg["no"]).strip()
+                yes_field = str(cond_cfg.get("yes") or "yes_price").strip()
+                no_args = _build_base_args(
+                    include_stop=not is_pm,
+                    order_type=None if ("order_type" in defaults_map or "type" in defaults_map) else limit_type_val,
+                )
+                _set_nested_or_flat(no_args, tool_spec["side_field"], "no", "side")
+                _set_nested_or_flat(no_args, yes_field, 1, "yes_price")
+                _set_nested_or_flat(no_args, no_field, 99, "no_price")
+                cond_ok = False
+                cond_actual = ""
+                try:
+                    prop_no = adapter.normalize_order(tool_name, no_args, agent_id="prover", policy=policy)
+                    expected_no_usd = round(99.0 * price_scale, 6)
+                    actual_no_usd = round(float(prop_no.limit_price or 0.0), 6)
+                    # Also verify missing no_price when side='no' fails closed instead of falling back to yes_price
+                    no_missing_args = dict(no_args)
+                    no_missing_args.pop(no_field, None)
+                    missing_rejected = False
+                    try:
+                        adapter.normalize_order(tool_name, no_missing_args, agent_id="prover", policy=policy)
+                    except OrderNormalizationError as exc_miss:
+                        missing_rejected = exc_miss.code == "MISSING_REFERENCE_PRICE"
+                    cond_ok = (abs(actual_no_usd - expected_no_usd) < 1e-6) and missing_rejected
+                    cond_actual = f"no_limit=${actual_no_usd}, missing_rejected={missing_rejected}"
+                except OrderNormalizationError as exc_c:
+                    cond_actual = f"{exc_c.code}: {exc_c.reason}"
+                checks.append(
+                    {
+                        "id": f"ADAPTER-COND-NO{id_suffix}",
+                        "name": f"Conditional 'no' side resolves {no_field} (not {yes_field}){name_suffix}",
+                        "tool": tool_name,
+                        "passed": cond_ok,
+                        "expected": f"limit=${round(99.0 * price_scale, 4)}, missing={no_field} rejected",
+                        "actual": cond_actual,
+                        "detail": "Prevents 99x yes_price/no_price prediction market undervaluation bypass",
+                    }
+                )
+
+            # 5c. Structural order_class requirement for stops (e.g. Alpaca bracket/oto)
+            req_oc = tool_spec.get("require_order_class_for_stop")
+            if isinstance(req_oc, list) and req_oc and not is_pm:
+                simple_args = _build_base_args(
+                    include_stop=True,
+                    order_type=None if ("order_type" in defaults_map or "type" in defaults_map) else limit_type_val,
+                )
+                simple_args["order_class"] = "simple"
+                bracket_code = ""
+                try:
+                    adapter.normalize_order(tool_name, simple_args, agent_id="prover", policy=policy)
+                except OrderNormalizationError as exc_oc:
+                    bracket_code = exc_oc.code
+                oto_ok = True
+                if "oto" in {str(c).strip().lower() for c in req_oc}:
+                    oto_args = _build_base_args(
+                        include_stop=True,
+                        order_type=None if ("order_type" in defaults_map or "type" in defaults_map) else limit_type_val,
+                    )
+                    oto_args["order_class"] = "oto"
+                    try:
+                        adapter.normalize_order(tool_name, oto_args, agent_id="prover", policy=policy)
+                    except OrderNormalizationError:
+                        oto_ok = False
+                checks.append(
+                    {
+                        "id": f"ADAPTER-BRACKET{id_suffix}",
+                        "name": f"Unbracketed stop order_class rejected{name_suffix}",
+                        "tool": tool_name,
+                        "passed": (bracket_code == "UNBRACKETED_STOP_LOSS") and oto_ok,
+                        "expected": "simple=UNBRACKETED_STOP_LOSS, oto=OK",
+                        "actual": f"simple={bracket_code or 'ACCEPTED'}, oto={'OK' if oto_ok else 'REJECTED'}",
+                        "detail": "Enforces nested stop_loss requires bracket/oto order_class",
+                    }
+                )
+
+        # 5d. OCC option symbol 100x multiplier detection (for equity/options tools)
+        non_pm_tools = [
+            (tn, ts)
+            for tn, ts in adapter._order_tools.items()
+            if not (
+                (str(ts.get("venue") or adapter.venue).strip().lower() in {"kalshi", "polymarket"})
+                or (_coerce_venue_type(ts.get("venue_type"), adapter.default_venue_type) == VenueType.PREDICTION_MARKET)
+            )
+        ]
+        if non_pm_tools:
+            occ_tool, occ_spec = non_pm_tools[0]
+            occ_defaults = occ_spec.get("defaults") if isinstance(occ_spec.get("defaults"), dict) else {}
+            occ_args: dict[str, Any] = {}
+            occ_sym_field = str(occ_spec.get("symbol") or "symbol")
+            _set_nested_or_flat(occ_args, occ_sym_field, "AAPL260116C00220000", "symbol")
+            if "side" not in occ_defaults:
+                _set_nested_or_flat(occ_args, occ_spec.get("side"), _reverse_lookup_side(occ_spec, "BUY"), "side")
+            if occ_spec.get("qty") or occ_spec.get("quantity"):
+                _set_nested_or_flat(occ_args, occ_spec.get("qty") or occ_spec.get("quantity"), 2, "qty")
+            elif occ_spec.get("notional"):
+                _set_nested_or_flat(occ_args, occ_spec.get("notional"), 10.0, "notional")
+            else:
+                occ_args["qty"] = 2
+            occ_ps = float(occ_spec.get("price_scale", 1.0))
+            _set_nested_or_flat(
+                occ_args,
+                occ_spec.get("limit_price") or occ_spec.get("price"),
+                round(5.0 / occ_ps, 4),
+                "limit_price",
+            )
+            _set_nested_or_flat(
+                occ_args,
+                occ_spec.get("stop_price") or occ_spec.get("stop"),
+                round(3.0 / occ_ps, 4),
+                "stop_price",
+            )
+            if isinstance(occ_spec.get("require_order_class_for_stop"), list) and occ_spec["require_order_class_for_stop"]:
+                occ_args["order_class"] = str(occ_spec["require_order_class_for_stop"][0]).strip().lower()
+            if "order_type" not in occ_defaults and "type" not in occ_defaults:
+                _set_nested_or_flat(
+                    occ_args,
+                    occ_spec.get("order_type") or occ_spec.get("type"),
+                    _reverse_lookup_order_type(occ_spec, "limit"),
+                    "type",
+                )
+            occ_ok = False
+            occ_actual = ""
+            try:
+                prop_occ = adapter.normalize_order(occ_tool, occ_args, agent_id="prover", policy=policy)
+                occ_ok = prop_occ.venue_type == VenueType.OPTIONS and prop_occ.contract_multiplier == 100.0
+                occ_actual = f"venue_type={prop_occ.venue_type.value}, multiplier={prop_occ.contract_multiplier:g}x"
+            except OrderNormalizationError as exc_occ:
+                occ_actual = f"{exc_occ.code}: {exc_occ.reason}"
+            checks.append(
+                {
+                    "id": "ADAPTER-OCC",
+                    "name": "OCC option symbol 100x contract multiplier detected",
+                    "tool": occ_tool,
+                    "passed": occ_ok,
+                    "expected": "venue_type=OPTIONS, multiplier=100x",
+                    "actual": occ_actual,
+                    "detail": "Prevents 100x under-sizing when option OCC ticker is sent via equity order tool",
+                }
+            )
+
+        # 5e. Cancel protection check against camelCase `orderType: "STP"`
+        if adapter._cancel_tools:
+            can_ok, can_code, _ = adapter.inspect_order_for_cancel(
+                "42",
+                {"content": [{"type": "text", "text": '{"orderId": "42", "orderType": "STP", "status": "PreSubmitted"}'}]},
+            )
+            checks.append(
+                {
+                    "id": "ADAPTER-CANCEL-STP",
+                    "name": "Protective stop cancel blocked for camelCase orderType='STP'",
+                    "passed": (not can_ok) and (can_code == "PROTECTIVE_STOP_CANCEL_BLOCKED"),
+                    "expected": "BLOCKED (PROTECTIVE_STOP_CANCEL_BLOCKED)",
+                    "actual": f"{'ALLOWED' if can_ok else 'BLOCKED'} ({can_code})",
+                    "detail": "Ensures IBKR/camelCase stop-loss orders cannot be cancelled",
                 }
             )
 
