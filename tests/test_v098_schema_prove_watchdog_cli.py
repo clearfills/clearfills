@@ -414,3 +414,203 @@ def test_v099_adapter_disjoint_kalshi_and_prove_01_never_skipped(tmp_path: Path)
     assert any("Catch-all composable VETO" in w for w in res_veto_all["warnings"])
     prove01_veto = next(c for c in res_veto_all["checks"] if c["id"] == "PROVE-01")
     assert prove01_veto["passed"] is False
+
+
+def test_v0910_multi_tool_adapter_defaults_hold_actual_and_inspect_px() -> None:
+    from clearfills.proxy.config_adapter import generate_starter_adapter_yaml
+
+    # 1a. Multi-tool adapter runs ADAPTER-02..ADAPTER-05 across ALL order tools
+    multi_valid_adapter = {
+        "venue": "custom_multi",
+        "tools": {
+            "place_equity_order": {
+                "symbol": "symbol",
+                "side": "side",
+                "qty": "qty",
+                "limit_price": "limit_px",
+                "stop_price": "stop_px",
+                "order_type": "order_type",
+            },
+            "place_event_order": {
+                "venue": "kalshi",
+                "venue_type": "PREDICTION_MARKET",
+                "symbol": "ticker",
+                "side": "action",
+                "qty": "count",
+                "limit_price": "yes_price",
+                "order_type": "type",
+            },
+        },
+        "read_tools": {"account": "get_account", "positions": "get_positions"},
+    }
+    res_multi = validate_adapter_spec(multi_valid_adapter)
+    assert res_multi["valid"] is True
+    assert res_multi["errors"] == []
+    assert res_multi["adversarial_checks_passed"] == res_multi["adversarial_checks_total"] == 9
+    by_multi_id = {c["id"]: c for c in res_multi["checks"]}
+    for tool_name in ("place_equity_order", "place_event_order"):
+        for cid in ("ADAPTER-02", "ADAPTER-03", "ADAPTER-04", "ADAPTER-05"):
+            assert by_multi_id[f"{cid}:{tool_name}"]["passed"] is True
+
+    # 1b. Forbidden defaults.order_type (MARKET, MKT, STOP, STP, defaults.type, or mapped alias) fails validation
+    # even when it appears on a secondary order tool
+    forbidden_cases = [
+        ("MARKET", {"order_type": "MARKET"}, {}),
+        ("MKT", {"order_type": "MKT"}, {}),
+        ("STOP", {"order_type": "STOP"}, {}),
+        ("STP", {"order_type": "STP"}, {}),
+        ("type:MARKET", {"type": "MARKET"}, {}),
+        ("alias->market", {"order_type": "mkt_alias"}, {"mkt_alias": "market"}),
+    ]
+    for label, defaults_cfg, ot_map_cfg in forbidden_cases:
+        bad_multi = {
+            "venue": "custom_multi",
+            "tools": {
+                "place_limit": {
+                    "symbol": "symbol",
+                    "side": "side",
+                    "qty": "qty",
+                    "limit_price": "limit_price",
+                    "stop_price": "stop_price",
+                    "order_type": "order_type",
+                },
+                "place_bad": {
+                    "symbol": "symbol",
+                    "side": "side",
+                    "qty": "qty",
+                    "limit_price": "limit_price",
+                    "stop_price": "stop_price",
+                    **({"order_type_map": ot_map_cfg} if ot_map_cfg else {}),
+                    "defaults": defaults_cfg,
+                },
+            },
+            "read_tools": {"account": "get_account", "positions": "get_positions"},
+        }
+        res_bad_def = validate_adapter_spec(bad_multi)
+        assert res_bad_def["valid"] is False, label
+        assert any("place_bad" in err and "forbidden default order_type" in err for err in res_bad_def["errors"]), label
+        by_bad = {c["id"]: c for c in res_bad_def["checks"]}
+        assert by_bad["ADAPTER-05:place_limit"]["passed"] is True, label
+        assert by_bad["ADAPTER-05:place_bad"]["passed"] is False, label
+        assert "FORBIDDEN_DEFAULT_ORDER_TYPE" in by_bad["ADAPTER-05:place_bad"]["actual"], label
+
+    # Safe defaults.order_type="limit" passes cleanly
+    safe_default_adapter = {
+        "venue": "custom_safe",
+        "tools": {
+            "place_limit": {
+                "symbol": "symbol",
+                "side": "side",
+                "qty": "qty",
+                "limit_price": "limit_price",
+                "stop_price": "stop_price",
+                "defaults": {"order_type": "limit"},
+            }
+        },
+        "read_tools": {"account": "get_account", "positions": "get_positions"},
+    }
+    res_safe_def = validate_adapter_spec(safe_default_adapter)
+    assert res_safe_def["valid"] is True
+    assert res_safe_def["adversarial_checks_passed"] == res_safe_def["adversarial_checks_total"] == 5
+
+    # 2. validate_and_prove_policy reports actual="HOLD_FOR_APPROVAL" when hold_for_approval=True (and no hard vetoes)
+    rule_actual_policy = {
+        "blocked_symbols": ["TQQQ"],
+        "composable_rules": [
+            {
+                "id": "hold-nvda-review",
+                "when": {"field": "order.symbol", "op": "==", "value": "NVDA"},
+                "action": "HOLD_FOR_APPROVAL",
+                "reason_code": "HOLD_NVDA_REVIEW",
+            },
+            {
+                "id": "veto-gme",
+                "when": {"field": "order.symbol", "op": "==", "value": "GME"},
+                "action": "VETO",
+                "reason_code": "VETO_GME",
+            },
+            {
+                "id": "hold-plus-hard-veto",
+                "when": {"field": "order.symbol", "op": "==", "value": "TQQQ"},
+                "action": "HOLD_FOR_APPROVAL",
+                "reason_code": "HOLD_TQQQ_ALSO_BLOCKED",
+            },
+        ],
+    }
+    res_rules = validate_and_prove_policy(rule_actual_policy)
+    assert res_rules["valid"] is True
+    by_rule_id = {c["id"]: c for c in res_rules["checks"]}
+    assert by_rule_id["PROVE-RULE-01"]["passed"] is True
+    assert by_rule_id["PROVE-RULE-01"]["expected"] == "HOLD_FOR_APPROVAL (HOLD_NVDA_REVIEW)"
+    assert by_rule_id["PROVE-RULE-01"]["actual"] == "HOLD_FOR_APPROVAL"
+    assert by_rule_id["PROVE-RULE-02"]["passed"] is True
+    assert by_rule_id["PROVE-RULE-02"]["actual"] == "VETOED"
+    assert by_rule_id["PROVE-RULE-03"]["passed"] is True
+    assert by_rule_id["PROVE-RULE-03"]["actual"] == "VETOED"
+
+    # 3. `--inspect` detects limit_px / stop_px and emits `# TODO: map limit_price / stop_price` when either is missing
+    full_px_yaml = generate_starter_adapter_yaml(
+        [
+            {
+                "name": "place_order",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "side": {"type": "string"},
+                        "qty": {"type": "number"},
+                        "limit_px": {"type": "number"},
+                        "stop_px": {"type": "number"},
+                    },
+                },
+            }
+        ]
+    )
+    full_px_doc = yaml.safe_load(full_px_yaml)
+    assert full_px_doc["tools"]["place_order"]["limit_price"] == "limit_px"
+    assert full_px_doc["tools"]["place_order"]["stop_price"] == "stop_px"
+    assert "# TODO: map limit_price / stop_price" not in full_px_yaml
+
+    missing_stop_yaml = generate_starter_adapter_yaml(
+        [
+            {
+                "name": "place_order",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "side": {"type": "string"},
+                        "qty": {"type": "number"},
+                        "limit_px": {"type": "number"},
+                    },
+                },
+            }
+        ]
+    )
+    missing_stop_doc = yaml.safe_load(missing_stop_yaml)
+    assert missing_stop_doc["tools"]["place_order"]["limit_price"] == "limit_px"
+    assert "stop_price" not in missing_stop_doc["tools"]["place_order"]
+    assert "# TODO: map limit_price / stop_price" in missing_stop_yaml
+    assert "stop_price" in [ln for ln in missing_stop_yaml.splitlines() if ln.startswith("# TODO:")][0]
+
+    missing_limit_yaml = generate_starter_adapter_yaml(
+        [
+            {
+                "name": "place_order",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string"},
+                        "side": {"type": "string"},
+                        "qty": {"type": "number"},
+                        "stop_px": {"type": "number"},
+                    },
+                },
+            }
+        ]
+    )
+    missing_limit_doc = yaml.safe_load(missing_limit_yaml)
+    assert missing_limit_doc["tools"]["place_order"]["stop_price"] == "stop_px"
+    assert "limit_price" not in missing_limit_doc["tools"]["place_order"]
+    assert "# TODO: map limit_price / stop_price" in missing_limit_yaml
+    assert "limit_price" in [ln for ln in missing_limit_yaml.splitlines() if ln.startswith("# TODO:")][0]

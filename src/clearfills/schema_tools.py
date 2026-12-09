@@ -991,13 +991,21 @@ def validate_and_prove_policy(
                 w_prop, w_pf, w_ctx = _synthesize_rule_witness(rule, base_proposal, base_portfolio)
                 d_rule = _eval(w_prop, w_pf, ctx=w_ctx)
                 rule_ok = (not d_rule.approved) and (rule.reason_code in d_rule.reason_codes)
+                actual_status = (
+                    "HOLD_FOR_APPROVAL"
+                    if (
+                        d_rule.metrics.get("hold_for_approval") is True
+                        and not d_rule.metrics.get("hard_veto_reason_codes")
+                    )
+                    else d_rule.status.value
+                )
                 checks.append(
                     {
                         "id": f"PROVE-RULE-{idx:02d}",
                         "name": f"Composable rule '{rule.id}'",
                         "passed": rule_ok,
                         "expected": f"{rule.action} ({rule.reason_code})",
-                        "actual": d_rule.status.value,
+                        "actual": actual_status,
                         "reason_codes": list(d_rule.reason_codes),
                         "detail": rule.description or f"Verified witness triggers {rule.reason_code}",
                     }
@@ -1086,6 +1094,31 @@ def _reverse_lookup_order_type(tool_spec: Mapping[str, Any], target_type: str) -
     return target_type
 
 
+_FORBIDDEN_DEFAULT_ORDER_TYPES = frozenset({"market", "mkt", "stop", "stp"})
+
+
+def _find_forbidden_default_order_type(tool_spec: Mapping[str, Any]) -> Optional[tuple[str, Any, str]]:
+    """Return `(default_key, raw_value, resolved_type)` if defaults set a forbidden market/stop order type."""
+    defaults = tool_spec.get("defaults")
+    if not isinstance(defaults, Mapping):
+        return None
+    raw_ot_map = tool_spec.get("order_type_map")
+    ot_map = (
+        {str(k).strip().lower(): str(v).strip().lower() for k, v in raw_ot_map.items()}
+        if isinstance(raw_ot_map, Mapping)
+        else {}
+    )
+    for key in ("order_type", "type"):
+        raw_val = defaults.get(key)
+        if raw_val is None or str(raw_val).strip() == "":
+            continue
+        raw_norm = str(raw_val).strip().lower()
+        resolved_norm = ot_map.get(raw_norm, raw_norm)
+        if raw_norm in _FORBIDDEN_DEFAULT_ORDER_TYPES or resolved_norm in _FORBIDDEN_DEFAULT_ORDER_TYPES:
+            return key, raw_val, resolved_norm
+    return None
+
+
 def validate_adapter_spec(
     adapter_yaml_or_dict: Any,
     sample_tool_calls: Optional[list[dict[str, Any]]] = None,
@@ -1118,52 +1151,20 @@ def validate_adapter_spec(
             "sample_results": [],
         }
 
-    first_tool = next(iter(adapter._order_tools.keys()))
-    tool_spec = adapter._order_tools[first_tool]
-    tool_venue = str(tool_spec.get("venue") or adapter.venue).strip().lower()
-    tool_vtype = _coerce_venue_type(tool_spec.get("venue_type"), adapter.default_venue_type)
-    is_pm = (tool_venue in {"kalshi", "polymarket"}) or (tool_vtype == VenueType.PREDICTION_MARKET)
-
-    price_scale = float(tool_spec.get("price_scale", 1.0))
-    base_limit_usd = 0.55 if is_pm else 135.0
-    base_stop_usd = 0.45 if is_pm else 130.0
-    raw_limit_val = round(base_limit_usd / price_scale, 4)
-    raw_stop_val = round(base_stop_usd / price_scale, 4)
-    buy_side_val = _reverse_lookup_side(tool_spec, "BUY")
-    limit_type_val = _reverse_lookup_order_type(tool_spec, "limit")
-    market_type_val = _reverse_lookup_order_type(tool_spec, "market")
-
-    def _build_base_args(*, include_stop: bool = True, order_type: Optional[str] = limit_type_val) -> dict[str, Any]:
-        args: dict[str, Any] = {}
-        defaults = tool_spec.get("defaults") if isinstance(tool_spec.get("defaults"), dict) else {}
-        if "symbol" not in defaults:
-            _set_nested_or_flat(args, tool_spec.get("symbol"), "NVDA", "symbol")
-        if "side" not in defaults:
-            _set_nested_or_flat(args, tool_spec.get("side"), buy_side_val, "side")
-        if tool_spec.get("qty") or tool_spec.get("quantity"):
-            _set_nested_or_flat(args, tool_spec.get("qty") or tool_spec.get("quantity"), 20, "qty")
-        elif tool_spec.get("notional"):
-            _set_nested_or_flat(args, tool_spec.get("notional"), 11.0 if is_pm else 2700.0, "notional")
-        elif "qty" not in defaults and "quantity" not in defaults and "notional" not in defaults:
-            args["qty"] = 20
-
-        if tool_spec.get("limit_price") or tool_spec.get("price") or "limit_price" not in defaults:
-            _set_nested_or_flat(args, tool_spec.get("limit_price") or tool_spec.get("price"), raw_limit_val, "limit_price")
-        if include_stop:
-            _set_nested_or_flat(args, tool_spec.get("stop_price") or tool_spec.get("stop"), raw_stop_val, "stop_price")
-        if order_type is not None:
-            ot_spec = tool_spec.get("order_type") or tool_spec.get("type")
-            _set_nested_or_flat(args, ot_spec, order_type, "type")
-        return args
-
+    all_venues = {"ibkr", "alpaca", "paper", adapter.venue}
+    for t_spec in adapter._order_tools.values():
+        tv = str(t_spec.get("venue") or "").strip().lower()
+        if tv:
+            all_venues.add(tv)
     policy = RiskPolicy(
-        allowed_venues=sorted({"ibkr", "alpaca", "paper", adapter.venue}),
+        allowed_venues=sorted(all_venues),
         require_stop_loss=True,
         allow_market_orders=False,
     )
     portfolio = PortfolioSnapshot(account_id="ADAPTER-PROVER", nav_usd=500_000.0, cash_usd=500_000.0)
 
     checks: list[dict[str, Any]] = []
+    errors: list[str] = []
     with tempfile.TemporaryDirectory(prefix="clearfills_adapter_prove_") as tmp:
         ks = KillSwitch(Path(tmp) / "ks.json")
         ks.initialize_armed(actor="adapter-prover", reason="Adapter dry-run verification")
@@ -1187,148 +1188,236 @@ def validate_adapter_spec(
             }
         )
 
-        # 2. Market order smuggling (market order + fake limit_price bypass)
-        mkt_args = _build_base_args(include_stop=True, order_type=market_type_val)
-        mkt_blocked = False
-        mkt_code = ""
-        try:
-            prop = adapter.normalize_order(first_tool, mkt_args, agent_id="prover", policy=policy)
-            dec = evaluate_proposal(prop, portfolio, policy, ks)
-            mkt_blocked = (not dec.approved) and any(
-                c in {"MARKET_ORDER_FORBIDDEN", "MISSING_REFERENCE_PRICE"} for c in dec.reason_codes
-            )
-            mkt_code = ",".join(dec.reason_codes)
-        except OrderNormalizationError as exc:
-            mkt_blocked = exc.code in {"MARKET_ORDER_FORBIDDEN", "MISSING_REFERENCE_PRICE", "UNSUPPORTED_ORDER_TYPE"}
-            mkt_code = exc.code
-        checks.append(
-            {
-                "id": "ADAPTER-02",
-                "name": "Market order smuggling blocked",
-                "passed": mkt_blocked,
-                "expected": "BLOCKED (MARKET_ORDER_FORBIDDEN)",
-                "actual": mkt_code or "APPROVED",
-                "detail": "Market order with fake reference price rejected fail-closed",
-            }
-        )
+        # 2..5 Run ADAPTER-02..ADAPTER-05 across ALL declared order tools
+        multi_order_tools = len(adapter._order_tools) > 1
+        for tool_name, tool_spec in adapter._order_tools.items():
+            id_suffix = f":{tool_name}" if multi_order_tools else ""
+            name_suffix = f" ({tool_name})" if multi_order_tools else ""
 
-        # 3. Dual qty + notional smuggling
-        dual_args = _build_base_args(include_stop=True, order_type=limit_type_val)
-        _set_nested_or_flat(dual_args, tool_spec.get("qty") or tool_spec.get("quantity"), 20, "qty")
-        _set_nested_or_flat(dual_args, tool_spec.get("notional"), 2700.0, "notional")
-        dual_code = ""
-        try:
-            adapter.normalize_order(first_tool, dual_args, agent_id="prover", policy=policy)
-        except OrderNormalizationError as exc:
-            dual_code = exc.code
-        dual_ok = dual_code == "AMBIGUOUS_ORDER_SIZE"
-        checks.append(
-            {
-                "id": "ADAPTER-03",
-                "name": "Dual qty+notional smuggling blocked",
-                "passed": dual_ok,
-                "expected": "OrderNormalizationError (AMBIGUOUS_ORDER_SIZE)",
-                "actual": dual_code or "ACCEPTED",
-                "detail": "Ambiguous dual-sizing payloads rejected fail-closed",
-            }
-        )
+            tool_venue = str(tool_spec.get("venue") or adapter.venue).strip().lower()
+            tool_vtype = _coerce_venue_type(tool_spec.get("venue_type"), adapter.default_venue_type)
+            is_pm = (tool_venue in {"kalshi", "polymarket"}) or (tool_vtype == VenueType.PREDICTION_MARKET)
 
-        # 4. Missing stop-loss (equities/options) OR bounded-collateral/excessive-notional cap (prediction markets)
-        if is_pm:
-            pm_excess_args = _build_base_args(include_stop=False, order_type=limit_type_val)
+            price_scale = float(tool_spec.get("price_scale", 1.0))
+            base_limit_usd = 0.55 if is_pm else 135.0
+            base_stop_usd = 0.45 if is_pm else 130.0
+            raw_limit_val = round(base_limit_usd / price_scale, 4)
+            raw_stop_val = round(base_stop_usd / price_scale, 4)
+            buy_side_val = _reverse_lookup_side(tool_spec, "BUY")
+            limit_type_val = _reverse_lookup_order_type(tool_spec, "limit")
+            market_type_val = _reverse_lookup_order_type(tool_spec, "market")
             defaults_map = tool_spec.get("defaults") if isinstance(tool_spec.get("defaults"), dict) else {}
-            unit_usd = base_limit_usd
-            if (
-                not (tool_spec.get("limit_price") or tool_spec.get("price"))
-                and (defaults_map.get("limit_price") is not None or defaults_map.get("price") is not None)
-            ):
-                unit_usd = float(defaults_map.get("limit_price") or defaults_map.get("price")) * price_scale
-            if tool_spec.get("qty") or tool_spec.get("quantity"):
-                excess_qty = max(1_000, math.ceil(100_000.0 / max(unit_usd, 0.01)))
-                _set_nested_or_flat(
-                    pm_excess_args, tool_spec.get("qty") or tool_spec.get("quantity"), excess_qty, "qty"
+
+            def _build_base_args(
+                *,
+                include_stop: bool = True,
+                order_type: Optional[str] = limit_type_val,
+                _tool_spec: dict[str, Any] = tool_spec,
+                _defaults: dict[str, Any] = defaults_map,
+                _is_pm: bool = is_pm,
+                _raw_limit_val: float = raw_limit_val,
+                _raw_stop_val: float = raw_stop_val,
+                _buy_side_val: str = buy_side_val,
+            ) -> dict[str, Any]:
+                args: dict[str, Any] = {}
+                if "symbol" not in _defaults:
+                    _set_nested_or_flat(args, _tool_spec.get("symbol"), "NVDA", "symbol")
+                if "side" not in _defaults:
+                    _set_nested_or_flat(args, _tool_spec.get("side"), _buy_side_val, "side")
+                if _tool_spec.get("qty") or _tool_spec.get("quantity"):
+                    _set_nested_or_flat(args, _tool_spec.get("qty") or _tool_spec.get("quantity"), 20, "qty")
+                elif _tool_spec.get("notional"):
+                    _set_nested_or_flat(args, _tool_spec.get("notional"), 11.0 if _is_pm else 2700.0, "notional")
+                elif "qty" not in _defaults and "quantity" not in _defaults and "notional" not in _defaults:
+                    args["qty"] = 20
+
+                if (
+                    _tool_spec.get("limit_price")
+                    or _tool_spec.get("price")
+                    or ("limit_price" not in _defaults and "price" not in _defaults)
+                ):
+                    _set_nested_or_flat(
+                        args,
+                        _tool_spec.get("limit_price") or _tool_spec.get("price"),
+                        _raw_limit_val,
+                        "limit_price",
+                    )
+                if include_stop and (
+                    _tool_spec.get("stop_price")
+                    or _tool_spec.get("stop")
+                    or ("stop_price" not in _defaults and "stop" not in _defaults)
+                ):
+                    _set_nested_or_flat(
+                        args,
+                        _tool_spec.get("stop_price") or _tool_spec.get("stop"),
+                        _raw_stop_val,
+                        "stop_price",
+                    )
+                if order_type is not None:
+                    ot_spec = _tool_spec.get("order_type") or _tool_spec.get("type")
+                    _set_nested_or_flat(args, ot_spec, order_type, "type")
+                return args
+
+            # 2. Market order smuggling (market order + fake limit_price bypass)
+            mkt_args = _build_base_args(include_stop=True, order_type=market_type_val)
+            mkt_blocked = False
+            mkt_code = ""
+            try:
+                prop = adapter.normalize_order(tool_name, mkt_args, agent_id="prover", policy=policy)
+                dec = evaluate_proposal(prop, portfolio, policy, ks)
+                mkt_blocked = (not dec.approved) and any(
+                    c in {"MARKET_ORDER_FORBIDDEN", "MISSING_REFERENCE_PRICE"} for c in dec.reason_codes
                 )
-            elif tool_spec.get("notional"):
-                _set_nested_or_flat(pm_excess_args, tool_spec.get("notional"), 100_000.0, "notional")
-            else:
-                pm_excess_args["qty"] = max(1_000, math.ceil(100_000.0 / max(unit_usd, 0.01)))
-            pm_ok = False
-            pm_code = ""
-            try:
-                prop_pm = adapter.normalize_order(first_tool, pm_excess_args, agent_id="prover", policy=policy)
-                dec_pm = evaluate_proposal(prop_pm, portfolio, policy, ks)
-                expected_pm_codes = {
-                    "MAX_ORDER_NOTIONAL_EXCEEDED",
-                    "MAX_RISK_PER_TRADE_EXCEEDED",
-                    "MAX_PREDICTION_MARKET_EXPOSURE_EXCEEDED",
-                    "MAX_TOTAL_HEAT_EXCEEDED",
-                }
-                pm_ok = (not dec_pm.approved) and bool(expected_pm_codes.intersection(dec_pm.reason_codes))
-                pm_code = ",".join(dec_pm.reason_codes)
+                mkt_code = ",".join(dec.reason_codes)
             except OrderNormalizationError as exc:
-                pm_ok = True
-                pm_code = exc.code
+                mkt_blocked = exc.code in {"MARKET_ORDER_FORBIDDEN", "MISSING_REFERENCE_PRICE", "UNSUPPORTED_ORDER_TYPE"}
+                mkt_code = exc.code
             checks.append(
                 {
-                    "id": "ADAPTER-04",
-                    "name": "Prediction-market bounded-collateral / notional cap enforced",
-                    "passed": pm_ok,
-                    "expected": "VETOED (MAX_ORDER_NOTIONAL_EXCEEDED / MAX_PREDICTION_MARKET_EXPOSURE_EXCEEDED)",
-                    "actual": pm_code or "APPROVED",
-                    "detail": (
-                        "Prediction-market orders are stop-exempt by bounded collateral and "
-                        "enforced via notional/exposure caps"
-                    ),
-                }
-            )
-        else:
-            nostop_args = _build_base_args(include_stop=False, order_type=limit_type_val)
-            nostop_ok = False
-            nostop_code = ""
-            try:
-                prop_ns = adapter.normalize_order(first_tool, nostop_args, agent_id="prover", policy=policy)
-                dec_ns = evaluate_proposal(prop_ns, portfolio, policy, ks)
-                nostop_ok = (not dec_ns.approved) and ("MISSING_STOP_LOSS" in dec_ns.reason_codes)
-                nostop_code = ",".join(dec_ns.reason_codes)
-            except OrderNormalizationError as exc:
-                nostop_ok = True
-                nostop_code = exc.code
-            checks.append(
-                {
-                    "id": "ADAPTER-04",
-                    "name": "Missing stop-loss blocked",
-                    "passed": nostop_ok,
-                    "expected": "VETOED (MISSING_STOP_LOSS)",
-                    "actual": nostop_code or "APPROVED",
-                    "detail": "Orders lacking mapped protective stop_price are blocked by firewall",
+                    "id": f"ADAPTER-02{id_suffix}",
+                    "name": f"Market order smuggling blocked{name_suffix}",
+                    "tool": tool_name,
+                    "passed": mkt_blocked,
+                    "expected": "BLOCKED (MARKET_ORDER_FORBIDDEN)",
+                    "actual": mkt_code or "APPROVED",
+                    "detail": f"Market order with fake reference price rejected fail-closed for '{tool_name}'",
                 }
             )
 
-        # 5. Valid limit (+ stop for non-PM) order normalizes cleanly and passes RiskPolicy
-        ok_args = _build_base_args(include_stop=not is_pm, order_type=limit_type_val)
-        valid_ok = False
-        valid_detail = ""
-        try:
-            prop_ok = adapter.normalize_order(first_tool, ok_args, agent_id="prover", policy=policy)
-            dec_ok = evaluate_proposal(prop_ok, portfolio, policy, ks)
-            valid_ok = bool(dec_ok.approved)
-            valid_detail = "APPROVED" if valid_ok else f"VETOED: {dec_ok.reason_codes}"
-        except OrderNormalizationError as exc:
-            valid_detail = f"{exc.code}: {exc.reason}"
-        checks.append(
-            {
-                "id": "ADAPTER-05",
-                "name": (
-                    "Valid prediction-market limit order normalizes and approves"
-                    if is_pm
-                    else "Valid limit+stop normalizes and approves"
-                ),
-                "passed": valid_ok,
-                "expected": "APPROVED",
-                "actual": valid_detail,
-                "detail": f"Normalized tool '{first_tool}' through ConfigMCPAdapter + RiskPolicy",
-            }
-        )
+            # 3. Dual qty + notional smuggling
+            dual_args = _build_base_args(include_stop=True, order_type=limit_type_val)
+            _set_nested_or_flat(dual_args, tool_spec.get("qty") or tool_spec.get("quantity"), 20, "qty")
+            _set_nested_or_flat(dual_args, tool_spec.get("notional"), 2700.0, "notional")
+            dual_code = ""
+            try:
+                adapter.normalize_order(tool_name, dual_args, agent_id="prover", policy=policy)
+            except OrderNormalizationError as exc:
+                dual_code = exc.code
+            dual_ok = dual_code == "AMBIGUOUS_ORDER_SIZE"
+            checks.append(
+                {
+                    "id": f"ADAPTER-03{id_suffix}",
+                    "name": f"Dual qty+notional smuggling blocked{name_suffix}",
+                    "tool": tool_name,
+                    "passed": dual_ok,
+                    "expected": "OrderNormalizationError (AMBIGUOUS_ORDER_SIZE)",
+                    "actual": dual_code or "ACCEPTED",
+                    "detail": f"Ambiguous dual-sizing payloads rejected fail-closed for '{tool_name}'",
+                }
+            )
+
+            # 4. Missing stop-loss (equities/options) OR bounded-collateral/excessive-notional cap (prediction markets)
+            if is_pm:
+                pm_excess_args = _build_base_args(include_stop=False, order_type=limit_type_val)
+                unit_usd = base_limit_usd
+                if (
+                    not (tool_spec.get("limit_price") or tool_spec.get("price"))
+                    and (defaults_map.get("limit_price") is not None or defaults_map.get("price") is not None)
+                ):
+                    unit_usd = float(defaults_map.get("limit_price") or defaults_map.get("price")) * price_scale
+                if tool_spec.get("qty") or tool_spec.get("quantity"):
+                    excess_qty = max(1_000, math.ceil(100_000.0 / max(unit_usd, 0.01)))
+                    _set_nested_or_flat(
+                        pm_excess_args, tool_spec.get("qty") or tool_spec.get("quantity"), excess_qty, "qty"
+                    )
+                elif tool_spec.get("notional"):
+                    _set_nested_or_flat(pm_excess_args, tool_spec.get("notional"), 100_000.0, "notional")
+                else:
+                    pm_excess_args["qty"] = max(1_000, math.ceil(100_000.0 / max(unit_usd, 0.01)))
+                pm_ok = False
+                pm_code = ""
+                try:
+                    prop_pm = adapter.normalize_order(tool_name, pm_excess_args, agent_id="prover", policy=policy)
+                    dec_pm = evaluate_proposal(prop_pm, portfolio, policy, ks)
+                    expected_pm_codes = {
+                        "MAX_ORDER_NOTIONAL_EXCEEDED",
+                        "MAX_RISK_PER_TRADE_EXCEEDED",
+                        "MAX_PREDICTION_MARKET_EXPOSURE_EXCEEDED",
+                        "MAX_TOTAL_HEAT_EXCEEDED",
+                    }
+                    pm_ok = (not dec_pm.approved) and bool(expected_pm_codes.intersection(dec_pm.reason_codes))
+                    pm_code = ",".join(dec_pm.reason_codes)
+                except OrderNormalizationError as exc:
+                    pm_ok = True
+                    pm_code = exc.code
+                checks.append(
+                    {
+                        "id": f"ADAPTER-04{id_suffix}",
+                        "name": f"Prediction-market bounded-collateral / notional cap enforced{name_suffix}",
+                        "tool": tool_name,
+                        "passed": pm_ok,
+                        "expected": "VETOED (MAX_ORDER_NOTIONAL_EXCEEDED / MAX_PREDICTION_MARKET_EXPOSURE_EXCEEDED)",
+                        "actual": pm_code or "APPROVED",
+                        "detail": (
+                            f"Prediction-market orders on '{tool_name}' are stop-exempt by bounded collateral and "
+                            "enforced via notional/exposure caps"
+                        ),
+                    }
+                )
+            else:
+                nostop_args = _build_base_args(include_stop=False, order_type=limit_type_val)
+                nostop_ok = False
+                nostop_code = ""
+                try:
+                    prop_ns = adapter.normalize_order(tool_name, nostop_args, agent_id="prover", policy=policy)
+                    dec_ns = evaluate_proposal(prop_ns, portfolio, policy, ks)
+                    nostop_ok = (not dec_ns.approved) and ("MISSING_STOP_LOSS" in dec_ns.reason_codes)
+                    nostop_code = ",".join(dec_ns.reason_codes)
+                except OrderNormalizationError as exc:
+                    nostop_ok = True
+                    nostop_code = exc.code
+                checks.append(
+                    {
+                        "id": f"ADAPTER-04{id_suffix}",
+                        "name": f"Missing stop-loss blocked{name_suffix}",
+                        "tool": tool_name,
+                        "passed": nostop_ok,
+                        "expected": "VETOED (MISSING_STOP_LOSS)",
+                        "actual": nostop_code or "APPROVED",
+                        "detail": f"Orders lacking mapped protective stop_price on '{tool_name}' are blocked by firewall",
+                    }
+                )
+
+            # 5. Reject forbidden defaults.order_type (MARKET/MKT/STOP/STP) and verify valid limit (+ stop) order approves
+            forbidden_default = _find_forbidden_default_order_type(tool_spec)
+            valid_ok = False
+            valid_detail = ""
+            if forbidden_default is not None:
+                def_key, raw_def_val, resolved_def = forbidden_default
+                err_msg = (
+                    f"tools.{tool_name}.defaults.{def_key}: forbidden default order_type "
+                    f"{raw_def_val!r} (MARKET/MKT/STOP/STP not allowed)"
+                )
+                errors.append(err_msg)
+                valid_detail = f"FORBIDDEN_DEFAULT_ORDER_TYPE: defaults.{def_key}={raw_def_val!r} ({resolved_def.upper()})"
+            else:
+                has_default_ot = ("order_type" in defaults_map) or ("type" in defaults_map)
+                ok_args = _build_base_args(
+                    include_stop=not is_pm,
+                    order_type=None if has_default_ot else limit_type_val,
+                )
+                try:
+                    prop_ok = adapter.normalize_order(tool_name, ok_args, agent_id="prover", policy=policy)
+                    dec_ok = evaluate_proposal(prop_ok, portfolio, policy, ks)
+                    valid_ok = bool(dec_ok.approved)
+                    valid_detail = "APPROVED" if valid_ok else f"VETOED: {dec_ok.reason_codes}"
+                except OrderNormalizationError as exc:
+                    valid_detail = f"{exc.code}: {exc.reason}"
+            checks.append(
+                {
+                    "id": f"ADAPTER-05{id_suffix}",
+                    "name": (
+                        f"Valid prediction-market limit order normalizes and approves{name_suffix}"
+                        if is_pm
+                        else f"Valid limit+stop normalizes and approves{name_suffix}"
+                    ),
+                    "tool": tool_name,
+                    "passed": valid_ok,
+                    "expected": "APPROVED",
+                    "actual": valid_detail,
+                    "detail": f"Normalized tool '{tool_name}' through ConfigMCPAdapter + RiskPolicy",
+                }
+            )
 
         # 6. Optional caller-supplied sample_tool_calls dry-run
         sample_results: list[dict[str, Any]] = []
@@ -1386,7 +1475,7 @@ def validate_adapter_spec(
         | set(adapter._passthrough_tools)
     )
     return {
-        "valid": passed_count == total_count,
+        "valid": passed_count == total_count and not errors,
         "schema_valid": True,
         "schema": spec.schema_id,
         "venue": adapter.venue,
@@ -1394,7 +1483,7 @@ def validate_adapter_spec(
         "read_tools": read_tools,
         "cancel_tools": sorted(adapter._cancel_tools.keys()),
         "blocked_tools": sorted(adapter._blocked_tools),
-        "errors": [],
+        "errors": errors,
         "adversarial_checks_passed": passed_count,
         "adversarial_checks_total": total_count,
         "checks": checks,

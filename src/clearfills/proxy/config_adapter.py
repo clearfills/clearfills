@@ -44,8 +44,8 @@ _CANONICAL_ORDER_FIELD_SYNONYMS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("symbol", ("symbol", "ticker", "market_ticker", "instrument", "product_id", "asset", "contract", "market")),
     ("side", ("side", "action", "direction")),
     ("qty", ("qty", "quantity", "count", "size", "contracts", "shares", "volume")),
-    ("limit_price", ("limit_price", "price", "lmt_price", "yes_price", "no_price")),
-    ("stop_price", ("stop_price", "stop", "stop_loss_price", "trigger_price")),
+    ("limit_price", ("limit_price", "price", "lmt_price", "limit_px", "yes_price", "no_price")),
+    ("stop_price", ("stop_price", "stop", "stop_px", "stop_loss_price", "trigger_price")),
     ("target_price", ("target_price", "take_profit_price", "target")),
     ("order_type", ("order_type", "type", "ord_type")),
     ("notional", ("notional", "amount_usd", "dollar_amount", "funds")),
@@ -866,6 +866,7 @@ def generate_starter_adapter_yaml(
     cancel_tools: list[str] = []
     unmapped_tools: list[str] = []
     lookup_prop_maps: dict[str, dict[str, str]] = {}
+    missing_price_or_stop_tools: list[str] = []
 
     _orders_list_names = frozenset(
         {
@@ -994,6 +995,9 @@ def generate_starter_adapter_yaml(
                     if cand in prop_names:
                         field_map[canonical_key] = prop_names[cand]
                         break
+            missing_price_fields = [k for k in ("limit_price", "stop_price") if k not in field_map]
+            if missing_price_fields:
+                missing_price_or_stop_tools.append(f"{name} (missing: {', '.join(missing_price_fields)})")
             if not field_map:
                 field_map = {
                     "symbol": "symbol",
@@ -1009,6 +1013,7 @@ def generate_starter_adapter_yaml(
         unmapped_tools.append(name)
 
     if not order_mappings:
+        missing_price_or_stop_tools.append("place_order (missing: limit_price, stop_price)")
         order_mappings["place_order"] = {
             "symbol": "ticker",
             "side": "action",
@@ -1079,6 +1084,12 @@ def generate_starter_adapter_yaml(
         header.append(f"# Upstream server: {server_info.get('name')} ({server_info.get('version', 'unknown')})")
     if unmapped_tools:
         header.append(f"# Unmapped tools stay default-deny (BLOCKED_UNKNOWN_TOOL): {', '.join(unmapped_tools)}")
+    if missing_price_or_stop_tools:
+        header.append(
+            "# TODO: map limit_price / stop_price (not auto-detected for: "
+            + "; ".join(missing_price_or_stop_tools)
+            + ")"
+        )
     return "\n".join(header) + "\n" + yaml.safe_dump(doc, sort_keys=False, default_flow_style=False)
 
 

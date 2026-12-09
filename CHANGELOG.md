@@ -2,6 +2,17 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.10 (2026-12-09)
+
+### Security & Fixed
+- **Full Multi-Tool Coverage & Forbidden Default Order-Type Guard (`clearfills.schema_tools.validate_adapter_spec`):**
+  - `validate_adapter_spec` now runs `ADAPTER-02`..`ADAPTER-05` across every declared order tool in `adapter._order_tools` (instead of checking only the first tool).
+  - Fails validation when any order tool sets `defaults.order_type` (or `defaults.type`, directly or via `order_type_map`) to a forbidden market or bare-stop order type (`MARKET`, `MKT`, `STOP`, `STP`).
+- **Accurate `HOLD_FOR_APPROVAL` Status on `PROVE-RULE-*` (`clearfills.schema_tools.validate_and_prove_policy`):**
+  - `PROVE-RULE-*` checks now report `"actual": "HOLD_FOR_APPROVAL"` instead of `"VETOED"` when `decision.metrics.get("hold_for_approval")` is `True` and no hard vetoes fired.
+- **`limit_px` / `stop_px` Inspection Synonyms & Missing-Field TODOs (`clearfills.proxy.config_adapter.generate_starter_adapter_yaml`):**
+  - Added `"limit_px"` and `"stop_px"` to `--inspect` auto-detection synonyms for `limit_price` and `stop_price`, and emitted a `# TODO: map limit_price / stop_price ...` header comment when either field could not be auto-detected.
+
 ## 0.9.9 (2026-12-09)
 
 ### Added
