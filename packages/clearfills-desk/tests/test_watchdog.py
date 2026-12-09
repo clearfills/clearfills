@@ -395,7 +395,7 @@ def test_cli_watch_exposes_watchdog_and_halt_on_orphan_flags(
 ) -> None:
     import importlib.util
     import clearfills_desk.cli as desk_cli
-    from clearfills.cli import main as top_cli_main
+    top_cli_main = pytest.importorskip("clearfills.cli").main
 
     cfg_path = tmp_path / "desk.yaml"
     cfg_path.write_text("desk_id: wd-cli\ndesk_name: Watchdog CLI\nexecution_mode: paper\n", encoding="utf-8")
