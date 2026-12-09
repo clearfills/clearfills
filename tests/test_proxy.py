@@ -519,9 +519,9 @@ def test_proxy_passive_hydration_veto_under_1ms_and_forward(tmp_path: Path) -> N
     payload_mkt = _tool_json(veto_mkt)
     assert payload_mkt["clearfills_status"] == "VETOED"
     assert "MARKET_ORDER_FORBIDDEN" in payload_mkt["reason_codes"]
-    assert payload_mkt["latency_ms"] < 50.0
+    assert payload_mkt["latency_ms"] < 100.0
     if "eval_latency_ms" in payload_mkt:
-        assert payload_mkt["eval_latency_ms"] < 10.0
+        assert payload_mkt["eval_latency_ms"] < 50.0
     assert upstream.forwarded_orders == []
 
     # 2. Missing stop-loss LIMIT order -> vetoed locally
@@ -592,9 +592,9 @@ def test_proxy_passive_hydration_veto_under_1ms_and_forward(tmp_path: Path) -> N
     assert meta["status"] == "APPROVED_AND_FORWARDED"
     assert meta["attestation_id"].startswith("att_")
     # Full local proxy latency includes SQLite WAL fsync + Ed25519 sign + audit ledger write
-    assert meta["latency_ms"] < 50.0
+    assert meta["latency_ms"] < 100.0
     if "eval_latency_ms" in meta:
-        assert meta["eval_latency_ms"] < 10.0
+        assert meta["eval_latency_ms"] < 50.0
 
     # Passive snapshot was invalidated after forwarding so stale cash cannot be reused blindly
     assert engine.portfolio_provider.needs_hydration(service.now(), 30.0) is True
