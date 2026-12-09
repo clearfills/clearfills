@@ -434,6 +434,10 @@ def _cmd_watch(args: argparse.Namespace) -> int:
         desk_argv.append("--once")
     if args.dry_run:
         desk_argv.append("--dry-run")
+    if args.watchdog:
+        desk_argv.append("--watchdog")
+    if args.halt_on_orphan:
+        desk_argv.append("--halt-on-orphan")
 
     from clearfills_desk.cli import main as desk_main
 
@@ -841,6 +845,10 @@ def _cmd_prove_policy(args: argparse.Namespace) -> int:
         print("  Errors:")
         for err in res["errors"]:
             print(f"    ! {err}")
+    if res.get("warnings"):
+        print("  Warnings:")
+        for warn in res["warnings"]:
+            print(f"    ! {warn}")
     if res.get("loosened_fields"):
         print("  Loosened fields (vs baseline):")
         for item in res["loosened_fields"]:
@@ -1839,6 +1847,7 @@ def _cmd_wrap(args: argparse.Namespace) -> int:
             server_name=args.server,
             enforce=args.enforce,
             policy_path=args.policy,
+            adapter_config=args.adapter_config,
             dry_run=args.dry_run,
         )
     except (FileNotFoundError, ValueError) as exc:
@@ -1915,6 +1924,10 @@ def _cmd_validate_adapter(args: argparse.Namespace) -> int:
         print("  Errors:")
         for err in res["errors"]:
             print(f"    ! {err}")
+    if res.get("warnings"):
+        print("  Warnings:")
+        for warn in res["warnings"]:
+            print(f"    ! {warn}")
     for chk in res.get("checks", []):
         tag = _fmt_status("PASS" if chk.get("passed") else "FAIL")
         print(f"  {tag} {chk.get('id', ''):<12s} {chk.get('name', ''):<36s} {chk.get('actual', '')}")
@@ -2280,6 +2293,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Wrap in active enforcement mode (default: --observe shadow mode for safe onboarding).",
     )
     p_wrap.add_argument("--policy", type=Path, default=None, help="Optional policy YAML passed via --policy.")
+    p_wrap.add_argument(
+        "--adapter-config",
+        type=Path,
+        default=None,
+        help="Declarative BrokerAdapterSpec YAML passed via --adapter config --adapter-config <path> (required for non-Alpaca servers).",
+    )
     p_wrap.add_argument("--dry-run", action="store_true", help="Preview config rewrites without modifying files.")
     p_wrap.add_argument("--json", action="store_true", help="Output structured JSON report.")
 
@@ -2299,6 +2318,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_watch.add_argument("--state-dir", type=Path, default=Path(".clearfills_state"))
     p_watch.add_argument("--dry-run", action="store_true", help="Validate quotes & mint attestations without submitting orders.")
     p_watch.add_argument("--once", action="store_true", help="Run a single poll cycle and exit.")
+    p_watch.add_argument("--watchdog", action="store_true", help="Run the post-trade Orphan-Stop Watchdog on every poll cycle.")
+    p_watch.add_argument("--halt-on-orphan", action="store_true", help="Trip KillSwitch if --watchdog detects an uncovered non-exempt position.")
     p_watch.add_argument("--interval", type=float, default=3.0, help="Poll interval in seconds (default: 3.0).")
     p_watch.add_argument("--max-slippage-bps", type=float, default=50.0, help="Max slippage guard in bps (default: 50.0).")
     p_watch.add_argument("--api-url", default=None, help="Override ClearFills Cloud API URL.")

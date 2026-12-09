@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Mapping, Optional
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -239,6 +239,7 @@ class FirewallService:
         audit_metadata: Optional[dict[str, Any]] = None,
         record_approval: bool = True,
         rule_context: Optional[Mapping[str, Any]] = None,
+        approved_hold_codes: Optional[Iterable[str]] = None,
     ) -> RiskDecision:
         """Evaluate proposal, issue Ed25519 attestation if approved, and append to audit ledger.
 
@@ -302,6 +303,7 @@ class FirewallService:
             record_approval=False,
             force_server_clock=False,
             rule_context=rule_context,
+            approved_hold_codes=approved_hold_codes,
         )
 
         # Evaluate extensible declarative rules and Python custom guards (fail closed on error)
@@ -339,10 +341,16 @@ class FirewallService:
         if custom_violations:
             decision.approved = False
             decision.status = DecisionStatus.VETOED
+            existing_hard = list(decision.metrics.get("hard_veto_reason_codes") or [])
             for v in custom_violations:
                 if v.code not in decision.reason_codes:
                     decision.reason_codes.append(v.code)
+                if v.code not in existing_hard:
+                    existing_hard.append(v.code)
                 decision.reasons.append(f"[{v.guard_name}] {v.reason}")
+            if decision.metrics.get("hold_for_approval"):
+                decision.metrics["hold_for_approval"] = False
+            decision.metrics["hard_veto_reason_codes"] = existing_hard
 
         if decision.approved:
             if record_approval:

@@ -3345,3 +3345,189 @@ def test_cloud_approval_bridge_emits_progress_notifications_and_stderr_heartbeat
         for i in range(len(progress_frames) - 1)
     )
     assert "waiting for Touch ID approval apr_hb_01" in stderr_buf.getvalue()
+
+
+def test_proxy_composable_hold_for_approval_holds_and_routes_cloud_instead_of_hard_veto(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from clearfills_firewall import ClearFillsRule
+
+    hold_rule = ClearFillsRule.model_validate(
+        {
+            "schema": "clearfills.rule/v1",
+            "id": "hold-nvda-rule",
+            "description": "Require human confirmation on NVDA buys over $1k",
+            "when": {
+                "all": [
+                    {"field": "order.symbol", "op": "==", "value": "NVDA"},
+                    {"field": "order.notional_usd", "op": ">", "value": 1_000.0},
+                ]
+            },
+            "action": "HOLD_FOR_APPROVAL",
+            "reason_code": "NVDA_LARGE_RULE_HOLD",
+        }
+    )
+    policy = RiskPolicy(composable_rules=[hold_rule])
+
+    # 1. Local proxy mode: HOLD_FOR_APPROVAL rule creates a held order (`held_orders == 1`), NOT VETOED
+    upstream = InMemoryUpstreamMock(equity="1000000.00", cash="500000.00")
+    engine, service = _build_engine(tmp_path / "local", upstream, policy=policy)
+
+    nvda_bracket_req = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "place_stock_order",
+            "arguments": {
+                "symbol": "NVDA",
+                "side": "buy",
+                "qty": 20,
+                "type": "limit",
+                "limit_price": 135.0,
+                "order_class": "bracket",
+                "stop_loss": {"stop_price": 130.0},
+            },
+        },
+    }
+    resp = engine.handle_message(nvda_bracket_req)
+    assert resp is not None
+    assert resp["result"]["isError"] is False
+    body = _tool_json(resp)
+    assert body["clearfills_status"] == "HELD_FOR_CONFIRMATION"
+    assert body["forwarded"] is False
+    assert body["hold_reason_codes"] == ["NVDA_LARGE_RULE_HOLD"]
+    assert upstream.forwarded_orders == []
+
+    held_list = engine.held_store.list_orders()
+    assert len(held_list) == 1
+    assert held_list[0].proposal["symbol"] == "NVDA"
+    assert held_list[0].hold_reason_codes == ["NVDA_LARGE_RULE_HOLD"]
+    assert len(engine.held_store.list_orders(status="pending")) == 1
+
+    # Proxy report counts the held order without double-counting it as vetoed
+    report_before = build_proxy_report(tmp_path / "local" / "state")
+    assert report_before["held_count"] == 1
+    assert report_before["enforced_vetoed_count"] == 0
+
+    # Out-of-band confirm passes all hard policy checks and forwards to upstream
+    confirm_res = engine.confirm_held_order(body["hold_id"])
+    assert confirm_res["confirmed"] is True
+    assert len(upstream.forwarded_orders) == 1
+
+    report_after = build_proxy_report(tmp_path / "local" / "state")
+    assert report_after["held_count"] == 1
+    assert report_after["confirmed_count"] == 1
+    assert report_after["enforced_vetoed_count"] == 0
+
+    # Hard policy veto (missing stop_loss) combined with HOLD_FOR_APPROVAL still hard-vetoes (`held_orders == 0`)
+    upstream_hard = InMemoryUpstreamMock(equity="1000000.00", cash="500000.00")
+    engine_hard, _ = _build_engine(tmp_path / "hard", upstream_hard, policy=policy)
+    hard_resp = engine_hard.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "place_stock_order",
+                "arguments": {
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": 20,
+                    "type": "limit",
+                    "limit_price": 135.0,
+                },
+            },
+        }
+    )
+    assert hard_resp is not None
+    assert hard_resp["result"]["isError"] is True
+    hard_body = _tool_json(hard_resp)
+    assert hard_body["clearfills_status"] == "VETOED"
+    assert "MISSING_STOP_LOSS" in hard_body["reason_codes"]
+    assert "NVDA_LARGE_RULE_HOLD" in hard_body["reason_codes"]
+    assert len(engine_hard.held_store.list_orders()) == 0
+    assert upstream_hard.forwarded_orders == []
+    report_hard = build_proxy_report(tmp_path / "hard" / "state")
+    assert report_hard["held_count"] == 0
+    assert report_hard["enforced_vetoed_count"] == 1
+
+    # 2. Cloud Touch ID bridge mode: HOLD_FOR_APPROVAL routes into Touch ID approval bridge
+    priv = ec.generate_private_key(ec.SECP256R1())
+    spki_b64 = _b64u_bytes(
+        priv.public_key().public_bytes(
+            encoding=serialization.Encoding.DER,
+            format=serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+    )
+
+    class _FakeResp(io.BytesIO):
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self.close()
+
+    posted_payloads: list[dict[str, Any]] = []
+
+    def _fake_urlopen(req: Any, timeout: float = 0) -> _FakeResp:
+        del timeout
+        if req.get_method() == "POST" and req.full_url.endswith("/api/v1/cloud/approvals"):
+            payload = json.loads(req.data.decode("utf-8"))
+            posted_payloads.append(payload)
+            return _FakeResp(
+                json.dumps(
+                    {
+                        "approval_id": "apr_hold_rule_01",
+                        "status": "pending",
+                        "approval_url": "https://clearfills.com/approvals/apr_hold_rule_01",
+                    }
+                ).encode()
+            )
+        if req.get_method() == "GET" and req.full_url.endswith("/api/v1/cloud/approvals/apr_hold_rule_01"):
+            rec = {
+                "approval_id": "apr_hold_rule_01",
+                "status": "approved",
+                "venue": "alpaca",
+                "symbol": "NVDA",
+                "side": "BUY",
+                "order_type": "LIMIT",
+                "quantity": 20,
+                "limit_price": 135.0,
+                "stop_price": 130.0,
+                "webauthn_verified": True,
+            }
+            rec["webauthn_proof"] = _sign_cloud_webauthn(priv, rec, nonce="hold_rule_nonce")
+            return _FakeResp(json.dumps(rec).encode())
+        return _FakeResp(json.dumps({"ok": True}).encode())
+
+    monkeypatch.setattr(proxy_engine.urllib.request, "urlopen", _fake_urlopen)
+
+    upstream_cloud = InMemoryUpstreamMock(equity="1000000", cash="500000")
+    provider_cloud = PassivePortfolioProvider()
+    svc_cloud = FirewallService.from_data_dir(
+        tmp_path / "cloud_hold",
+        policy=policy,
+        initialize_armed=True,
+        portfolio_provider=provider_cloud,
+    )
+    eng_cloud = MCPProxyEngine(
+        service=svc_cloud,
+        adapter=AlpacaMCPAdapter(),
+        upstream=upstream_cloud,
+        portfolio_provider=provider_cloud,
+        held_store=HeldOrderStore(tmp_path / "cloud_hold" / "held_orders.json"),
+        cloud=True,
+        cloud_api_key="cf_sk_test",
+        cloud_timeout_seconds=2.0,
+        cloud_poll_interval_seconds=0.01,
+        trusted_passkey_spki_b64=[spki_b64],
+    )
+    cloud_resp = eng_cloud.handle_message(nvda_bracket_req)
+    assert cloud_resp is not None and not cloud_resp["result"].get("isError")
+    assert cloud_resp["result"]["_meta"]["clearfills"]["status"] == "CLOUD_APPROVED_AND_FORWARDED"
+    assert len(upstream_cloud.forwarded_orders) == 1
+    assert len(posted_payloads) == 1
+    assert posted_payloads[0]["hold_for_approval"] is True
+    assert posted_payloads[0]["hold_reason_codes"] == ["NVDA_LARGE_RULE_HOLD"]

@@ -6,7 +6,7 @@ import threading
 from collections import deque
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Literal, Mapping, Optional
+from typing import Any, Callable, Iterable, Literal, Mapping, Optional
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -403,6 +403,7 @@ def evaluate_proposal(
     monitor_heartbeat_error: Optional[str] = None,
     rule_context: Optional[Mapping[str, Any]] = None,
     now: Optional[datetime] = None,
+    approved_hold_codes: Optional[Iterable[str]] = None,
 ) -> RiskDecision:
     """Deterministically evaluate a trade proposal against policy, portfolio, and kill switch.
 
@@ -1085,6 +1086,10 @@ def evaluate_proposal(
                 )
 
     # 14. Zero-eval composable rule ASTs (clearfills.rule/v1)
+    approved_hold_set = {
+        str(c).strip() for c in (approved_hold_codes or ()) if isinstance(c, str) and str(c).strip()
+    }
+    hard_veto_codes_before_rules = list(reason_codes)
     if policy.composable_rules:
         try:
             rule_hits = evaluate_rule_ast(
@@ -1095,20 +1100,36 @@ def evaluate_proposal(
             )
         except Exception as exc:  # noqa: BLE001 - fail closed on rule AST evaluation error
             add_veto("COMPOSABLE_RULE_ERROR", f"Composable rule evaluation failed (fail closed): {exc}")
+            metrics["hold_for_approval"] = False
+            metrics["hard_veto_reason_codes"] = list(dict.fromkeys([*hard_veto_codes_before_rules, "COMPOSABLE_RULE_ERROR"]))
         else:
             if rule_hits:
                 metrics["composable_rule_hits"] = [h.model_dump(mode="json") for h in rule_hits]
                 hold_codes: list[str] = []
+                approved_holds: list[str] = []
+                hard_rule_veto_codes: list[str] = []
                 for hit in rule_hits:
                     label = hit.description or hit.reason_code
                     if hit.action == "HOLD_FOR_APPROVAL":
+                        if hit.reason_code in approved_hold_set:
+                            approved_holds.append(hit.reason_code)
+                            continue
                         hold_codes.append(hit.reason_code)
                         add_veto(hit.reason_code, f"[HOLD_FOR_APPROVAL][rule:{hit.rule_id}] {label}")
                     else:
+                        hard_rule_veto_codes.append(hit.reason_code)
                         add_veto(hit.reason_code, f"[rule:{hit.rule_id}] {label}")
+                if approved_holds:
+                    metrics["approved_hold_reason_codes"] = list(dict.fromkeys(approved_holds))
+                all_hard_codes = list(dict.fromkeys([*hard_veto_codes_before_rules, *hard_rule_veto_codes]))
                 if hold_codes:
-                    metrics["hold_for_approval"] = True
-                    metrics["hold_for_approval_reason_codes"] = hold_codes
+                    dedup_holds = list(dict.fromkeys(hold_codes))
+                    metrics["hold_reason_codes"] = dedup_holds
+                    metrics["hold_for_approval_reason_codes"] = dedup_holds
+                    metrics["hard_veto_reason_codes"] = all_hard_codes
+                    metrics["hold_for_approval"] = len(all_hard_codes) == 0
+                elif all_hard_codes:
+                    metrics["hard_veto_reason_codes"] = all_hard_codes
 
     approved = len(reason_codes) == 0
     return RiskDecision(
@@ -1266,6 +1287,7 @@ class RiskFirewall:
         record_approval: bool = True,
         force_server_clock: bool = False,
         rule_context: Optional[Mapping[str, Any]] = None,
+        approved_hold_codes: Optional[Iterable[str]] = None,
     ) -> RiskDecision:
         """Evaluate a proposal enforcing trusted clock, trusted portfolio provider, concentration, daily notional, and rate caps."""
         eval_now = (now or self.now()).astimezone(timezone.utc)
@@ -1313,6 +1335,7 @@ class RiskFirewall:
             monitor_heartbeat_error=hb_err,
             rule_context=rule_context,
             now=eval_now,
+            approved_hold_codes=approved_hold_codes,
         )
         decision.metrics.update(meta)
         decision.evaluated_at = eval_now

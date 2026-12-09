@@ -538,16 +538,17 @@ class MCPProxyEngine:
         proposal: TradeProposal,
         principal: Optional[dict[str, Any]],
         audit_metadata: Optional[dict[str, Any]] = None,
+        approved_hold_codes: Optional[list[str]] = None,
     ) -> RiskDecision:
         propose_fn = self.service.propose
         try:
             sig = inspect.signature(propose_fn)
-            supports_record = (
-                "record_approval" in sig.parameters
-                or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-            )
+            has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            supports_record = "record_approval" in sig.parameters or has_var_kw
+            supports_hold_codes = "approved_hold_codes" in sig.parameters or has_var_kw
         except (TypeError, ValueError):
             supports_record = False
+            supports_hold_codes = False
         kwargs: dict[str, Any] = {
             "proposal": proposal,
             "portfolio": None,
@@ -558,6 +559,8 @@ class MCPProxyEngine:
             kwargs["audit_metadata"] = audit_metadata
         if supports_record:
             kwargs["record_approval"] = False
+        if approved_hold_codes and supports_hold_codes:
+            kwargs["approved_hold_codes"] = list(approved_hold_codes)
         return propose_fn(**kwargs)
 
     def _record_dispatched_quota(
@@ -1143,6 +1146,7 @@ class MCPProxyEngine:
             "venue": proposal.venue,
             "reasoning_trace": proposal.reasoning_trace,
             "order_hash": held.order_hash,
+            **({"hold_for_approval": True, "hold_reason_codes": list(held.hold_reason_codes)} if held.hold_reason_codes else {}),
             "order_summary": {
                 "venue": proposal.venue,
                 "symbol": proposal.symbol.upper(),
@@ -1215,9 +1219,10 @@ class MCPProxyEngine:
             )
 
         approval_url = str(create_resp.get("approval_url") or f"{self.cloud_url}/approvals/{approval_id}")
+        px_display = f"${proposal.limit_price:g}" if proposal.limit_price is not None else proposal.order_type.value
         self._stderr.write(
             f"[clearfills-proxy] Touch ID approval required ({proposal.side.value} {proposal.quantity:g} "
-            f"{proposal.symbol} @ ${proposal.limit_price:g}, ${held.order_notional_usd:,.2f}): {approval_url}\n"
+            f"{proposal.symbol} @ {px_display}, ${held.order_notional_usd:,.2f}): {approval_url}\n"
         )
         self._stderr.flush()
 
@@ -1585,7 +1590,23 @@ class MCPProxyEngine:
         eval_latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         checkpoint = self.service.ledger.get_checkpoint()
 
-        if not decision.approved:
+        hold_reason_codes = [
+            str(c)
+            for c in (
+                decision.metrics.get("hold_reason_codes")
+                or decision.metrics.get("hold_for_approval_reason_codes")
+                or []
+            )
+            if c
+        ]
+        hard_veto_codes = [c for c in decision.reason_codes if c not in set(hold_reason_codes)]
+        rule_hold_only = (
+            bool(decision.metrics.get("hold_for_approval"))
+            and bool(hold_reason_codes)
+            and len(hard_veto_codes) == 0
+        )
+
+        if not decision.approved and not rule_hold_only:
             return _jsonrpc_result(
                 req_id,
                 _tool_result(
@@ -1610,93 +1631,131 @@ class MCPProxyEngine:
                 ),
             )
 
-        assert decision.attestation is not None
+        should_hold = rule_hold_only
+        notional_usd = est_proposal_usd
         if self.confirm_above_usd is not None:
             if proposal.order_type == OrderType.MARKET or proposal.limit_price is None or proposal.limit_price <= 0:
-                return _jsonrpc_result(
-                    req_id,
-                    self._veto_unhydrated_or_invalid(
-                        code="MISSING_REFERENCE_PRICE",
-                        reason=(
-                            "Order notional cannot be deterministically priced for confirm_above_usd "
-                            "(market order or missing positive limit_price); fail closed."
+                if not rule_hold_only:
+                    return _jsonrpc_result(
+                        req_id,
+                        self._veto_unhydrated_or_invalid(
+                            code="MISSING_REFERENCE_PRICE",
+                            reason=(
+                                "Order notional cannot be deterministically priced for confirm_above_usd "
+                                "(market order or missing positive limit_price); fail closed."
+                            ),
+                            tool_name=tool_name,
+                            symbol=proposal.symbol,
+                            side=proposal.side.value,
+                            quantity=proposal.quantity,
+                            latency_ms=eval_latency_ms,
+                            estimated_exposure_usd=est_proposal_usd,
                         ),
-                        tool_name=tool_name,
-                        symbol=proposal.symbol,
-                        side=proposal.side.value,
-                        quantity=proposal.quantity,
-                        latency_ms=eval_latency_ms,
-                        estimated_exposure_usd=est_proposal_usd,
-                    ),
-                )
+                    )
+            else:
+                multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
+                notional_usd = proposal.quantity * proposal.limit_price * multiplier
+                if self.confirm_above_usd == 0.0 or notional_usd >= self.confirm_above_usd:
+                    should_hold = True
+        elif proposal.limit_price is not None and proposal.limit_price > 0:
             multiplier = 100.0 if proposal.venue_type == VenueType.OPTIONS else 1.0
             notional_usd = proposal.quantity * proposal.limit_price * multiplier
-            if self.confirm_above_usd == 0.0 or notional_usd >= self.confirm_above_usd:
-                args_copy = dict(arguments)
-                held = HeldOrder(
-                    created_at=self.service.now(),
-                    tool_name=tool_name,
-                    arguments=args_copy,
-                    arguments_hash=compute_arguments_hash(tool_name, args_copy),
-                    proposal=proposal.model_dump(mode="json"),
-                    order_hash=decision.attestation.order_hash,
-                    attestation_id=decision.attestation.attestation_id,
-                    order_notional_usd=round(notional_usd, 4),
-                    confirm_above_usd=self.confirm_above_usd,
-                    principal=dict(self._principal) if self._principal else None,
+
+        if should_hold:
+            args_copy = dict(arguments)
+            order_hash = (
+                decision.attestation.order_hash
+                if decision.attestation is not None
+                else canonical_order_hash(proposal)
+            )
+            att_id = (
+                decision.attestation.attestation_id
+                if decision.attestation is not None
+                else None
+            )
+            held = HeldOrder(
+                created_at=self.service.now(),
+                tool_name=tool_name,
+                arguments=args_copy,
+                arguments_hash=compute_arguments_hash(tool_name, args_copy),
+                proposal=proposal.model_dump(mode="json"),
+                order_hash=order_hash,
+                attestation_id=att_id,
+                order_notional_usd=round(notional_usd, 4),
+                confirm_above_usd=self.confirm_above_usd,
+                hold_reason_codes=hold_reason_codes if rule_hold_only else [],
+                principal=dict(self._principal) if self._principal else None,
+            )
+            self.held_store.add(held)
+            hold_payload: dict[str, Any] = {
+                "hold_id": held.hold_id,
+                "decision_id": decision.decision_id,
+                "proposal_id": proposal.proposal_id,
+                "attestation_id": att_id,
+                "order_hash": held.order_hash,
+                "order_notional_usd": held.order_notional_usd,
+                "confirm_above_usd": self.confirm_above_usd,
+                "tool_name": tool_name,
+                "symbol": proposal.symbol,
+                "side": proposal.side.value,
+                "quantity": proposal.quantity,
+            }
+            if rule_hold_only:
+                hold_payload["hold_for_approval"] = True
+                hold_payload["hold_reason_codes"] = hold_reason_codes
+            if self._principal:
+                hold_payload["principal"] = dict(self._principal)
+            hold_entry = self.service.ledger.append(
+                event_type="ORDER_HELD_FOR_CONFIRMATION",
+                actor=self._agent_id(),
+                payload=hold_payload,
+            )
+            if self.cloud:
+                return self._handle_cloud_approval_bridge(
+                    req_id=req_id,
+                    request=request,
+                    held=held,
+                    proposal=proposal,
+                    eval_latency_ms=eval_latency_ms,
                 )
-                self.held_store.add(held)
-                hold_entry = self.service.ledger.append(
-                    event_type="ORDER_HELD_FOR_CONFIRMATION",
-                    actor=self._agent_id(),
-                    payload={
-                        "hold_id": held.hold_id,
-                        "proposal_id": proposal.proposal_id,
-                        "attestation_id": decision.attestation.attestation_id,
-                        "order_hash": held.order_hash,
-                        "order_notional_usd": held.order_notional_usd,
-                        "confirm_above_usd": self.confirm_above_usd,
-                        "tool_name": tool_name,
-                        "symbol": proposal.symbol,
-                        "side": proposal.side.value,
-                        "quantity": proposal.quantity,
-                        **({"principal": dict(self._principal)} if self._principal else {}),
-                    },
+            if rule_hold_only and (
+                self.confirm_above_usd is None
+                or (self.confirm_above_usd > 0.0 and held.order_notional_usd < self.confirm_above_usd)
+            ):
+                hold_msg = (
+                    f"Order held for approval by policy rule ({', '.join(hold_reason_codes)}). "
+                    f"Held locally as {held.hold_id}; confirm out-of-band with `clearfills proxy --confirm {held.hold_id}`."
                 )
-                if self.cloud:
-                    return self._handle_cloud_approval_bridge(
-                        req_id=req_id,
-                        request=request,
-                        held=held,
-                        proposal=proposal,
-                        eval_latency_ms=eval_latency_ms,
-                    )
-                return _jsonrpc_result(
-                    req_id,
-                    _tool_result(
-                        {
-                            "clearfills_status": "HELD_FOR_CONFIRMATION",
-                            "approved": True,
-                            "forwarded": False,
-                            "hold_id": held.hold_id,
-                            "decision_id": decision.decision_id,
-                            "proposal_id": proposal.proposal_id,
-                            "attestation_id": decision.attestation.attestation_id,
-                            "order_hash": held.order_hash,
-                            "order_notional_usd": held.order_notional_usd,
-                            "confirm_above_usd": self.confirm_above_usd,
-                            "latency_ms": eval_latency_ms,
-                            "ledger_seq": hold_entry.seq,
-                            "ledger_entry_hash": hold_entry.entry_hash,
-                            "message": (
-                                f"Order notional ${held.order_notional_usd:,.2f} exceeds confirmation threshold "
-                                f"${self.confirm_above_usd:,.2f}. Held locally as {held.hold_id}; confirm out-of-band "
-                                f"with `clearfills proxy --confirm {held.hold_id}`."
-                            ),
-                        },
-                        is_error=False,
-                    ),
+            else:
+                hold_msg = (
+                    f"Order notional ${held.order_notional_usd:,.2f} exceeds confirmation threshold "
+                    f"${self.confirm_above_usd:,.2f}. Held locally as {held.hold_id}; confirm out-of-band "
+                    f"with `clearfills proxy --confirm {held.hold_id}`."
                 )
+            tool_payload: dict[str, Any] = {
+                "clearfills_status": "HELD_FOR_CONFIRMATION",
+                "approved": bool(decision.approved),
+                "forwarded": False,
+                "hold_id": held.hold_id,
+                "decision_id": decision.decision_id,
+                "proposal_id": proposal.proposal_id,
+                "attestation_id": att_id,
+                "order_hash": held.order_hash,
+                "order_notional_usd": held.order_notional_usd,
+                "confirm_above_usd": self.confirm_above_usd,
+                "latency_ms": eval_latency_ms,
+                "ledger_seq": hold_entry.seq,
+                "ledger_entry_hash": hold_entry.entry_hash,
+                "message": hold_msg,
+            }
+            if rule_hold_only:
+                tool_payload["hold_for_approval"] = True
+                tool_payload["hold_reason_codes"] = hold_reason_codes
+                tool_payload["reason_codes"] = hold_reason_codes
+                tool_payload["reasons"] = list(decision.reasons)
+            return _jsonrpc_result(req_id, _tool_result(tool_payload, is_error=False))
+
+        assert decision.attestation is not None
 
         # Single-use Ed25519 attestation consumption before forwarding
         dispatch = self.service.dispatch_check(
@@ -1808,6 +1867,7 @@ class MCPProxyEngine:
             decision = self._evaluate_propose_no_record(
                 proposal=proposal,
                 principal=held.principal,
+                approved_hold_codes=held.hold_reason_codes or None,
             )
             if not decision.approved or decision.attestation is None:
                 self.held_store.release_claim(hold_id)
@@ -2229,7 +2289,7 @@ def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
     observed_decision_ids = {
         (entry.payload or {}).get("decision_id")
         for entry in entries
-        if entry.event_type in {"OBSERVE_WOULD_VETO", "OBSERVE_WOULD_ALLOW"}
+        if entry.event_type in {"OBSERVE_WOULD_VETO", "OBSERVE_WOULD_ALLOW", "ORDER_HELD_FOR_CONFIRMATION"}
         and (entry.payload or {}).get("decision_id")
     }
 

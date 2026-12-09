@@ -219,3 +219,214 @@ def test_run_watchdog_demo() -> None:
     assert res["demo_ok"] is True
     assert res["audit_chain_valid"] is True
     assert res["reconciliation"]["kill_switch_tripped"] is True
+
+
+def test_watchdog_zero_remaining_qty_and_api_cancelled_trigger_orphan_alert(tmp_path: Path) -> None:
+    wd = OrphanStopWatchdog(
+        ledger=AuditLedger(tmp_path / "audit.jsonl"),
+        halt_on_orphan=False,
+    )
+
+    # 1. remaining_qty=0.0 on a stop with quantity=100.0 must NOT fall back to quantity=100.0
+    res_zero_rem = wd.reconcile(
+        positions=[Position(symbol="NVDA", venue="ibkr", quantity=100.0, avg_entry_price=130.0, current_price=135.0)],
+        open_orders=[
+            {
+                "order_id": 10,
+                "symbol": "NVDA",
+                "action": "SELL",
+                "order_type": "STP",
+                "quantity": 100.0,
+                "remaining_qty": 0.0,
+                "status": "Submitted",
+            }
+        ],
+    )
+    assert res_zero_rem.ok is False
+    assert len(res_zero_rem.alerts) == 1
+    assert res_zero_rem.alerts[0].symbol == "NVDA"
+    assert res_zero_rem.alerts[0].covered_stop_qty == 0.0
+    assert res_zero_rem.alerts[0].uncovered_qty == 100.0
+    assert res_zero_rem.alerts[0].reason_code == "ORPHAN_UNPROTECTED_POSITION"
+
+    # Also test `remaining: 0.0` alias
+    res_zero_rem_alias = wd.reconcile(
+        positions=[Position(symbol="AAPL", venue="ibkr", quantity=50.0, avg_entry_price=200.0, current_price=210.0)],
+        open_orders=[
+            {
+                "order_id": 11,
+                "symbol": "AAPL",
+                "action": "SELL",
+                "order_type": "STP",
+                "quantity": 50.0,
+                "remaining": 0.0,
+                "status": "PreSubmitted",
+            }
+        ],
+        log_audit=False,
+    )
+    assert res_zero_rem_alias.ok is False
+    assert res_zero_rem_alias.alerts[0].uncovered_qty == 50.0
+
+    # 2. ApiCancelled / api_cancelled treated as terminal/inactive -> ORPHAN_UNPROTECTED_POSITION
+    res_api_cancel = wd.reconcile(
+        positions=[Position(symbol="MSFT", venue="ibkr", quantity=40.0, avg_entry_price=400.0, current_price=410.0)],
+        open_orders=[
+            {"order_id": 12, "symbol": "MSFT", "action": "SELL", "order_type": "STP", "quantity": 40.0, "status": "ApiCancelled"},
+            {"order_id": 13, "symbol": "MSFT", "action": "SELL", "order_type": "STP", "quantity": 40.0, "status": "api_cancelled"},
+        ],
+        log_audit=False,
+    )
+    assert res_api_cancel.ok is False
+    assert res_api_cancel.alerts[0].symbol == "MSFT"
+    assert res_api_cancel.alerts[0].covered_stop_qty == 0.0
+    assert res_api_cancel.alerts[0].uncovered_qty == 40.0
+
+
+def test_worker_deduplicates_consecutive_identical_orphan_audit_entries(tmp_path: Path) -> None:
+    open_orders_box: list[list[Any]] = [[]]
+
+    class _DynamicIB:
+        def isConnected(self) -> bool:
+            return True
+
+        def connect(self, host: str, port: int, clientId: int = 1, readonly: bool = False) -> None:
+            return None
+
+        def disconnect(self) -> None:
+            return None
+
+        def managedAccounts(self) -> list[str]:
+            return ["DU0000001"]
+
+        def accountSummary(self, account: str = "") -> list[Any]:
+            return [
+                SimpleNamespace(tag="NetLiquidation", currency="USD", value="100000.00"),
+                SimpleNamespace(tag="SettledCash", currency="USD", value="80000.00"),
+                SimpleNamespace(tag="DailyPnL", currency="USD", value="0.00"),
+            ]
+
+        def portfolio(self, account: str = "") -> list[Any]:
+            return [
+                SimpleNamespace(
+                    contract=SimpleNamespace(symbol="NVDA", currency="USD"),
+                    position=50.0,
+                    averageCost=130.0,
+                    marketPrice=135.0,
+                    marketValue=6750.0,
+                    unrealizedPNL=250.0,
+                )
+            ]
+
+        def openTrades(self) -> list[Any]:
+            return list(open_orders_box[0])
+
+        def qualifyContracts(self, *contracts: Any) -> list[Any]:
+            return list(contracts)
+
+        def placeOrder(self, contract: Any, order: Any) -> Any:
+            raise AssertionError("Should not place orders")
+
+    cfg = DeskConfig(
+        desk_id="dedup-desk",
+        desk_name="Dedup Watchdog Desk",
+        execution_mode="paper",
+        ibkr=IBKRConnectionConfig(host="127.0.0.1", port=4002, account_id="DU0000001"),
+        risk=RiskPolicy(sleeves=default_allocation_sleeves()),
+    )
+    rt = DeskRuntime(cfg, state_dir=tmp_path / "state")
+    adapter = IBKRExecutionAdapter(rt, ib_client=_DynamicIB())
+
+    def fake_transport(method: str, path: str, body: Any) -> Any:
+        if path == "/api/v1/cloud/worker/heartbeat":
+            return {"ok": True}
+        if path.startswith("/api/v1/cloud/approvals"):
+            return []
+        raise AssertionError(f"Unexpected call {method} {path}")
+
+    worker = ApprovalWorker(
+        adapter=adapter,
+        api_key="cf_test",
+        cloud_transport=fake_transport,
+        check_orphan_stops=True,
+        halt_on_orphan_stop=False,
+    )
+
+    # Three consecutive identical polls with NVDA uncovered=50 -> only ONE ORPHAN_STOP_DETECTED audit entry
+    worker.poll_once()
+    worker.poll_once()
+    worker.poll_once()
+    orphan_entries = [e for e in rt.firewall.ledger.read_entries() if e.event_type == "ORPHAN_STOP_DETECTED"]
+    assert len(orphan_entries) == 1
+
+    # Partial stop changes uncovered_qty from 50 -> 30 -> logs a second audit entry (and subsequent poll deduplicates)
+    open_orders_box[0] = [
+        SimpleNamespace(
+            contract=SimpleNamespace(symbol="NVDA"),
+            order=SimpleNamespace(orderId=99, action="SELL", orderType="STP", totalQuantity=20.0),
+            orderStatus=SimpleNamespace(status="Submitted", filled=0.0, remaining=20.0),
+        )
+    ]
+    worker.poll_once()
+    worker.poll_once()
+    orphan_entries = [e for e in rt.firewall.ledger.read_entries() if e.event_type == "ORPHAN_STOP_DETECTED"]
+    assert len(orphan_entries) == 2
+
+    # Position becomes fully protected -> next time orphan re-appears, logs a third entry
+    open_orders_box[0] = [
+        SimpleNamespace(
+            contract=SimpleNamespace(symbol="NVDA"),
+            order=SimpleNamespace(orderId=100, action="SELL", orderType="STP", totalQuantity=50.0),
+            orderStatus=SimpleNamespace(status="Submitted", filled=0.0, remaining=50.0),
+        )
+    ]
+    worker.poll_once()
+    open_orders_box[0] = []
+    worker.poll_once()
+    orphan_entries = [e for e in rt.firewall.ledger.read_entries() if e.event_type == "ORPHAN_STOP_DETECTED"]
+    assert len(orphan_entries) == 3
+    assert rt.firewall.verify_audit().valid is True
+
+
+def test_cli_watch_exposes_watchdog_and_halt_on_orphan_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import importlib.util
+    import clearfills_desk.cli as desk_cli
+    from clearfills.cli import main as top_cli_main
+
+    cfg_path = tmp_path / "desk.yaml"
+    cfg_path.write_text("desk_id: wd-cli\ndesk_name: Watchdog CLI\nexecution_mode: paper\n", encoding="utf-8")
+    captured: dict[str, Any] = {}
+
+    class _FakeWorker:
+        def __init__(self, **kwargs: Any) -> None:
+            captured.update(kwargs)
+
+        def poll_once(self) -> list[dict[str, Any]]:
+            return [{"polled": True}]
+
+    monkeypatch.setenv("CLEARFILLS_API_KEY", "cf_test_watch")
+    monkeypatch.setattr(desk_cli, "IBKRExecutionAdapter", lambda rt: SimpleNamespace(runtime=rt))
+    monkeypatch.setattr(desk_cli, "ApprovalWorker", _FakeWorker)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: object() if name == "ib_async" else None)
+
+    rc = top_cli_main(
+        [
+            "watch",
+            "--config",
+            str(cfg_path),
+            "--state-dir",
+            str(tmp_path / "state"),
+            "--once",
+            "--dry-run",
+            "--watchdog",
+            "--halt-on-orphan",
+        ]
+    )
+    assert rc == 0
+    capsys.readouterr()
+    assert captured["check_orphan_stops"] is True
+    assert captured["halt_on_orphan_stop"] is True

@@ -373,3 +373,65 @@ def test_mcp_agent_native_schema_prover_and_adapter_tools(tmp_path: Path) -> Non
     adp_proof = json.loads(r_adp["result"]["content"][0]["text"])
     assert adp_proof["valid"] is True
     assert adp_proof["adversarial_checks_passed"] == adp_proof["adversarial_checks_total"] >= 5
+
+    # 4. Hosted /mcp parameter aliases parity (`schema_name`, `baseline`, `adapter_yaml`)
+    r_alias_schema = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 103,
+            "method": "tools/call",
+            "params": {"name": "get_clearfills_schemas", "arguments": {"schema_name": "rule"}},
+        },
+        service,
+    )
+    assert r_alias_schema is not None and not r_alias_schema["result"]["isError"]
+    assert list(json.loads(r_alias_schema["result"]["content"][0]["text"]).keys()) == ["rule"]
+
+    r_alias_prove = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 104,
+            "method": "tools/call",
+            "params": {
+                "name": "validate_and_prove_policy",
+                "arguments": {
+                    "policy": {"max_order_notional_usd": 30_000.0},
+                    "baseline": {"max_order_notional_usd": 15_000.0},
+                },
+            },
+        },
+        service,
+    )
+    assert r_alias_prove is not None and not r_alias_prove["result"]["isError"]
+    alias_proof = json.loads(r_alias_prove["result"]["content"][0]["text"])
+    assert alias_proof["valid"] is False
+    assert alias_proof["tighten_only"] is False
+    assert any("max_order_notional_usd" in f for f in alias_proof["loosened_fields"])
+
+    kalshi_yaml = (
+        "venue: kalshi\n"
+        "tools:\n"
+        "  create_order:\n"
+        "    symbol: ticker\n"
+        "    side: action\n"
+        "    qty: count\n"
+        "    limit_price: yes_price\n"
+        "    order_type: type\n"
+        "read_tools:\n"
+        "  account: get_balance\n"
+        "  positions: get_positions\n"
+    )
+    r_alias_adp = handle_jsonrpc_request(
+        {
+            "jsonrpc": "2.0",
+            "id": 105,
+            "method": "tools/call",
+            "params": {"name": "validate_adapter_spec", "arguments": {"adapter_yaml": kalshi_yaml}},
+        },
+        service,
+    )
+    assert r_alias_adp is not None and not r_alias_adp["result"]["isError"]
+    kalshi_proof = json.loads(r_alias_adp["result"]["content"][0]["text"])
+    assert kalshi_proof["valid"] is True
+    assert kalshi_proof["venue"] == "kalshi"
+    assert kalshi_proof["adversarial_checks_passed"] == kalshi_proof["adversarial_checks_total"] == 5

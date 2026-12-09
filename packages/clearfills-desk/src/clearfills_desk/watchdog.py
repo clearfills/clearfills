@@ -60,6 +60,10 @@ _TERMINAL_OR_INACTIVE_STATUSES: frozenset[str] = frozenset(
         "filled",
         "canceled",
         "cancelled",
+        "apicanceled",
+        "apicancelled",
+        "api_canceled",
+        "api_cancelled",
         "expired",
         "rejected",
         "done_for_day",
@@ -210,7 +214,11 @@ def _extract_working_stop_coverage(raw: Any) -> Optional[tuple[str, str, float]]
     if action not in {"BUY", "SELL"}:
         return None
 
-    rem_explicit = _opt_finite_float(raw.get("remaining_qty") or raw.get("remaining"))
+    rem_explicit = None
+    for rem_key in ("remaining_qty", "remaining"):
+        rem_explicit = _opt_finite_float(raw.get(rem_key))
+        if rem_explicit is not None:
+            break
     if rem_explicit is not None:
         remaining = max(0.0, rem_explicit)
     else:
@@ -221,8 +229,12 @@ def _extract_working_stop_coverage(raw: Any) -> Optional[tuple[str, str, float]]
                 break
         if total_qty is None or total_qty <= 0.0:
             return None
-        filled_qty = _opt_finite_float(raw.get("filled_qty") or raw.get("filled")) or 0.0
-        remaining = max(0.0, total_qty - max(0.0, filled_qty))
+        filled_qty = None
+        for fill_key in ("filled_qty", "filled"):
+            filled_qty = _opt_finite_float(raw.get(fill_key))
+            if filled_qty is not None:
+                break
+        remaining = max(0.0, total_qty - max(0.0, filled_qty if filled_qty is not None else 0.0))
 
     if remaining <= 0.0:
         return None
@@ -264,10 +276,30 @@ class OrphanStopWatchdog:
         self.actor = actor.strip() or "orphan-stop-watchdog"
         self.default_stop_pct = float(default_stop_pct)
 
+    def record_alerts(self, result: WatchdogReconcileResult) -> bool:
+        """Append an `ORPHAN_STOP_DETECTED` audit entry to `self.ledger` when alerts exist."""
+        if not result.alerts or self.ledger is None:
+            return False
+        self.ledger.append(
+            event_type="ORPHAN_STOP_DETECTED",
+            actor=self.actor,
+            payload={
+                "orphan_count": len(result.alerts),
+                "symbols": [a.symbol for a in result.alerts],
+                "alerts": [a.model_dump(mode="json") for a in result.alerts],
+                "protective_orders": result.protective_orders,
+                "halt_on_orphan": self.halt_on_orphan,
+                "kill_switch_tripped": result.kill_switch_tripped,
+            },
+        )
+        return True
+
     def reconcile(
         self,
         positions: Sequence[Any],
         open_orders: Sequence[Any],
+        *,
+        log_audit: bool = True,
     ) -> WatchdogReconcileResult:
         """Deterministically reconcile open positions vs working protective stop orders."""
         agg_positions: dict[str, dict[str, Any]] = {}
@@ -335,40 +367,26 @@ class OrphanStopWatchdog:
                 protected_count += 1
 
         ks_tripped = False
-        audit_logged = False
-        if alerts:
-            if self.halt_on_orphan and self.kill_switch is not None:
-                self.kill_switch.trip(
-                    reason=f"ORPHAN_STOP_DETECTED: {', '.join(a.symbol for a in alerts)}",
-                    actor=self.actor,
-                )
-                ks_tripped = True
+        if alerts and self.halt_on_orphan and self.kill_switch is not None:
+            self.kill_switch.trip(
+                reason=f"ORPHAN_STOP_DETECTED: {', '.join(a.symbol for a in alerts)}",
+                actor=self.actor,
+            )
+            ks_tripped = True
 
-            if self.ledger is not None:
-                self.ledger.append(
-                    event_type="ORPHAN_STOP_DETECTED",
-                    actor=self.actor,
-                    payload={
-                        "orphan_count": len(alerts),
-                        "symbols": [a.symbol for a in alerts],
-                        "alerts": [a.model_dump(mode="json") for a in alerts],
-                        "protective_orders": protective_orders,
-                        "halt_on_orphan": self.halt_on_orphan,
-                        "kill_switch_tripped": ks_tripped,
-                    },
-                )
-                audit_logged = True
-
-        return WatchdogReconcileResult(
+        result = WatchdogReconcileResult(
             ok=len(alerts) == 0,
             checked_positions=checked,
             exempt_positions=exempt_count,
             protected_positions=protected_count,
             alerts=alerts,
             kill_switch_tripped=ks_tripped,
-            audit_logged=audit_logged,
+            audit_logged=False,
             protective_orders=protective_orders,
         )
+        if log_audit and alerts and self.record_alerts(result):
+            result = result.model_copy(update={"audit_logged": True})
+        return result
 
     check = reconcile
 

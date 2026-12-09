@@ -15,6 +15,7 @@ Security hardening guarantees:
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import socket
@@ -293,6 +294,7 @@ class ApprovalWorker:
         self._check_orphan_stops: bool = bool(check_orphan_stops or orphan_watchdog is not None)
         self._halt_on_orphan_stop: bool = bool(halt_on_orphan_stop)
         self.last_watchdog_result: Optional[WatchdogReconcileResult] = None
+        self._last_logged_orphan_keys: set[tuple[str, float]] = set()
 
     def _cloud_request(
         self,
@@ -475,10 +477,23 @@ class ApprovalWorker:
                 halt_on_orphan=self._halt_on_orphan_stop,
                 actor=self.worker_id,
             )
-        result = watchdog.reconcile(
-            data.get("positions") or [],
-            data.get("open_orders") or [],
-        )
+        positions = data.get("positions") or []
+        open_orders = data.get("open_orders") or []
+        try:
+            supports_log_audit = "log_audit" in inspect.signature(watchdog.reconcile).parameters
+        except (TypeError, ValueError):
+            supports_log_audit = False
+
+        if supports_log_audit:
+            result = watchdog.reconcile(positions, open_orders, log_audit=False)
+            current_keys = {(a.symbol, float(a.uncovered_qty)) for a in result.alerts}
+            new_keys = current_keys - self._last_logged_orphan_keys
+            if new_keys and hasattr(watchdog, "record_alerts"):
+                if watchdog.record_alerts(result):
+                    result = result.model_copy(update={"audit_logged": True})
+            self._last_logged_orphan_keys = current_keys
+        else:
+            result = watchdog.reconcile(positions, open_orders)
         self.last_watchdog_result = result
         return result
 

@@ -109,6 +109,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "enum": ["all", "policy", "adapter", "rule"],
                     "default": "all",
                 },
+                "schema_name": {
+                    "type": "string",
+                    "enum": ["all", "policy", "adapter", "rule"],
+                    "description": "Alias for 'target'.",
+                },
             },
             "additionalProperties": False,
         },
@@ -130,6 +135,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "baseline_policy": {
                     "description": "Optional baseline RiskPolicy YAML string or JSON object for tighten-only diff.",
                 },
+                "baseline": {
+                    "description": "Optional alias for 'baseline_policy'.",
+                },
             },
             "required": ["policy"],
             "additionalProperties": True,
@@ -140,7 +148,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Strictly validate a BrokerAdapterSpec YAML or JSON object and execute deterministic "
             "dry-run adversarial checks (market order smuggling, dual qty+notional smuggling, "
-            "unknown tool default-deny, missing stop-loss)."
+            "unknown tool default-deny, missing stop-loss / bounded prediction-market collateral)."
         ),
         "inputSchema": {
             "type": "object",
@@ -148,13 +156,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "adapter": {
                     "description": "BrokerAdapterSpec YAML string or JSON object.",
                 },
+                "adapter_yaml": {
+                    "description": "Alias for 'adapter'.",
+                },
                 "sample_tool_calls": {
                     "type": "array",
                     "items": {"type": "object"},
                     "description": "Optional sample upstream MCP tool calls to dry-run.",
                 },
             },
-            "required": ["adapter"],
             "additionalProperties": True,
         },
     },
@@ -510,7 +520,10 @@ def _handle_schema_tool_call(
         )
 
     if tool_name == "get_clearfills_schemas":
-        target = str(arguments.get("target") or "all")
+        raw_target = arguments.get("target")
+        if raw_target is None or (isinstance(raw_target, str) and not raw_target.strip()):
+            raw_target = arguments.get("schema_name")
+        target = str(raw_target or "all")
         try:
             return _tool_result(get_clearfills_schemas(target=target))
         except ValueError as exc:
@@ -519,18 +532,30 @@ def _handle_schema_tool_call(
     if tool_name == "validate_and_prove_policy":
         raw_policy = (
             arguments["policy"]
-            if "policy" in arguments
-            else arguments.get("policy_yaml_or_dict")
+            if arguments.get("policy") is not None
+            else (
+                arguments.get("policy_yaml_or_dict")
+                if arguments.get("policy_yaml_or_dict") is not None
+                else arguments.get("policy_yaml")
+            )
         )
         if raw_policy is None:
             return _tool_result({"error": "VALIDATION_ERROR", "detail": "Missing required argument 'policy'."}, is_error=True)
-        baseline = arguments.get("baseline_policy")
+        baseline = (
+            arguments["baseline_policy"]
+            if arguments.get("baseline_policy") is not None
+            else arguments.get("baseline")
+        )
         return _tool_result(validate_and_prove_policy(raw_policy, baseline_policy=baseline))
 
     raw_adapter = (
         arguments["adapter"]
-        if "adapter" in arguments
-        else arguments.get("adapter_yaml_or_dict")
+        if arguments.get("adapter") is not None
+        else (
+            arguments.get("adapter_yaml")
+            if arguments.get("adapter_yaml") is not None
+            else arguments.get("adapter_yaml_or_dict")
+        )
     )
     if raw_adapter is None:
         return _tool_result({"error": "VALIDATION_ERROR", "detail": "Missing required argument 'adapter'."}, is_error=True)

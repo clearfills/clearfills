@@ -281,3 +281,85 @@ def test_rule_ast_wired_into_policy_evaluate_proposal_and_bounds(tmp_path: Path)
     tight_dump = policy.model_dump(mode="json")
     assert loosened_fields(base_dump, tight_dump) == []
     assert any("composable_rules" in p for p in loosened_fields(tight_dump, base_dump))
+
+
+def test_rule_ast_operator_aliases_canadian_suffixes_and_hold_vs_hard_veto(tmp_path: Path) -> None:
+    # 1. All 6 operator aliases normalize to canonical names
+    expected_aliases = {
+        "==": "eq",
+        "!=": "ne",
+        ">": "gt",
+        ">=": "gte",
+        "<": "lt",
+        "<=": "lte",
+    }
+    for alias, canonical in expected_aliases.items():
+        val = 100.0 if canonical in ("gt", "gte", "lt", "lte") else "NVDA"
+        node = PredicateNode.model_validate({"field": "order.notional_usd" if isinstance(val, float) else "order.symbol", "op": alias, "value": val})
+        assert node.op == canonical
+
+    # 2. All 5 Canadian suffixes detect as instrument.currency == "CAD"
+    cad_rule = ClearFillsRule.model_validate(
+        {
+            "schema": "clearfills.rule/v1",
+            "id": "ca-suffix-cad",
+            "description": "Detect Canadian-listed symbols as CAD",
+            "when": {"field": "instrument.currency", "op": "==", "value": "CAD"},
+            "action": "HOLD_FOR_APPROVAL",
+            "reason_code": "CAD_LISTING_HOLD",
+        }
+    )
+    pf = _base_portfolio()
+    for sym in ("VEQT.TO", "XEQT.v", "ACME.CN", "SHOP.NE", "RY.TSX"):
+        hits = evaluate_rule_ast([cad_rule], _base_proposal(symbol=sym), pf)
+        assert [h.reason_code for h in hits] == ["CAD_LISTING_HOLD"]
+
+    # USD / non-Canadian ticker defaults to USD
+    assert evaluate_rule_ast([cad_rule], _base_proposal(symbol="AAPL"), pf) == []
+
+    # 3. Policy evaluation distinguishes pure HOLD_FOR_APPROVAL from hard vetoes
+    hold_only_policy = RiskPolicy(composable_rules=[cad_rule])
+    ks = KillSwitch(tmp_path / "ks_hold.json")
+    ks.initialize_armed(actor="test", reason="init")
+
+    # Valid bracket order hitting ONLY HOLD_FOR_APPROVAL -> hold_for_approval=True, hard_veto_reason_codes=[]
+    d_hold = evaluate_proposal(_base_proposal(symbol="VEQT.TO", quantity=10.0, limit_price=100.0, stop_price=95.0), pf, hold_only_policy, ks)
+    assert d_hold.approved is False
+    assert d_hold.reason_codes == ["CAD_LISTING_HOLD"]
+    assert d_hold.metrics["hold_for_approval"] is True
+    assert d_hold.metrics["hold_reason_codes"] == ["CAD_LISTING_HOLD"]
+    assert d_hold.metrics["hard_veto_reason_codes"] == []
+
+    # Valid bracket order with stop_price missing (hard policy veto) + HOLD_FOR_APPROVAL -> hard veto wins
+    d_combo_hard = evaluate_proposal(_base_proposal(symbol="VEQT.TO", quantity=10.0, limit_price=100.0, stop_price=None), pf, hold_only_policy, ks)
+    assert d_combo_hard.approved is False
+    assert d_combo_hard.metrics["hold_for_approval"] is False
+    assert "MISSING_STOP_LOSS" in d_combo_hard.metrics["hard_veto_reason_codes"]
+    assert d_combo_hard.metrics["hold_reason_codes"] == ["CAD_LISTING_HOLD"]
+
+    # Hard VETO composable rule combined with HOLD_FOR_APPROVAL -> hard veto wins
+    hard_veto_rule = ClearFillsRule.model_validate(
+        {
+            "id": "ca-hard-veto",
+            "when": {"field": "order.notional_usd", "op": ">=", "value": 500.0},
+            "action": "VETO",
+            "reason_code": "CA_HARD_VETO",
+        }
+    )
+    combo_policy = RiskPolicy(composable_rules=[cad_rule, hard_veto_rule])
+    d_rule_combo = evaluate_proposal(_base_proposal(symbol="VEQT.TO", quantity=10.0, limit_price=100.0, stop_price=95.0), pf, combo_policy, ks)
+    assert d_rule_combo.approved is False
+    assert d_rule_combo.metrics["hold_for_approval"] is False
+    assert d_rule_combo.metrics["hard_veto_reason_codes"] == ["CA_HARD_VETO"]
+    assert d_rule_combo.metrics["hold_reason_codes"] == ["CAD_LISTING_HOLD"]
+
+    # Approving held code bypasses HOLD_FOR_APPROVAL while still checking all hard rules
+    d_approved = evaluate_proposal(
+        _base_proposal(symbol="VEQT.TO", quantity=10.0, limit_price=100.0, stop_price=95.0),
+        pf,
+        hold_only_policy,
+        ks,
+        approved_hold_codes=["CAD_LISTING_HOLD"],
+    )
+    assert d_approved.approved is True
+    assert d_approved.metrics.get("approved_hold_reason_codes") == ["CAD_LISTING_HOLD"]

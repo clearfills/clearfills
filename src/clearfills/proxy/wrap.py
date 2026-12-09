@@ -189,6 +189,8 @@ def parse_wrapped_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     upstream_cmd: Optional[str] = None
     observe = False
     policy: Optional[str] = None
+    adapter: Optional[str] = None
+    adapter_config: Optional[str] = None
 
     i = 0
     while i < len(proxy_args):
@@ -205,6 +207,16 @@ def parse_wrapped_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
             i += 1
         elif arg.startswith("--policy="):
             policy = arg.split("=", 1)[1]
+        elif arg == "--adapter" and i + 1 < len(proxy_args):
+            adapter = proxy_args[i + 1]
+            i += 1
+        elif arg.startswith("--adapter="):
+            adapter = arg.split("=", 1)[1]
+        elif arg == "--adapter-config" and i + 1 < len(proxy_args):
+            adapter_config = proxy_args[i + 1]
+            i += 1
+        elif arg.startswith("--adapter-config="):
+            adapter_config = arg.split("=", 1)[1]
         i += 1
 
     orig_tokens = shlex.split(upstream_cmd) if upstream_cmd and upstream_cmd.strip() else []
@@ -214,8 +226,32 @@ def parse_wrapped_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         "orig_args": orig_tokens[1:] if len(orig_tokens) > 1 else [],
         "observe": observe,
         "policy": policy,
+        "adapter": adapter,
+        "adapter_config": adapter_config,
         "proxy_args": proxy_args,
     }
+
+
+def is_alpaca_mcp_server(server_name: str, entry: Mapping[str, Any]) -> bool:
+    """Return True if `server_name` or its stdio command/args look like an Alpaca MCP server."""
+    tokens = _entry_tokens(entry)
+    if not tokens or _is_clearfills_own_server(server_name, tokens):
+        return False
+    wrapped = parse_wrapped_entry(entry)
+    haystack_parts = [server_name, *tokens]
+    if wrapped and wrapped.get("upstream"):
+        haystack_parts.append(str(wrapped["upstream"]))
+    haystack = " ".join(haystack_parts).lower()
+    return "alpaca" in haystack
+
+
+def _non_alpaca_skip_reason(server_name: str, upstream_cmd: str) -> str:
+    return (
+        f"Non-Alpaca MCP server '{server_name}' requires a declarative adapter YAML "
+        f"(default AlpacaMCPAdapter would block all tools with BLOCKED_UNKNOWN_TOOL). "
+        f'Run: uvx clearfills proxy --inspect "{upstream_cmd}" > adapter.yaml && '
+        f"uvx clearfills wrap --server {shlex.quote(server_name)} --adapter-config adapter.yaml"
+    )
 
 
 def is_trading_mcp_server(server_name: str, entry: Mapping[str, Any]) -> bool:
@@ -240,12 +276,15 @@ def _build_wrapped_args(
     upstream_cmd: str,
     observe: bool,
     policy_path: Optional[str] = None,
+    adapter_config_path: Optional[str] = None,
 ) -> list[str]:
     args = ["clearfills", "proxy"]
     if observe:
         args.append("--observe")
     if policy_path:
         args.extend(["--policy", policy_path])
+    if adapter_config_path:
+        args.extend(["--adapter", "config", "--adapter-config", adapter_config_path])
     args.extend(["--upstream", upstream_cmd])
     return args
 
@@ -592,10 +631,13 @@ def _wrap_single_entry(
     entry: dict[str, Any],
     observe: bool,
     policy_arg: Optional[str],
+    adapter_config_arg: Optional[str] = None,
+    explicit_server: bool = False,
 ) -> tuple[WrapServerAction, Optional[tuple[str, Optional[list[str]]]]]:
     """Mutate `entry` in place if wrapping is needed; return action + optional (cmd, args) tuple."""
     wrapped_info = parse_wrapped_entry(entry)
     mode_label = "observe" if observe else "enforce"
+    is_alpaca = is_alpaca_mcp_server(server_name, entry)
 
     if wrapped_info is not None:
         upstream_cmd = wrapped_info.get("upstream")
@@ -619,13 +661,31 @@ def _wrap_single_entry(
         # and avoid unnecessary rewrites when mode/policy match.
         currently_observe = bool(wrapped_info.get("observe"))
         current_policy = wrapped_info.get("policy")
+        current_adapter_config = wrapped_info.get("adapter_config")
         target_observe = observe if currently_observe else False
         target_policy = policy_arg if policy_arg is not None else current_policy
+        per_server_adapter_cfg = adapter_config_arg if (explicit_server or not is_alpaca) else None
+        target_adapter_config = (
+            per_server_adapter_cfg if per_server_adapter_cfg is not None else current_adapter_config
+        )
+
+        if not is_alpaca and not target_adapter_config:
+            return (
+                WrapServerAction(
+                    config_path=str(config_path),
+                    server_name=server_name,
+                    action="skipped",
+                    original_command=str(upstream_cmd),
+                    reason=_non_alpaca_skip_reason(server_name, str(upstream_cmd)),
+                ),
+                None,
+            )
 
         new_args = _build_wrapped_args(
             upstream_cmd=str(upstream_cmd),
             observe=target_observe,
             policy_path=target_policy,
+            adapter_config_path=target_adapter_config,
         )
         cur_cmd = str(entry.get("command") or "")
         cur_args = list(entry.get("args") or []) if isinstance(entry.get("args"), list) else []
@@ -671,10 +731,24 @@ def _wrap_single_entry(
         )
 
     upstream_cmd = shlex.join(tokens)
+    per_server_adapter_cfg = adapter_config_arg if (explicit_server or not is_alpaca) else None
+    if not is_alpaca and not per_server_adapter_cfg:
+        return (
+            WrapServerAction(
+                config_path=str(config_path),
+                server_name=server_name,
+                action="skipped",
+                original_command=upstream_cmd,
+                reason=_non_alpaca_skip_reason(server_name, upstream_cmd),
+            ),
+            None,
+        )
+
     new_args = _build_wrapped_args(
         upstream_cmd=upstream_cmd,
         observe=observe,
         policy_path=policy_arg,
+        adapter_config_path=per_server_adapter_cfg,
     )
     entry["command"] = "uvx"
     entry["args"] = new_args
@@ -745,6 +819,7 @@ def wrap_mcp_configs(
     server_name: Optional[str] = None,
     enforce: bool = False,
     policy_path: Optional[str | Path] = None,
+    adapter_config: Optional[str | Path] = None,
     dry_run: bool = False,
     home: Optional[Path] = None,
 ) -> WrapReport:
@@ -753,6 +828,16 @@ def wrap_mcp_configs(
     resolved_policy_arg: Optional[str] = None
     if policy_path is not None:
         resolved_policy_arg = os.path.abspath(str(Path(policy_path).expanduser()))
+
+    resolved_adapter_arg: Optional[str] = None
+    if adapter_config is not None:
+        from .config_adapter import ConfigMCPAdapter
+
+        adapter_path = Path(adapter_config).expanduser()
+        if not adapter_path.is_file():
+            raise FileNotFoundError(f"Adapter config file not found: {adapter_path}")
+        resolved_adapter_arg = os.path.abspath(str(adapter_path))
+        ConfigMCPAdapter.from_yaml(resolved_adapter_arg)
 
     configs = discover_mcp_configs(config_path=config_path, home=home)
     report = WrapReport(operation="wrap", dry_run=dry_run)
@@ -812,6 +897,8 @@ def wrap_mcp_configs(
                     entry=raw_entry,
                     observe=observe,
                     policy_arg=resolved_policy_arg,
+                    adapter_config_arg=resolved_adapter_arg,
+                    explicit_server=target_server_norm is not None,
                 )
                 file_actions.append(action)
                 if action.action in {"wrapped", "updated"}:
@@ -999,6 +1086,7 @@ __all__ = [
     "default_mcp_config_candidates",
     "discover_mcp_configs",
     "format_wrap_report",
+    "is_alpaca_mcp_server",
     "is_trading_mcp_server",
     "parse_wrapped_entry",
     "unwrap_mcp_configs",

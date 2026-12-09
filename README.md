@@ -255,7 +255,7 @@ python examples/ai_hedge_fund_safe_execution.py
 | **Multi-Entity Portfolio Console** | Local YAML / CLI | Hosted Personal, Corporate, Trust, TFSA/RRSP console |
 | **IB Gateway hosting** | [`deploy/gateway/`](deploy/gateway/): self-hosted Docker recipe (paper, read-only API, loopback only) + read-only handshake check | Managed always-on gateway (hosted feature) |
 | **Additional Broker Adapters** | IBKR Gateway (local) | Hosted Alpaca execution and SnapTrade read-only aggregation |
-| **Out-of-Band Approval Alerts** | Local logs | Hosted Web Push and webhook alerts today; email, Telegram and SMS echoes with a short order hash are built but not yet enabled on the hosted service |
+| **Out-of-Band Approval Alerts** | Local logs | Hosted Email alerts (`alerts@clearfills.com` via Resend), Web Push, and Slack/Discord Webhooks live today (Telegram & SMS optional) |
 | **Tax, Entity & Filing Engines** | Not included | Cross-border tax, CCPC, FX, and SEC EDGAR analysis engines |
 
 ---
@@ -274,6 +274,6 @@ python examples/ai_hedge_fund_safe_execution.py
 
 ## Security Status & Scope
 
-- **Beta & audit status:** `v0.9.8 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
+- **Beta & audit status:** `v0.9.9 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
 - **Threat model:** Read [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) before deploying with live funds, especially the sections on same-UID coding-agent isolation and ledger tail truncation.
 - **Software only:** ClearFills is self-directed risk engineering and execution software, not an investment advisor, custodian, or broker-dealer.

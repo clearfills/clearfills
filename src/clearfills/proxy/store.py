@@ -122,9 +122,10 @@ class HeldOrder(BaseModel):
     arguments_hash: Optional[str] = None
     proposal: dict[str, Any]
     order_hash: str
-    attestation_id: str
+    attestation_id: Optional[str] = None
     order_notional_usd: float
-    confirm_above_usd: float
+    confirm_above_usd: Optional[float] = None
+    hold_reason_codes: list[str] = Field(default_factory=list)
     principal: Optional[dict[str, Any]] = None
     upstream_result: Optional[dict[str, Any]] = None
 

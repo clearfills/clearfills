@@ -2,6 +2,33 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.9 (2026-12-09)
+
+### Added
+- **Unified `ClearFillsRule` (`clearfills.rule/v1`) Operator Aliases & Canadian Exchange Currency Detection (`clearfills_firewall.rule_ast`):**
+  - `PredicateNode` now normalizes symbolic operator aliases (`==` -> `eq`, `!=` -> `ne`, `>` -> `gt`, `>=` -> `gte`, `<` -> `lt`, `<=` -> `lte`) cleanly while preserving canonical JSON Schema enums (`extra="forbid"`).
+  - `instrument.currency` auto-detection recognizes all 5 Canadian exchange suffixes (`.TO`, `.V`, `.CN`, `.NE`, `.TSX`) as `"CAD"`.
+- **Non-Alpaca `clearfills wrap --adapter-config` Support (`clearfills.proxy.wrap`, `clearfills.cli`):**
+  - `clearfills wrap` now accepts `--adapter-config <path>` to wrap non-Alpaca trading MCP servers (e.g. Kalshi, Polymarket, IBKR, Coinbase) with `--adapter config --adapter-config <abs_path>` cleanly and idempotently.
+- **Watchdog Polling Flags on `clearfills watch` (`clearfills.cli`, `clearfills_desk.cli`):**
+  - Exposed `--watchdog` and `--halt-on-orphan` on `clearfills watch` and `clearfills-desk watch`, wired to `ApprovalWorker(check_orphan_stops=..., halt_on_orphan_stop=...)`.
+
+### Security & Fixed
+- **Proper `HOLD_FOR_APPROVAL` Routing (`clearfills_firewall.policy`, `server`, `clearfills.proxy.engine`):**
+  - `evaluate_proposal` now distinguishes pure `HOLD_FOR_APPROVAL` triggers (`metrics["hold_for_approval"] = True`, `metrics["hold_reason_codes"] = [...]`) from hard vetoes (`metrics["hold_for_approval"] = False` when any hard policy or `VETO` rule also triggers).
+  - `MCPProxyEngine._handle_order_tool` routes hold-only orders into `held_store` / `--cloud` Touch ID approval instead of returning `VETOED`, and `confirm_held_order` re-validates all hard rules before issuing a fresh single-use Ed25519 attestation upon confirmation.
+- **Hardened `BrokerAdapterSpec`, `validate_adapter_spec`, `validate_and_prove_policy`, & MCP Tool Aliases (`clearfills.schema_tools`, `clearfills_firewall.mcp_server`):**
+  - Added disjoint tool-set validation (`_validate_disjoint_tool_sets`), `min_length=1` constraints on tool/field names, and graceful `None` handling for optional lists (`blocked_tools`) on `BrokerAdapterSpec`.
+  - `validate_adapter_spec` adapts `ADAPTER-04` for prediction-market venues (`kalshi`, `polymarket`, `PREDICTION_MARKET`) to test bounded-collateral / excessive-notional caps instead of `MISSING_STOP_LOSS` so Kalshi starter YAMLs from `clearfills proxy --inspect` pass `5/5` (`valid=True`).
+  - `validate_and_prove_policy` always executes `PROVE-01` (even with `composable_rules` configured), verifying a non-overblocking tiny compliant probe and warning clearly on catch-all rules.
+  - Added hosted `/mcp` parameter aliases on the 3 agent-native MCP tools (`target`/`schema_name`, `baseline_policy`/`baseline`, `adapter`/`adapter_yaml`).
+- **Orphan-Stop Watchdog Zero-Remaining Falsiness & Ledger Dedup (`clearfills_desk.watchdog`, `worker.py`):**
+  - Fixed `_extract_working_stop_coverage` explicit `is not None` check so `remaining_qty: 0.0` never falls back to `quantity`, and added `"apicancelled"` / `"api_cancelled"` to `_TERMINAL_OR_INACTIVE_STATUSES`.
+  - Deduplicated consecutive identical `ORPHAN_STOP_DETECTED` ledger entries per `(symbol, uncovered_qty)` in `ApprovalWorker.check_orphan_stops`.
+- **Non-Alpaca Safety Skip in `clearfills wrap`:**
+  - Non-Alpaca trading MCP servers without `--adapter-config` are no longer silently wrapped with `AlpacaMCPAdapter` (which would block every tool); they are skipped with an explicit `clearfills proxy --inspect ... && clearfills wrap --server ... --adapter-config ...` command.
+- **Documentation:** Updated `README.md` Cloud out-of-band approval alerts row (Email alerts via `alerts@clearfills.com` / Resend, Web Push, and Slack/Discord Webhooks live; Telegram & SMS optional).
+
 ## 0.9.8 (2026-12-09)
 
 ### Added

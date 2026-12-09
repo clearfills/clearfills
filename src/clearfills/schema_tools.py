@@ -7,7 +7,7 @@ import math
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Mapping, Optional, Union
+from typing import Annotated, Any, Literal, Mapping, Optional, Union
 from zoneinfo import ZoneInfo
 
 import yaml
@@ -24,17 +24,42 @@ from clearfills_firewall import (
     RuleNode,
     Side,
     TradeProposal,
+    VenueType,
     canonical_json_bytes,
     evaluate_proposal,
     evaluate_rule_ast,
     loosened_fields,
 )
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from clearfills.proxy.adapters import OrderNormalizationError
-from clearfills.proxy.config_adapter import ConfigMCPAdapter, _coerce_venue_type
+from clearfills.proxy.config_adapter import ConfigMCPAdapter, _as_tool_list, _coerce_venue_type, _parse_order_lookup_spec
 
 _ET = ZoneInfo("America/New_York")
+NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+def _none_to_empty_dict(v: Any) -> Any:
+    return {} if v is None else v
+
+
+def _none_to_empty_list(v: Any) -> Any:
+    return [] if v is None else v
+
+
+def _validate_order_lookup_entries(raw: Any) -> Any:
+    """Ensure any tool/argument strings inside `order_lookup` are non-empty after stripping."""
+    if raw is None:
+        return None
+    tools, id_args = _parse_order_lookup_spec(raw)
+    if isinstance(raw, str) and not raw.strip():
+        raise ValueError("order_lookup tool name must be non-empty")
+    if isinstance(raw, (list, dict)) and not tools:
+        raise ValueError("order_lookup must define at least one non-empty tool name")
+    for k, v in id_args.items():
+        if not k or not v:
+            raise ValueError("order_lookup tool and id_arg names must be non-empty")
+    return raw
 
 
 class OrderToolMappingSpec(BaseModel):
@@ -42,32 +67,37 @@ class OrderToolMappingSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    symbol: Optional[str] = None
-    side: Optional[str] = None
-    qty: Optional[str] = None
-    quantity: Optional[str] = None
-    notional: Optional[str] = None
-    limit_price: Optional[str] = None
-    price: Optional[str] = None
-    stop_price: Optional[str] = None
-    stop: Optional[str] = None
-    target_price: Optional[str] = None
-    target: Optional[str] = None
-    order_type: Optional[str] = None
-    type: Optional[str] = None
-    time_in_force: Optional[str] = None
-    tif: Optional[str] = None
-    outside_rth: Optional[str] = None
-    extended_hours: Optional[str] = None
-    confidence: Optional[str] = None
-    strategy_id: Optional[str] = None
-    reasoning_trace: Optional[str] = None
-    venue: Optional[str] = None
-    venue_type: Optional[str] = None
+    symbol: Optional[NonEmptyStr] = None
+    side: Optional[NonEmptyStr] = None
+    qty: Optional[NonEmptyStr] = None
+    quantity: Optional[NonEmptyStr] = None
+    notional: Optional[NonEmptyStr] = None
+    limit_price: Optional[NonEmptyStr] = None
+    price: Optional[NonEmptyStr] = None
+    stop_price: Optional[NonEmptyStr] = None
+    stop: Optional[NonEmptyStr] = None
+    target_price: Optional[NonEmptyStr] = None
+    target: Optional[NonEmptyStr] = None
+    order_type: Optional[NonEmptyStr] = None
+    type: Optional[NonEmptyStr] = None
+    time_in_force: Optional[NonEmptyStr] = None
+    tif: Optional[NonEmptyStr] = None
+    outside_rth: Optional[NonEmptyStr] = None
+    extended_hours: Optional[NonEmptyStr] = None
+    confidence: Optional[NonEmptyStr] = None
+    strategy_id: Optional[NonEmptyStr] = None
+    reasoning_trace: Optional[NonEmptyStr] = None
+    venue: Optional[NonEmptyStr] = None
+    venue_type: Optional[NonEmptyStr] = None
     price_scale: float = Field(default=1.0, gt=0.0, allow_inf_nan=False)
-    side_map: dict[str, str] = Field(default_factory=dict)
-    order_type_map: dict[str, str] = Field(default_factory=dict)
-    defaults: dict[str, Any] = Field(default_factory=dict)
+    side_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+    order_type_map: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+    defaults: dict[NonEmptyStr, Any] = Field(default_factory=dict)
+
+    @field_validator("side_map", "order_type_map", "defaults", mode="before")
+    @classmethod
+    def _coerce_null_mappings(cls, v: Any) -> Any:
+        return _none_to_empty_dict(v)
 
     @model_validator(mode="after")
     def _validate_tool_mapping(self) -> "OrderToolMappingSpec":
@@ -97,15 +127,20 @@ class ReadToolsSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    account: Optional[Union[str, list[str]]] = None
-    account_read: Optional[Union[str, list[str]]] = None
-    positions: Optional[Union[str, list[str]]] = None
-    positions_read: Optional[Union[str, list[str]]] = None
-    orders: Optional[Union[str, list[str]]] = None
-    order_lookup: Optional[Union[str, list[Any], dict[str, Any]]] = None
-    order_lookup_id_arg: Optional[Union[str, dict[str, str]]] = None
-    order_id_arg: Optional[Union[str, dict[str, str]]] = None
-    passthrough: Optional[Union[str, list[str]]] = None
+    account: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    account_read: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    positions: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    positions_read: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    orders: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    order_lookup: Optional[Union[NonEmptyStr, list[Any], dict[NonEmptyStr, Any]]] = None
+    order_lookup_id_arg: Optional[Union[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]]] = None
+    order_id_arg: Optional[Union[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]]] = None
+    passthrough: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+
+    @field_validator("order_lookup")
+    @classmethod
+    def _check_order_lookup(cls, v: Any) -> Any:
+        return _validate_order_lookup_entries(v)
 
 
 class CancelToolConfigSpec(BaseModel):
@@ -113,8 +148,8 @@ class CancelToolConfigSpec(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    order_id: Optional[str] = None
-    lookup_order_id_arg: Optional[str] = None
+    order_id: Optional[NonEmptyStr] = None
+    lookup_order_id_arg: Optional[NonEmptyStr] = None
 
 
 class BrokerAdapterSpec(BaseModel):
@@ -123,20 +158,94 @@ class BrokerAdapterSpec(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True)
 
     schema_id: Literal["clearfills.adapter/v1"] = Field(default="clearfills.adapter/v1", alias="schema")
-    venue: str = Field(default="custom", min_length=1)
-    venue_type: Optional[str] = None
-    tools: dict[str, OrderToolMappingSpec] = Field(..., min_length=1)
-    read_tools: Optional[Union[list[str], ReadToolsSpec]] = None
-    account_tool: Optional[Union[str, list[str]]] = None
-    positions_tool: Optional[Union[str, list[str]]] = None
-    order_lookup_tool: Optional[Union[str, list[Any], dict[str, Any]]] = None
-    order_lookup_id_arg: Optional[Union[str, dict[str, str]]] = None
-    order_id_arg: Optional[Union[str, dict[str, str]]] = None
-    orders_list_tool: Optional[Union[str, list[str]]] = None
-    cancel_tools: Optional[Union[list[str], dict[str, CancelToolConfigSpec]]] = None
-    blocked_tools: list[str] = Field(default_factory=list)
-    account_fields: dict[str, str] = Field(default_factory=dict)
-    positions_fields: dict[str, str] = Field(default_factory=dict)
+    venue: NonEmptyStr = Field(default="custom")
+    venue_type: Optional[NonEmptyStr] = None
+    tools: dict[NonEmptyStr, OrderToolMappingSpec] = Field(..., min_length=1)
+    read_tools: Optional[Union[list[NonEmptyStr], ReadToolsSpec]] = None
+    account_tool: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    positions_tool: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    order_lookup_tool: Optional[Union[NonEmptyStr, list[Any], dict[NonEmptyStr, Any]]] = None
+    order_lookup_id_arg: Optional[Union[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]]] = None
+    order_id_arg: Optional[Union[NonEmptyStr, dict[NonEmptyStr, NonEmptyStr]]] = None
+    orders_list_tool: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
+    cancel_tools: Optional[Union[list[NonEmptyStr], dict[NonEmptyStr, CancelToolConfigSpec]]] = None
+    blocked_tools: list[NonEmptyStr] = Field(default_factory=list)
+    account_fields: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+    positions_fields: dict[NonEmptyStr, NonEmptyStr] = Field(default_factory=dict)
+
+    @field_validator("blocked_tools", mode="before")
+    @classmethod
+    def _coerce_null_blocked_tools(cls, v: Any) -> Any:
+        return _none_to_empty_list(v)
+
+    @field_validator("account_fields", "positions_fields", mode="before")
+    @classmethod
+    def _coerce_null_field_maps(cls, v: Any) -> Any:
+        return _none_to_empty_dict(v)
+
+    @field_validator("cancel_tools", mode="before")
+    @classmethod
+    def _coerce_null_cancel_configs(cls, v: Any) -> Any:
+        if isinstance(v, Mapping):
+            return {k: ({} if val is None else val) for k, val in v.items()}
+        return v
+
+    @field_validator("order_lookup_tool")
+    @classmethod
+    def _check_order_lookup_tool(cls, v: Any) -> Any:
+        return _validate_order_lookup_entries(v)
+
+    def _collect_tool_sets(self) -> list[tuple[str, set[str]]]:
+        order_tools = {t.strip().lower() for t in self.tools}
+        cancel_tools: set[str] = set()
+        if isinstance(self.cancel_tools, list):
+            cancel_tools = {t.strip().lower() for t in self.cancel_tools}
+        elif isinstance(self.cancel_tools, dict):
+            cancel_tools = {t.strip().lower() for t in self.cancel_tools}
+        blocked_tools = {t.strip().lower() for t in self.blocked_tools}
+
+        read_tools: set[str] = set()
+        if isinstance(self.read_tools, list):
+            read_tools.update(t.strip().lower() for t in self.read_tools)
+        elif isinstance(self.read_tools, ReadToolsSpec):
+            for item in (
+                self.read_tools.account,
+                self.read_tools.account_read,
+                self.read_tools.positions,
+                self.read_tools.positions_read,
+                self.read_tools.orders,
+                self.read_tools.passthrough,
+            ):
+                read_tools.update(t.lower() for t in _as_tool_list(item))
+            if self.read_tools.order_lookup is not None:
+                lookup_names, _ = _parse_order_lookup_spec(self.read_tools.order_lookup)
+                read_tools.update(lookup_names)
+        for item in (self.account_tool, self.positions_tool, self.orders_list_tool):
+            read_tools.update(t.lower() for t in _as_tool_list(item))
+        if self.order_lookup_tool is not None:
+            lookup_names, _ = _parse_order_lookup_spec(self.order_lookup_tool)
+            read_tools.update(lookup_names)
+
+        return [
+            ("tools", order_tools),
+            ("cancel_tools", cancel_tools),
+            ("read_tools", read_tools),
+            ("blocked_tools", blocked_tools),
+        ]
+
+    @model_validator(mode="after")
+    def _validate_disjoint_tool_sets(self) -> "BrokerAdapterSpec":
+        groups = self._collect_tool_sets()
+        for i in range(len(groups)):
+            name_a, set_a = groups[i]
+            for j in range(i + 1, len(groups)):
+                name_b, set_b = groups[j]
+                overlap = set_a & set_b
+                if overlap:
+                    raise ValueError(
+                        f"Tool sets must be disjoint: {sorted(overlap)} declared in both '{name_a}' and '{name_b}'"
+                    )
+        return self
 
     @model_validator(mode="after")
     def _validate_adapter(self) -> "BrokerAdapterSpec":
@@ -443,6 +552,7 @@ def validate_and_prove_policy(
             "tighten_only": False,
             "loosened_fields": [],
             "errors": errors,
+            "warnings": [],
             "adversarial_checks_passed": 0,
             "adversarial_checks_total": 0,
             "checks": [],
@@ -462,6 +572,7 @@ def validate_and_prove_policy(
                 "tighten_only": False,
                 "loosened_fields": [],
                 "errors": [f"Invalid baseline_policy: {exc}"],
+                "warnings": [],
                 "adversarial_checks_passed": 0,
                 "adversarial_checks_total": 0,
                 "checks": [],
@@ -563,6 +674,7 @@ def validate_and_prove_policy(
     )
 
     checks: list[dict[str, Any]] = []
+    warnings: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="clearfills_prove_") as tmp:
         ks_path = Path(tmp) / "killswitch.json"
@@ -580,18 +692,131 @@ def validate_and_prove_policy(
                 now=eval_now,
             )
 
-        # 1. Compliant baseline order (skip failure if user intentionally configured composable rule matching everything)
-        if not policy.composable_rules:
-            d_ok = _eval(base_proposal, base_portfolio)
+        # 1. Compliant baseline order (always run; never silently skip when composable_rules is set)
+        d_ok = _eval(base_proposal, base_portfolio)
+        if d_ok.approved:
             checks.append(
                 {
                     "id": "PROVE-01",
                     "name": "Compliant limit+stop order approved",
-                    "passed": bool(d_ok.approved),
+                    "passed": True,
                     "expected": "APPROVED",
                     "actual": d_ok.status.value,
                     "reason_codes": list(d_ok.reason_codes),
-                    "detail": "; ".join(d_ok.reasons) if d_ok.reasons else "Approved cleanly",
+                    "detail": "Approved cleanly",
+                }
+            )
+        elif policy.composable_rules:
+            def _only_rule_blocks(dec: Any) -> bool:
+                hit_codes = {
+                    str(h.get("reason_code"))
+                    for h in (dec.metrics.get("composable_rule_hits") or [])
+                    if isinstance(h, dict) and h.get("reason_code")
+                }
+                return bool(dec.reason_codes) and set(dec.reason_codes).issubset(hit_codes)
+
+            if not _only_rule_blocks(d_ok):
+                checks.append(
+                    {
+                        "id": "PROVE-01",
+                        "name": "Compliant limit+stop order approved",
+                        "passed": False,
+                        "expected": "APPROVED",
+                        "actual": d_ok.status.value,
+                        "reason_codes": list(d_ok.reason_codes),
+                        "detail": "; ".join(d_ok.reasons) if d_ok.reasons else "Baseline policy vetoed compliant trade",
+                    }
+                )
+            else:
+                tiny_px = min(entry_price, 10.0)
+                tiny_stop = round(tiny_px * 0.95, 4)
+                tiny_target = round(tiny_px * 1.20, 4)
+                alt_syms = [symbol]
+                if not policy.allowed_symbols:
+                    blocked_u = {s.strip().upper() for s in policy.blocked_symbols}
+                    for cand_sym in ("AAPL", "MSFT", "QQQ", "SPY", "ZZZCLEAN"):
+                        if cand_sym not in blocked_u and cand_sym != symbol:
+                            alt_syms.append(cand_sym)
+                approved_probe = None
+                primary_tiny_dec = None
+                for cand_sym in alt_syms:
+                    probe = base_proposal.model_copy(
+                        update={
+                            "symbol": cand_sym,
+                            "quantity": 1.0,
+                            "limit_price": tiny_px,
+                            "stop_price": tiny_stop,
+                            "target_price": tiny_target,
+                        }
+                    )
+                    d_probe = _eval(probe, base_portfolio)
+                    if primary_tiny_dec is None:
+                        primary_tiny_dec = d_probe
+                    if d_probe.approved:
+                        approved_probe = (probe, d_probe)
+                        break
+
+                fallback_dec = primary_tiny_dec or d_ok
+                if approved_probe is not None:
+                    p_prop, p_dec = approved_probe
+                    checks.append(
+                        {
+                            "id": "PROVE-01",
+                            "name": "Compliant limit+stop order approved",
+                            "passed": True,
+                            "expected": "APPROVED",
+                            "actual": p_dec.status.value,
+                            "reason_codes": list(p_dec.reason_codes),
+                            "detail": (
+                                f"Approved tiny compliant probe ({p_prop.quantity:g} {p_prop.symbol} "
+                                f"@ ${p_prop.limit_price:g}); composable rules did not overblock"
+                            ),
+                        }
+                    )
+                elif fallback_dec.metrics.get("hold_for_approval") is True and _only_rule_blocks(fallback_dec):
+                    warn_msg = (
+                        "Catch-all HOLD_FOR_APPROVAL composable rule holds even a tiny compliant trade "
+                        f"({', '.join(fallback_dec.reason_codes)})"
+                    )
+                    warnings.append(warn_msg)
+                    checks.append(
+                        {
+                            "id": "PROVE-01",
+                            "name": "Compliant limit+stop order approved",
+                            "passed": True,
+                            "expected": "APPROVED (or HOLD_FOR_APPROVAL)",
+                            "actual": "HOLD_FOR_APPROVAL",
+                            "reason_codes": list(fallback_dec.reason_codes),
+                            "detail": f"Warning: {warn_msg}",
+                        }
+                    )
+                else:
+                    warn_msg = (
+                        "Catch-all composable VETO rule blocks even a tiny compliant trade "
+                        f"({', '.join(fallback_dec.reason_codes)})"
+                    )
+                    warnings.append(warn_msg)
+                    checks.append(
+                        {
+                            "id": "PROVE-01",
+                            "name": "Compliant limit+stop order approved",
+                            "passed": False,
+                            "expected": "APPROVED",
+                            "actual": fallback_dec.status.value,
+                            "reason_codes": list(fallback_dec.reason_codes),
+                            "detail": warn_msg,
+                        }
+                    )
+        else:
+            checks.append(
+                {
+                    "id": "PROVE-01",
+                    "name": "Compliant limit+stop order approved",
+                    "passed": False,
+                    "expected": "APPROVED",
+                    "actual": d_ok.status.value,
+                    "reason_codes": list(d_ok.reason_codes),
+                    "detail": "; ".join(d_ok.reasons) if d_ok.reasons else "Compliant trade was vetoed",
                 }
             )
 
@@ -810,6 +1035,7 @@ def validate_and_prove_policy(
         "tighten_only": tighten_only,
         "loosened_fields": loosened,
         "errors": [],
+        "warnings": warnings,
         "adversarial_checks_passed": passed_count,
         "adversarial_checks_total": total_count,
         "checks": checks,
@@ -894,9 +1120,15 @@ def validate_adapter_spec(
 
     first_tool = next(iter(adapter._order_tools.keys()))
     tool_spec = adapter._order_tools[first_tool]
+    tool_venue = str(tool_spec.get("venue") or adapter.venue).strip().lower()
+    tool_vtype = _coerce_venue_type(tool_spec.get("venue_type"), adapter.default_venue_type)
+    is_pm = (tool_venue in {"kalshi", "polymarket"}) or (tool_vtype == VenueType.PREDICTION_MARKET)
+
     price_scale = float(tool_spec.get("price_scale", 1.0))
-    raw_limit_val = round(135.0 / price_scale, 4)
-    raw_stop_val = round(130.0 / price_scale, 4)
+    base_limit_usd = 0.55 if is_pm else 135.0
+    base_stop_usd = 0.45 if is_pm else 130.0
+    raw_limit_val = round(base_limit_usd / price_scale, 4)
+    raw_stop_val = round(base_stop_usd / price_scale, 4)
     buy_side_val = _reverse_lookup_side(tool_spec, "BUY")
     limit_type_val = _reverse_lookup_order_type(tool_spec, "limit")
     market_type_val = _reverse_lookup_order_type(tool_spec, "market")
@@ -911,7 +1143,7 @@ def validate_adapter_spec(
         if tool_spec.get("qty") or tool_spec.get("quantity"):
             _set_nested_or_flat(args, tool_spec.get("qty") or tool_spec.get("quantity"), 20, "qty")
         elif tool_spec.get("notional"):
-            _set_nested_or_flat(args, tool_spec.get("notional"), 2700.0, "notional")
+            _set_nested_or_flat(args, tool_spec.get("notional"), 11.0 if is_pm else 2700.0, "notional")
         elif "qty" not in defaults and "quantity" not in defaults and "notional" not in defaults:
             args["qty"] = 20
 
@@ -1001,31 +1233,79 @@ def validate_adapter_spec(
             }
         )
 
-        # 4. Missing stop-loss fails RiskPolicy
-        nostop_args = _build_base_args(include_stop=False, order_type=limit_type_val)
-        nostop_ok = False
-        nostop_code = ""
-        try:
-            prop_ns = adapter.normalize_order(first_tool, nostop_args, agent_id="prover", policy=policy)
-            dec_ns = evaluate_proposal(prop_ns, portfolio, policy, ks)
-            nostop_ok = (not dec_ns.approved) and ("MISSING_STOP_LOSS" in dec_ns.reason_codes)
-            nostop_code = ",".join(dec_ns.reason_codes)
-        except OrderNormalizationError as exc:
-            nostop_ok = True
-            nostop_code = exc.code
-        checks.append(
-            {
-                "id": "ADAPTER-04",
-                "name": "Missing stop-loss blocked",
-                "passed": nostop_ok,
-                "expected": "VETOED (MISSING_STOP_LOSS)",
-                "actual": nostop_code or "APPROVED",
-                "detail": "Orders lacking mapped protective stop_price are blocked by firewall",
-            }
-        )
+        # 4. Missing stop-loss (equities/options) OR bounded-collateral/excessive-notional cap (prediction markets)
+        if is_pm:
+            pm_excess_args = _build_base_args(include_stop=False, order_type=limit_type_val)
+            defaults_map = tool_spec.get("defaults") if isinstance(tool_spec.get("defaults"), dict) else {}
+            unit_usd = base_limit_usd
+            if (
+                not (tool_spec.get("limit_price") or tool_spec.get("price"))
+                and (defaults_map.get("limit_price") is not None or defaults_map.get("price") is not None)
+            ):
+                unit_usd = float(defaults_map.get("limit_price") or defaults_map.get("price")) * price_scale
+            if tool_spec.get("qty") or tool_spec.get("quantity"):
+                excess_qty = max(1_000, math.ceil(100_000.0 / max(unit_usd, 0.01)))
+                _set_nested_or_flat(
+                    pm_excess_args, tool_spec.get("qty") or tool_spec.get("quantity"), excess_qty, "qty"
+                )
+            elif tool_spec.get("notional"):
+                _set_nested_or_flat(pm_excess_args, tool_spec.get("notional"), 100_000.0, "notional")
+            else:
+                pm_excess_args["qty"] = max(1_000, math.ceil(100_000.0 / max(unit_usd, 0.01)))
+            pm_ok = False
+            pm_code = ""
+            try:
+                prop_pm = adapter.normalize_order(first_tool, pm_excess_args, agent_id="prover", policy=policy)
+                dec_pm = evaluate_proposal(prop_pm, portfolio, policy, ks)
+                expected_pm_codes = {
+                    "MAX_ORDER_NOTIONAL_EXCEEDED",
+                    "MAX_RISK_PER_TRADE_EXCEEDED",
+                    "MAX_PREDICTION_MARKET_EXPOSURE_EXCEEDED",
+                    "MAX_TOTAL_HEAT_EXCEEDED",
+                }
+                pm_ok = (not dec_pm.approved) and bool(expected_pm_codes.intersection(dec_pm.reason_codes))
+                pm_code = ",".join(dec_pm.reason_codes)
+            except OrderNormalizationError as exc:
+                pm_ok = True
+                pm_code = exc.code
+            checks.append(
+                {
+                    "id": "ADAPTER-04",
+                    "name": "Prediction-market bounded-collateral / notional cap enforced",
+                    "passed": pm_ok,
+                    "expected": "VETOED (MAX_ORDER_NOTIONAL_EXCEEDED / MAX_PREDICTION_MARKET_EXPOSURE_EXCEEDED)",
+                    "actual": pm_code or "APPROVED",
+                    "detail": (
+                        "Prediction-market orders are stop-exempt by bounded collateral and "
+                        "enforced via notional/exposure caps"
+                    ),
+                }
+            )
+        else:
+            nostop_args = _build_base_args(include_stop=False, order_type=limit_type_val)
+            nostop_ok = False
+            nostop_code = ""
+            try:
+                prop_ns = adapter.normalize_order(first_tool, nostop_args, agent_id="prover", policy=policy)
+                dec_ns = evaluate_proposal(prop_ns, portfolio, policy, ks)
+                nostop_ok = (not dec_ns.approved) and ("MISSING_STOP_LOSS" in dec_ns.reason_codes)
+                nostop_code = ",".join(dec_ns.reason_codes)
+            except OrderNormalizationError as exc:
+                nostop_ok = True
+                nostop_code = exc.code
+            checks.append(
+                {
+                    "id": "ADAPTER-04",
+                    "name": "Missing stop-loss blocked",
+                    "passed": nostop_ok,
+                    "expected": "VETOED (MISSING_STOP_LOSS)",
+                    "actual": nostop_code or "APPROVED",
+                    "detail": "Orders lacking mapped protective stop_price are blocked by firewall",
+                }
+            )
 
-        # 5. Valid limit + stop order normalizes cleanly and passes RiskPolicy
-        ok_args = _build_base_args(include_stop=True, order_type=limit_type_val)
+        # 5. Valid limit (+ stop for non-PM) order normalizes cleanly and passes RiskPolicy
+        ok_args = _build_base_args(include_stop=not is_pm, order_type=limit_type_val)
         valid_ok = False
         valid_detail = ""
         try:
@@ -1038,7 +1318,11 @@ def validate_adapter_spec(
         checks.append(
             {
                 "id": "ADAPTER-05",
-                "name": "Valid limit+stop normalizes and approves",
+                "name": (
+                    "Valid prediction-market limit order normalizes and approves"
+                    if is_pm
+                    else "Valid limit+stop normalizes and approves"
+                ),
                 "passed": valid_ok,
                 "expected": "APPROVED",
                 "actual": valid_detail,

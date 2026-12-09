@@ -77,6 +77,17 @@ ALLOWED_RULE_OPS: tuple[str, ...] = (
     "contains",
 )
 
+_OP_ALIASES: dict[str, str] = {
+    "==": "eq",
+    "!=": "ne",
+    ">": "gt",
+    ">=": "gte",
+    "<": "lt",
+    "<=": "lte",
+}
+
+_CANADIAN_EXCHANGE_SUFFIXES: tuple[str, ...] = (".TO", ".V", ".CN", ".NE", ".TSX")
+
 
 def _is_finite_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val))
@@ -111,6 +122,14 @@ class PredicateNode(BaseModel):
     field: RuleField
     op: RuleOp
     value: Any
+
+    @field_validator("op", mode="before")
+    @classmethod
+    def _normalize_op_alias(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            cleaned = v.strip().lower()
+            return _OP_ALIASES.get(cleaned, cleaned)
+        return v
 
     @field_validator("value")
     @classmethod
@@ -328,7 +347,7 @@ def _build_field_env(
     ctx_currency = _lookup_context(context, "instrument.currency")
     if ctx_currency is not None:
         currency = ctx_currency
-    elif sym.endswith(".TO"):
+    elif sym.endswith(_CANADIAN_EXCHANGE_SUFFIXES):
         currency = "CAD"
     else:
         currency = None

@@ -71,6 +71,16 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_watch.add_argument("--once", action="store_true", help="Run a single poll cycle and exit.")
     p_watch.add_argument("--dry-run", action="store_true", help="Validate quotes & mint attestations without submitting orders.")
+    p_watch.add_argument(
+        "--watchdog",
+        action="store_true",
+        help="Run the post-trade Orphan-Stop Watchdog on every poll cycle.",
+    )
+    p_watch.add_argument(
+        "--halt-on-orphan",
+        action="store_true",
+        help="Trip KillSwitch if --watchdog detects an uncovered non-exempt position.",
+    )
 
     p_init = sub.add_parser(
         "init",
@@ -181,6 +191,8 @@ def main(argv: list[str] | None = None) -> int:
             api_url=api_url,
             max_slippage_bps=args.max_slippage_bps,
             dry_run=args.dry_run,
+            check_orphan_stops=args.watchdog,
+            halt_on_orphan_stop=args.halt_on_orphan,
         )
         if args.once:
             results = worker.poll_once()
