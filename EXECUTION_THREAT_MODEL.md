@@ -1,6 +1,6 @@
 # ClearFills Execution Threat Model
 
-> **Audit Status:** `v0.9.10 Public Beta - Paper-First Recommended; no third-party security audit completed yet.`
+> **Audit Status:** `v0.9.11 Public Beta - Paper-First Recommended; no third-party security audit completed yet.`
 > Start with Interactive Brokers Paper Trading (`port 4002`, `DU*` account) and `--dry-run` before connecting live capital.
 
 This document describes the security boundaries, attacker models, and honest limitations of the ClearFills open-core execution firewall (`clearfills_firewall`, `clearfills_desk`, and the `clearfills` CLI). ClearFills is deterministic pre-trade risk software, not an OS sandbox or a hardware wallet.
@@ -106,14 +106,30 @@ A local append-only file cannot prevent an attacker with filesystem write access
 
 ---
 
+## 5. MCP Proxy & Local Key Isolation
+
+When you run `clearfills wrap` or `clearfills proxy --upstream "<broker-mcp>"`, ClearFills intercepts every JSON-RPC `tools/call` between the LLM client and the upstream broker MCP server, verifies live `tools/list` integrity against `upstream_schema_sha256` (when pinned), enforces your `RiskPolicy` and `clearfills.rule/v1` rules, and logs every allow/veto decision to the hash-chained `AuditLedger`.
+
+**Critical boundary for local stdio proxies:**
+- **Same-UID shell bypass:** A coding agent with shell execution privileges on the **same OS UID** as the wrapped MCP process can read broker API keys (`APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `KALSHI_API_KEY`, etc.) directly from environment files, `~/.zshrc`, `~/.claude.json` `env` blocks, or disk, and call the brokerage REST/WebSocket API directly — bypassing `clearfills proxy` completely.
+- **What `clearfills proxy` stops on a developer laptop:** Prompt-injected or hallucinated tool calls emitted *through the MCP tool boundary* (when the agent does not exfiltrate host credentials), fat-finger typos, missing/unbracketed stop-losses, unknown mutation tools, and upstream `tools/list` schema drift (`UPSTREAM_SCHEMA_DRIFT`).
+- **Required isolation for live capital:** Do not store live broker credentials in any environment or file readable by the coding agent's UID. Isolate broker credentials inside a separate OS user or the hardened UID `10001` container in [`deploy/isolated-worker/`](deploy/isolated-worker/) (or a separate VM/remote MCP boundary) so the agent's process literally cannot read them.
+
+### Policy Verification Scope (`clearfills prove --smt`)
+- `clearfills prove <policy.yaml>` runs strict schema validation, syntactic tighten-only diffing, and deterministic runtime probes (`proof_mode: schema_diff_and_probe_suite`).
+- Passing `--smt` (with `clearfills[smt]` / `z3-solver`) runs Z3 SMT proofs (`proof_mode: z3_smt_formal_proof`) over declarative `RiskPolicy` bounds and `clearfills.rule/v1` AST constraints; imperative runtime, broker adapter, and network checks are verified by unit and property tests rather than SMT.
+
+---
+
 ## Threat Summary Matrix
 
 | Threat | Attacker Capability | Defense in ClearFills | Residual Risk |
 | :--- | :--- | :--- | :--- |
 | Prompt-injected trade sizing / missing stop | Controls LLM tool arguments | Deterministic sleeve rules, hard stop-loss requirement, notional caps | Misconfigured `.clearfills.yaml` rules |
 | Spoofed NAV or timestamps | Controls MCP / SDK call payload | Server-side UTC clock + trusted `PortfolioProvider` broker snapshot | Broker API returning stale delayed data |
+| Upstream MCP `tools/list` rug-pull | Mutates upstream tool schemas after audit | RFC 8785 JCS SHA-256 `upstream_schema_sha256` pinning (`UPSTREAM_SCHEMA_DRIFT` fail-closed in enforce mode) | Unpinned adapter configs (`upstream_schema_sha256` omitted) |
 | Attestation replay or tampering | Intercepts or replays signed JSON | RFC 8785 JCS hash, 120s TTL, single-use nonce tracking | None within TTL/nonce window if state persists |
-| Same-UID coding agent theft | Shell access as same OS user | `deploy/isolated-worker/` (UID 10001 Docker volume) or Unix-socket separate user | High if operator ignores isolation and runs same-UID |
+| Same-UID coding agent / MCP key theft | Shell access as same OS user | Separate OS user or UID `10001` Docker volume ([`deploy/isolated-worker/`](deploy/isolated-worker/)) so agent process cannot read broker keys | High if live broker keys live in same-UID shell/env |
 | Rogue Cloud / compromised Inbox | Controls ClearFills Cloud API | Local worker verifies pinned WebAuthn Passkey (`rpIdHash`, `origin`, `UV`, order hash) | Compromised operator desktop/browser (no hardware screen on Touch ID); mitigated by out-of-band Telegram/SMS echo |
 | Audit log tampering / tail truncation | Write access to local state dir | SHA-256 hash chain + Ed25519 signed entries + external checkpoint anchoring | Local truncation undetectable without external checkpoint |
 | Accidental live execution | Config typo or agent calling live port | Dual opt-in (`ibkr.allow_live: true` AND `CLEARFILLS_ALLOW_LIVE=1`), port 4002 paper default | Operator intentionally sets both flags in paper script |

@@ -827,7 +827,8 @@ def _detect_tlsn_bin_fallback(role: str, explicit: Path | None = None) -> Path |
 def _cmd_prove_policy(args: argparse.Namespace) -> int:
     from clearfills.schema_tools import validate_and_prove_policy
 
-    res = validate_and_prove_policy(args.policy_path, baseline_policy=args.baseline)
+    use_smt = bool(getattr(args, "smt", False))
+    res = validate_and_prove_policy(args.policy_path, baseline_policy=args.baseline, smt=use_smt)
     if args.json:
         print(json.dumps(res, indent=2, default=str))
         return 0 if res.get("valid") else 1
@@ -839,6 +840,9 @@ def _cmd_prove_policy(args: argparse.Namespace) -> int:
         f"  {status_tag} valid={res.get('valid')} schema_valid={res.get('schema_valid')} "
         f"tighten_only={res.get('tighten_only')} checks={res.get('adversarial_checks_passed')}/{res.get('adversarial_checks_total')}"
     )
+    print(f"  Proof mode:     {res.get('proof_mode', 'schema_diff_and_probe_suite')}")
+    if res.get("proof_scope"):
+        print(f"  Proof scope:    {res['proof_scope']}")
     if res.get("policy_sha256"):
         print(f"  Policy SHA-256: {res['policy_sha256']}")
     if res.get("errors"):
@@ -856,6 +860,26 @@ def _cmd_prove_policy(args: argparse.Namespace) -> int:
     for chk in res.get("checks", []):
         tag = _fmt_status("PASS" if chk.get("passed") else "FAIL")
         print(f"  {tag} {chk.get('id', ''):<14s} {chk.get('name', ''):<34s} {chk.get('actual', '')}")
+    smt_block = res.get("smt")
+    if isinstance(smt_block, dict) and smt_block.get("theorems"):
+        print(
+            f"  Z3 SMT Formal Theorems (z3 {smt_block.get('z3_version')}, "
+            f"{smt_block.get('theorems_passed')}/{smt_block.get('theorems_total')} passed in "
+            f"{smt_block.get('elapsed_ms', 0.0):.1f} ms):"
+        )
+        for th in smt_block["theorems"]:
+            th_tag = _fmt_status("PASS" if th.get("passed") else "FAIL")
+            print(
+                f"    {th_tag} {th.get('id', ''):<8s} {th.get('name', ''):<28s} "
+                f"{str(th.get('solver_result', '')).upper():<8s} {th.get('elapsed_ms', 0.0):>6.2f} ms"
+            )
+            if th.get("counterexample"):
+                ce_ord = (th["counterexample"] or {}).get("order") or {}
+                print(
+                    f"           counterexample: {ce_ord.get('side')} {ce_ord.get('quantity')} "
+                    f"{ce_ord.get('symbol')} {ce_ord.get('order_type')} notional={ce_ord.get('notional_usd')} "
+                    f"stop={ce_ord.get('stop_price')}"
+                )
     print("-" * 76)
     return 0 if res.get("valid") else 1
 
@@ -863,8 +887,8 @@ def _cmd_prove_policy(args: argparse.Namespace) -> int:
 def _cmd_prove(args: argparse.Namespace) -> int:
     if getattr(args, "policy_path", None) is not None:
         return _cmd_prove_policy(args)
-    if getattr(args, "baseline", None) is not None:
-        print("Error: --baseline requires a positional <policy.yaml> path.", file=sys.stderr)
+    if getattr(args, "baseline", None) is not None or getattr(args, "smt", False):
+        print("Error: --baseline and --smt require a positional <policy.yaml> path.", file=sys.stderr)
         return 2
     if args.install_hint:
         print(_TLSN_INSTALL_HINT)
@@ -2397,7 +2421,7 @@ def build_parser() -> argparse.ArgumentParser:
     # schema
     p_schema = sub.add_parser(
         "schema",
-        help="Print strict agent-native JSON Schemas for RiskPolicy, BrokerAdapterSpec, and ClearFillsRule.",
+        help="Print strict JSON Schemas for RiskPolicy, BrokerAdapterSpec, and ClearFillsRule.",
     )
     p_schema.add_argument(
         "target",
@@ -2436,20 +2460,25 @@ def build_parser() -> argparse.ArgumentParser:
     # prove
     p_prove = sub.add_parser(
         "prove",
-        help="Prove a RiskPolicy YAML (monotone tighten-only diff + adversarial checks) or generate a TLSNotary fill proof.",
+        help="Verify a RiskPolicy YAML (tighten-only diff, probe suite, optional --smt Z3 proof) or generate a TLSNotary fill proof.",
     )
     p_prove.add_argument(
         "policy_path",
         nargs="?",
         type=Path,
         default=None,
-        help="Path to RiskPolicy YAML (runs deterministic policy prover when provided).",
+        help="Path to RiskPolicy YAML (runs policy prover when provided).",
     )
     p_prove.add_argument(
         "--baseline",
         type=Path,
         default=None,
         help="Optional baseline RiskPolicy YAML for monotone tighten-only comparison.",
+    )
+    p_prove.add_argument(
+        "--smt",
+        action="store_true",
+        help="Run formal Z3 SMT proofs over declarative RiskPolicy bounds and clearfills.rule/v1 ASTs (requires clearfills[smt]).",
     )
     p_prove.add_argument(
         "--broker",

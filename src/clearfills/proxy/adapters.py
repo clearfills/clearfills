@@ -87,6 +87,7 @@ class UpstreamMCPAdapter(ABC):
 
     name: str
     venue: str
+    upstream_schema_sha256: Optional[str] = None
 
     @abstractmethod
     def classify_tool(self, tool_name: str) -> ToolKind:

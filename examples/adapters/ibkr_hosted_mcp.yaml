@@ -1,0 +1,67 @@
+# ClearFills Declarative MCP Adapter Spec: Interactive Brokers (IBKR) Hosted MCP
+# Verify offline:
+#   clearfills validate-adapter examples/adapters/ibkr_hosted_mcp.yaml
+# Run proxy:
+#   clearfills proxy --adapter config --adapter-config examples/adapters/ibkr_hosted_mcp.yaml --upstream "<ibkr-mcp-cmd>"
+
+schema: clearfills.adapter/v1
+venue: ibkr
+venue_type: EQUITY
+
+# Optional integrity pin: populate via `clearfills proxy --inspect "<cmd>"`
+# upstream_schema_sha256: "<64-char sha256 from tools/list>"
+
+tools:
+  place_order:
+    symbol: ticker
+    side: action
+    qty: totalQuantity
+    limit_price: lmtPrice
+    stop_price: auxPrice
+    target_price: takeProfitPrice
+    order_type: orderType
+    time_in_force: tif
+    outside_rth: outsideRth
+    side_map:
+      BUY: BUY
+      SELL: SELL
+    order_type_map:
+      LMT: limit
+      MKT: market
+      STP: stop
+      STP_LMT: stop_limit
+
+read_tools:
+  account: get_account_summary
+  positions: get_positions
+  order_lookup:
+    tool: get_order_status
+    order_id_arg: orderId
+  orders: get_open_orders
+  passthrough:
+    - search_contracts
+    - get_market_snapshot
+    - preview_order_whatif
+
+cancel_tools:
+  cancel_order:
+    order_id: orderId
+    lookup_order_id_arg: orderId
+
+blocked_tools:
+  - modify_order
+  - cancel_all_orders
+  - close_position
+  - place_combo_order
+  - flatten_portfolio
+
+account_fields:
+  nav_usd: NetLiquidation
+  cash_usd: TotalCashValue
+  account_id: accountId
+
+positions_fields:
+  symbol: ticker
+  qty: position
+  current_price: mktPrice
+  avg_entry_price: avgCost

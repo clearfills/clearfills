@@ -11,6 +11,7 @@ from .adapters import (
 from .alpaca import AlpacaMCPAdapter
 from .config_adapter import (
     ConfigMCPAdapter,
+    compute_upstream_schema_sha256,
     generate_starter_adapter_yaml,
     inspect_upstream_mcp,
 )
@@ -74,6 +75,7 @@ __all__ = [
     "apply_adapter_default_venues",
     "build_proxy_report",
     "compute_arguments_hash",
+    "compute_upstream_schema_sha256",
     "default_mcp_config_candidates",
     "discover_mcp_configs",
     "extract_mcp_payload",

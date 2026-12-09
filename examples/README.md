@@ -6,6 +6,8 @@ Runnable examples showing how to wrap popular AI trading frameworks and predicti
 
 | Example | Framework / Venue | 1-Line Run Command |
 | --- | --- | --- |
+| [agent_attack_experiment/](agent_attack_experiment/) | Bare Paper Broker MCP vs ClearFills Proxy (12 scenarios) | `python3 examples/agent_attack_experiment/run_experiment.py --mode deterministic --out examples/agent_attack_experiment/RESULTS.md` |
+| [adapters/](adapters/) | Verified `BrokerAdapterSpec` YAMLs (Robinhood, IBKR, Kalshi, Alpaca) | `uvx clearfills validate-adapter examples/adapters/kalshi_mcp.yaml` |
 | [tradingagents_clearfills.py](tradingagents_clearfills.py) | `TauricResearch/TradingAgents` + IBKR / Alpaca | `python examples/tradingagents_clearfills.py --dry-run` |
 | [ai_hedge_fund_clearfills.py](ai_hedge_fund_clearfills.py) | `virattt/ai-hedge-fund` + Multi-Entity Guards | `python examples/ai_hedge_fund_clearfills.py --dry-run` |
 | [polymarket_metamask_agent.py](polymarket_metamask_agent.py) | Polymarket CLOB + MetaMask EIP-712 (`CTFExchange`) | `python examples/polymarket_metamask_agent.py --dry-run` |

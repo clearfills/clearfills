@@ -1,4 +1,4 @@
-"""Agent-native JSON Schemas, deterministic policy prover, and adapter spec verifier."""
+"""Strict JSON Schemas, deterministic policy prover, and adapter spec verifier."""
 
 from __future__ import annotations
 
@@ -22,18 +22,27 @@ from clearfills_firewall import (
     PredicateNode,
     RiskPolicy,
     RuleNode,
+    SMT_PROOF_SCOPE,
     Side,
     TradeProposal,
     VenueType,
     canonical_json_bytes,
     evaluate_proposal,
     evaluate_rule_ast,
+    is_z3_available,
     loosened_fields,
+    prove_policy_smt,
 )
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
 from clearfills.proxy.adapters import OrderNormalizationError
-from clearfills.proxy.config_adapter import ConfigMCPAdapter, _as_tool_list, _coerce_venue_type, _parse_order_lookup_spec
+from clearfills.proxy.config_adapter import (
+    ConfigMCPAdapter,
+    _as_tool_list,
+    _coerce_venue_type,
+    _normalize_optional_sha256,
+    _parse_order_lookup_spec,
+)
 
 _ET = ZoneInfo("America/New_York")
 NonEmptyStr = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -160,6 +169,7 @@ class BrokerAdapterSpec(BaseModel):
     schema_id: Literal["clearfills.adapter/v1"] = Field(default="clearfills.adapter/v1", alias="schema")
     venue: NonEmptyStr = Field(default="custom")
     venue_type: Optional[NonEmptyStr] = None
+    upstream_schema_sha256: Optional[str] = None
     tools: dict[NonEmptyStr, OrderToolMappingSpec] = Field(..., min_length=1)
     read_tools: Optional[Union[list[NonEmptyStr], ReadToolsSpec]] = None
     account_tool: Optional[Union[NonEmptyStr, list[NonEmptyStr]]] = None
@@ -189,6 +199,11 @@ class BrokerAdapterSpec(BaseModel):
         if isinstance(v, Mapping):
             return {k: ({} if val is None else val) for k, val in v.items()}
         return v
+
+    @field_validator("upstream_schema_sha256")
+    @classmethod
+    def _check_upstream_schema_sha256(cls, v: Any) -> Optional[str]:
+        return _normalize_optional_sha256(v)
 
     @field_validator("order_lookup_tool")
     @classmethod
@@ -532,8 +547,10 @@ def _pick_prover_symbol(policy: RiskPolicy, *, prefer_active: bool = True) -> st
 def validate_and_prove_policy(
     policy_yaml_or_dict: Any,
     baseline_policy: Any = None,
+    *,
+    smt: bool = False,
 ) -> dict[str, Any]:
-    """Strictly validate a RiskPolicy, compute monotone tighten-only diff, and run adversarial proof checks."""
+    """Strictly validate a RiskPolicy, compute monotone tighten-only diff, and run deterministic proof checks."""
     errors: list[str] = []
     try:
         raw_policy = _unwrap_policy_mapping(_load_yaml_or_dict(policy_yaml_or_dict, label="Policy"))
@@ -550,6 +567,7 @@ def validate_and_prove_policy(
             "valid": False,
             "schema_valid": False,
             "tighten_only": False,
+            "proof_mode": "schema_diff_and_probe_suite",
             "loosened_fields": [],
             "errors": errors,
             "warnings": [],
@@ -570,6 +588,7 @@ def validate_and_prove_policy(
                 "valid": False,
                 "schema_valid": True,
                 "tighten_only": False,
+                "proof_mode": "schema_diff_and_probe_suite",
                 "loosened_fields": [],
                 "errors": [f"Invalid baseline_policy: {exc}"],
                 "warnings": [],
@@ -1034,13 +1053,57 @@ def validate_and_prove_policy(
 
     passed_count = sum(1 for c in checks if c["passed"])
     total_count = len(checks)
-    tighten_only = len(loosened) == 0
-    valid = bool(tighten_only and passed_count == total_count)
+    proof_mode = "schema_diff_and_probe_suite"
+    proof_scope = (
+        "Schema validation, syntactic tighten-only diff, and deterministic probe suite "
+        "(pass --smt with z3-solver for formal Z3 verification over declarative constraints)."
+    )
+    smt_payload: Optional[dict[str, Any]] = None
+    smt_passed = True
 
-    return {
+    if smt:
+        if is_z3_available():
+            explicit_base = baseline if baseline_policy is not None else None
+            smt_report = prove_policy_smt(policy, baseline_policy=explicit_base)
+            proof_mode = "z3_smt_formal_proof"
+            proof_scope = SMT_PROOF_SCOPE
+            smt_payload = smt_report.model_dump(mode="json")
+            smt_passed = bool(smt_report.passed)
+
+            if baseline_policy is not None:
+                smt_04 = next((t for t in smt_report.theorems if t.id == "SMT-04"), None)
+                if smt_04 is not None and smt_04.passed and smt_04.solver_result == "unsat":
+                    non_rule_loosened = [
+                        item for item in loosened if not item.startswith("risk.composable_rules:")
+                    ]
+                    if len(non_rule_loosened) < len(loosened):
+                        loosened = non_rule_loosened
+                        warnings.append(
+                            "Syntactic composable_rules diff verified semantically tighten-only by Z3 SMT-04."
+                        )
+                elif smt_04 is not None and not smt_04.passed:
+                    if "smt.SMT-04" not in "\n".join(loosened):
+                        loosened.append("smt.SMT-04: Policy loosened relative to baseline (Z3 counterexample found)")
+        else:
+            warnings.append(
+                "--smt requested, but z3-solver is not installed; install with `pip install 'clearfills[smt]'` "
+                "or run `uvx --with z3-solver clearfills prove --smt`. Reporting schema_diff_and_probe_suite."
+            )
+            smt_payload = {
+                "available": False,
+                "requested": True,
+                "error": "z3-solver is not installed",
+            }
+
+    tighten_only = len(loosened) == 0
+    valid = bool(tighten_only and passed_count == total_count and smt_passed)
+
+    out: dict[str, Any] = {
         "valid": valid,
         "schema_valid": True,
         "tighten_only": tighten_only,
+        "proof_mode": proof_mode,
+        "proof_scope": proof_scope,
         "loosened_fields": loosened,
         "errors": [],
         "warnings": warnings,
@@ -1049,6 +1112,9 @@ def validate_and_prove_policy(
         "checks": checks,
         "policy_sha256": policy_sha256,
     }
+    if smt_payload is not None:
+        out["smt"] = smt_payload
+    return out
 
 
 def _resolve_mapped_arg_key(tool_spec: Mapping[str, Any], *candidates: str, default: str) -> str:
@@ -1479,6 +1545,7 @@ def validate_adapter_spec(
         "schema_valid": True,
         "schema": spec.schema_id,
         "venue": adapter.venue,
+        "upstream_schema_sha256": spec.upstream_schema_sha256,
         "order_tools": sorted(adapter._order_tools.keys()),
         "read_tools": read_tools,
         "cancel_tools": sorted(adapter._cancel_tools.keys()),

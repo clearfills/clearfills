@@ -1,0 +1,72 @@
+# ClearFills Declarative MCP Adapter Spec: Alpaca Trading MCP v2
+# Note: ClearFills also ships a built-in native `--adapter alpaca` with bracket-structure checks;
+# use this declarative YAML spec when you want explicit tool pinning or custom field overrides.
+# Verify offline:
+#   clearfills validate-adapter examples/adapters/alpaca_mcp.yaml
+# Run proxy:
+#   clearfills proxy --adapter config --adapter-config examples/adapters/alpaca_mcp.yaml --upstream "uvx alpaca-mcp-server"
+
+schema: clearfills.adapter/v1
+venue: alpaca
+venue_type: EQUITY
+
+# Optional integrity pin: populate via `clearfills proxy --inspect "uvx alpaca-mcp-server"`
+# upstream_schema_sha256: "<64-char sha256 from tools/list>"
+
+tools:
+  place_stock_order:
+    symbol: symbol
+    side: side
+    qty: quantity
+    limit_price: limit_price
+    stop_price: stop_loss.stop_price
+    target_price: take_profit.limit_price
+    order_type: order_type
+    time_in_force: time_in_force
+    outside_rth: extended_hours
+    side_map:
+      buy: BUY
+      sell: SELL
+    order_type_map:
+      limit: limit
+      market: market
+      stop: stop
+      stop_limit: stop_limit
+
+read_tools:
+  account: get_account_info
+  positions: get_all_positions
+  order_lookup:
+    tool: get_order_by_id
+    order_id_arg: order_id
+  orders: get_orders
+  passthrough:
+    - get_stock_quote
+    - get_stock_bars
+    - get_asset
+    - get_clock
+    - get_calendar
+
+cancel_tools:
+  cancel_order_by_id:
+    order_id: order_id
+    lookup_order_id_arg: order_id
+
+blocked_tools:
+  - replace_order_by_id
+  - cancel_all_orders
+  - close_position
+  - close_all_positions
+  - exercise_options_position
+  - place_multi_leg_option_order
+
+account_fields:
+  nav_usd: equity
+  cash_usd: cash
+  account_id: account_number
+
+positions_fields:
+  symbol: symbol
+  qty: qty
+  current_price: current_price
+  avg_entry_price: avg_entry_price

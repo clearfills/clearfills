@@ -1,0 +1,66 @@
+# ClearFills Declarative MCP Adapter Spec: Kalshi Prediction Market MCP
+# Verify offline:
+#   clearfills validate-adapter examples/adapters/kalshi_mcp.yaml
+# Run proxy:
+#   clearfills proxy --adapter config --adapter-config examples/adapters/kalshi_mcp.yaml --upstream "<kalshi-mcp-cmd>"
+
+schema: clearfills.adapter/v1
+venue: kalshi
+venue_type: PREDICTION_MARKET
+
+# Optional integrity pin: populate via `clearfills proxy --inspect "<cmd>"`
+# upstream_schema_sha256: "<64-char sha256 from tools/list>"
+
+tools:
+  create_order:
+    symbol: ticker
+    side: action
+    qty: count
+    limit_price: yes_price
+    order_type: type
+    # Kalshi contract prices are integer cents (1..99) -> scale 0.01 converts to USD ($0.01..$0.99)
+    price_scale: 0.01
+    time_in_force: time_in_force
+    side_map:
+      buy: BUY
+      sell: SELL
+    order_type_map:
+      limit: limit
+      market: market
+
+read_tools:
+  account: get_balance
+  positions: get_positions
+  order_lookup:
+    tool: get_order
+    order_id_arg: order_id
+  orders: get_orders
+  passthrough:
+    - get_market
+    - get_markets
+    - get_orderbook
+    - get_event
+    - get_series
+
+cancel_tools:
+  cancel_order:
+    order_id: order_id
+    lookup_order_id_arg: order_id
+
+blocked_tools:
+  - amend_order
+  - decrease_order
+  - batch_create_orders
+  - batch_cancel_orders
+  - withdraw_funds
+
+account_fields:
+  nav_usd: portfolio_value
+  cash_usd: balance
+  account_id: member_id
+
+positions_fields:
+  symbol: market_ticker
+  qty: position
+  current_price: market_exposure
+  avg_entry_price: avg_price

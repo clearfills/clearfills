@@ -22,17 +22,17 @@ ClearFills is organized around **4 surfaces** matching how a human oversees auto
 
 ## 2. Connect Your AI Agent (Remote MCP, Zero Install)
 
-Copy your API key from **Rules → API Keys** and add the hosted Streamable-HTTP MCP server (`https://clearfills-api.fly.dev/mcp`):
+Copy your API key from **Rules → API Keys** and add the hosted Streamable-HTTP MCP server (`https://api.clearfills.com/mcp`):
 
 - **Supported today (Bearer auth):** Claude Code, Codex, Cursor, Windsurf.
-- **Discovery endpoint:** `https://clearfills-api.fly.dev/.well-known/oauth-protected-resource`
+- **Discovery endpoint:** `https://api.clearfills.com/.well-known/oauth-protected-resource`
 
 ```json
 {
   "mcpServers": {
     "clearfills": {
       "type": "http",
-      "url": "https://clearfills-api.fly.dev/mcp",
+      "url": "https://api.clearfills.com/mcp",
       "headers": {
         "Authorization": "Bearer cf_sk_..."
       }

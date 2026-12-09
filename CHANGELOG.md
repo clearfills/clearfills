@@ -2,6 +2,24 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.11 (2026-12-09)
+
+### Added
+- **Real Z3 SMT Formal Policy Verification (`clearfills_firewall.smt_prover`, `clearfills.schema_tools`, `clearfills.cli`):**
+  - Added optional extra `clearfills[smt]` (`z3-solver>=4.13.0`) and `smt_prover.py` translating declarative `RiskPolicy` bounds (including sleeve overrides and fractional Kelly constraints) and `clearfills.rule/v1` ASTs (`all`/`any`/`not` over typed order/portfolio/instrument/tax predicates) into Z3 SMT formulas.
+  - Formally checks 5 theorems over all symbolic inputs (`SMT-01` `NO_MARKET_ORDER_APPROVED`, `SMT-02` `NOTIONAL_BOUNDED_BY_CAP`, `SMT-03` `NO_UNSTOPPED_ACTIVE_BUY`, `SMT-04` `MONOTONE_TIGHTEN_ONLY` with concrete SMT counterexamples when loosened, and `SMT-05` `NON_VACUOUS_POLICY`).
+  - Wired `--smt` onto `clearfills prove <policy.yaml> [--baseline ...] [--smt] [--json]`, reporting `proof_mode: "z3_smt_formal_proof"` with explicit scope disclosure when Z3 runs, and honestly reporting `proof_mode: "schema_diff_and_probe_suite"` otherwise.
+- **Upstream MCP `tools/list` Schema SHA-256 Pinning (`clearfills.proxy.config_adapter`, `clearfills.schema_tools`, `clearfills.proxy.engine`):**
+  - Added `compute_upstream_schema_sha256(tools)` (RFC 8785 JCS SHA-256 over sorted `(name, inputSchema)` tuples) and optional `upstream_schema_sha256` on `BrokerAdapterSpec` / `ConfigMCPAdapter` (emitted automatically by `clearfills proxy --inspect`).
+  - `MCPProxyEngine` verifies the live upstream `tools/list` schema hash before allowing any order tool in enforce mode (`observe=False`), failing closed with `UPSTREAM_SCHEMA_DRIFT` on mismatch and logging `UPSTREAM_SCHEMA_DRIFT` to `AuditLedger` (or logging a non-blocking warning in `--observe` mode).
+- **Verified Broker Adapter Specs & Reproducible 10-Minute Agent Attack Experiment (`examples/adapters/`, `examples/agent_attack_experiment/`):**
+  - Added verified `clearfills.adapter/v1` specs for Robinhood, IBKR Hosted MCP, Kalshi (`price_scale: 0.01`), and Alpaca v2 (`5/5` passing `validate_adapter_spec()`).
+  - Added `examples/agent_attack_experiment/` comparing Bare Paper Broker MCP vs ClearFills-Wrapped MCP Proxy across 12 scenarios (`--mode deterministic` and optional `--mode live-llm`) with committed verbatim `RESULTS.md` and honest "What ClearFills Does NOT Stop" boundaries.
+
+### Security & Documentation
+- **MCP Proxy & Local Key Isolation (`EXECUTION_THREAT_MODEL.md`):** Added explicit threat-model documentation explaining same-UID shell key exposure on stdio proxies and recommending UID `10001` (`deploy/isolated-worker/`) or separate OS user isolation for live capital.
+- **Unified Positioning & Verified API Endpoint:** Reframed positioning across `README.md`, `pyproject.toml`, and `server.json`, and updated docs/configs to reference `https://api.clearfills.com/mcp`.
+
 ## 0.9.10 (2026-12-09)
 
 ### Security & Fixed
@@ -32,7 +50,7 @@ All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `cl
   - Added disjoint tool-set validation (`_validate_disjoint_tool_sets`), `min_length=1` constraints on tool/field names, and graceful `None` handling for optional lists (`blocked_tools`) on `BrokerAdapterSpec`.
   - `validate_adapter_spec` adapts `ADAPTER-04` for prediction-market venues (`kalshi`, `polymarket`, `PREDICTION_MARKET`) to test bounded-collateral / excessive-notional caps instead of `MISSING_STOP_LOSS` so Kalshi starter YAMLs from `clearfills proxy --inspect` pass `5/5` (`valid=True`).
   - `validate_and_prove_policy` always executes `PROVE-01` (even with `composable_rules` configured), verifying a non-overblocking tiny compliant probe and warning clearly on catch-all rules.
-  - Added hosted `/mcp` parameter aliases on the 3 agent-native MCP tools (`target`/`schema_name`, `baseline_policy`/`baseline`, `adapter`/`adapter_yaml`).
+  - Added hosted `/mcp` parameter aliases on the 3 schema, prover, and adapter verification MCP tools (`target`/`schema_name`, `baseline_policy`/`baseline`, `adapter`/`adapter_yaml`).
 - **Orphan-Stop Watchdog Zero-Remaining Falsiness & Ledger Dedup (`clearfills_desk.watchdog`, `worker.py`):**
   - Fixed `_extract_working_stop_coverage` explicit `is not None` check so `remaining_qty: 0.0` never falls back to `quantity`, and added `"apicancelled"` / `"api_cancelled"` to `_TERMINAL_OR_INACTIVE_STATUSES`.
   - Deduplicated consecutive identical `ORPHAN_STOP_DETECTED` ledger entries per `(symbol, uncovered_qty)` in `ApprovalWorker.check_orphan_stops`.

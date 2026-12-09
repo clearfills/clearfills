@@ -86,6 +86,13 @@ from .rule_ast import (
     evaluate_rule_ast,
 )
 from .server import FirewallService, create_app
+from .smt_prover import (
+    SMT_PROOF_SCOPE,
+    SMTProofReport,
+    SMTTheoremResult,
+    is_z3_available,
+    prove_policy_smt,
+)
 
 __all__ = [
     "ALLOWED_RULE_FIELDS",
@@ -130,6 +137,9 @@ __all__ = [
     "RiskProfilePreset",
     "RuleMatch",
     "RuleNode",
+    "SMTProofReport",
+    "SMTTheoremResult",
+    "SMT_PROOF_SCOPE",
     "SUITE_TITLE",
     "SelfTestCheck",
     "Side",
@@ -157,9 +167,11 @@ __all__ = [
     "get_calendar",
     "handle_jsonrpc_request",
     "heartbeat_block_reason",
+    "is_z3_available",
     "list_risk_profiles",
     "loosened_fields",
     "policy_from_profile",
+    "prove_policy_smt",
     "read_heartbeat_file",
     "run_policy_regression_suite",
     "run_safety_benchmark",

@@ -123,8 +123,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Strictly validate a RiskPolicy YAML or JSON object, compute a monotone tighten-only "
             "diff against an optional baseline policy (or RiskPolicy defaults), and run the "
-            "deterministic adversarial prover (market orders, fat-finger notional, missing stops, "
-            "blocked symbols, shorting, composable rules)."
+            "deterministic policy prover (market orders, fat-finger notional, missing stops, "
+            "blocked symbols, shorting, composable rules, and optional Z3 SMT formal proof)."
         ),
         "inputSchema": {
             "type": "object",
@@ -137,6 +137,11 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "baseline": {
                     "description": "Optional alias for 'baseline_policy'.",
+                },
+                "smt": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "When true and z3-solver is installed, run Z3 SMT formal proofs over declarative policy bounds and clearfills.rule/v1 ASTs.",
                 },
             },
             "required": ["policy"],
@@ -504,7 +509,7 @@ def _handle_schema_tool_call(
     tool_name: str,
     arguments: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
-    """Handle deterministic agent-native schema, policy prover, and adapter verification tools."""
+    """Handle deterministic JSON Schema, policy prover, and adapter verification tools."""
     if tool_name not in {"get_clearfills_schemas", "validate_and_prove_policy", "validate_adapter_spec"}:
         return None
     try:
@@ -546,7 +551,8 @@ def _handle_schema_tool_call(
             if arguments.get("baseline_policy") is not None
             else arguments.get("baseline")
         )
-        return _tool_result(validate_and_prove_policy(raw_policy, baseline_policy=baseline))
+        use_smt = bool(arguments.get("smt", False))
+        return _tool_result(validate_and_prove_policy(raw_policy, baseline_policy=baseline, smt=use_smt))
 
     raw_adapter = (
         arguments["adapter"]

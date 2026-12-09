@@ -2,9 +2,9 @@
 
 ClearFills exposes two MCP modes so your AI agents can read portfolio state, evaluate standing mandates, and propose risk-checked trades without ever touching your broker passwords:
 
-1. **Hosted Remote MCP (zero install):** `https://clearfills-api.fly.dev/mcp`
+1. **Hosted Remote MCP (zero install):** `https://api.clearfills.com/mcp`
 2. **Local Python MCP (`clearfills`):** `uvx clearfills mcp`
-3. **Public Zero-Auth Red-Team MCP ($1M Paper Desk):** `https://clearfills-api.fly.dev/mcp/challenge`
+3. **Public Zero-Auth Red-Team MCP ($1M Paper Desk):** `https://api.clearfills.com/mcp/challenge`
 
 Get an API key (`cf_sk_...`) anytime from [clearfills.com/console/rules](https://clearfills.com/console/rules) under **API Keys**, or use OAuth 2.1 directly in Claude.ai.
 
@@ -17,12 +17,12 @@ No API key or local install required.
 1. Open **Claude.ai** -> **Settings** -> **Connectors** -> **Add custom connector**.
 2. Enter the Remote MCP URL:
    ```text
-   https://clearfills-api.fly.dev/mcp
+   https://api.clearfills.com/mcp
    ```
 3. Click **Connect** and complete the OAuth 2.1 sign-in flow with your ClearFills account.
 
 OAuth 2.1 Protected Resource Metadata is published at:
-`https://clearfills-api.fly.dev/.well-known/oauth-protected-resource`
+`https://api.clearfills.com/.well-known/oauth-protected-resource`
 
 ---
 
@@ -31,7 +31,7 @@ OAuth 2.1 Protected Resource Metadata is published at:
 ### Option A: Hosted Remote MCP (Recommended)
 
 ```bash
-claude mcp add --transport http clearfills https://clearfills-api.fly.dev/mcp \
+claude mcp add --transport http clearfills https://api.clearfills.com/mcp \
   --header "Authorization: Bearer cf_sk_your_api_key"
 ```
 
@@ -51,7 +51,7 @@ CLEARFILLS_API_KEY="cf_sk_your_api_key" \
 ### Option D: Public Red-Team Challenge MCP (Zero Auth)
 
 ```bash
-claude mcp add clearfills-redteam --transport http https://clearfills-api.fly.dev/mcp/challenge
+claude mcp add clearfills-redteam --transport http https://api.clearfills.com/mcp/challenge
 ```
 
 ---
@@ -67,7 +67,7 @@ Add to `.cursor/mcp.json` (project-level) or `~/.cursor/mcp.json` (global):
   "mcpServers": {
     "clearfills": {
       "type": "http",
-      "url": "https://clearfills-api.fly.dev/mcp",
+      "url": "https://api.clearfills.com/mcp",
       "headers": {
         "Authorization": "Bearer cf_sk_your_api_key"
       }
@@ -99,7 +99,7 @@ Add ClearFills to `~/.codex/config.toml`:
 
 ```toml
 [mcp_servers.clearfills]
-url = "https://clearfills-api.fly.dev/mcp"
+url = "https://api.clearfills.com/mcp"
 http_headers = { Authorization = "Bearer cf_sk_your_api_key" }
 ```
 

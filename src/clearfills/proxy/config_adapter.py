@@ -18,6 +18,8 @@ from clearfills_firewall import (
     Side,
     TradeProposal,
     VenueType,
+    canonical_json,
+    canonical_sha256,
 )
 from clearfills_firewall.market_calendar import MarketCalendarUnknownError
 from pydantic import ValidationError
@@ -148,6 +150,35 @@ def _parse_order_lookup_spec(raw: Any) -> tuple[list[str], dict[str, str]]:
     return tools, id_args
 
 
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+
+def compute_upstream_schema_sha256(tools: list[dict[str, Any]]) -> str:
+    """Compute canonical RFC 8785 JCS SHA-256 over sorted `(name, inputSchema)` tool tuples."""
+    entries: list[tuple[str, str, list[Any]]] = []
+    for tool in tools:
+        if not isinstance(tool, dict):
+            continue
+        raw_name = tool.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        name = raw_name.strip()
+        raw_schema = tool.get("inputSchema")
+        input_schema: dict[str, Any] = dict(raw_schema) if isinstance(raw_schema, dict) else {}
+        entries.append((name, canonical_json(input_schema), [name, input_schema]))
+    entries.sort(key=lambda item: (item[0], item[1]))
+    canonical_tuples = [item[2] for item in entries]
+    return canonical_sha256(canonical_tuples)
+
+
+def _normalize_optional_sha256(raw: Any) -> Optional[str]:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not _SHA256_HEX_RE.match(raw.strip()):
+        raise ValueError("upstream_schema_sha256 must be a 64-character hexadecimal SHA-256 digest.")
+    return raw.strip().lower()
+
+
 class ConfigMCPAdapter(UpstreamMCPAdapter):
     """Declarative YAML adapter mapping arbitrary upstream broker MCP tools to ClearFills models."""
 
@@ -160,6 +191,9 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         self.config = dict(config)
         self.venue = str(config.get("venue") or "custom").strip().lower() or "custom"
         self.default_venue_type = _coerce_venue_type(config.get("venue_type"), VenueType.EQUITY)
+        self.upstream_schema_sha256: Optional[str] = _normalize_optional_sha256(
+            config.get("upstream_schema_sha256")
+        )
 
         raw_tools = config.get("tools") or {}
         if not isinstance(raw_tools, dict) or not raw_tools:
@@ -1049,8 +1083,10 @@ def generate_starter_adapter_yaml(
                 detected_order_id_arg = first_lookup_props[cand]
                 break
 
+    schema_sha256 = compute_upstream_schema_sha256(tools)
     doc: dict[str, Any] = {
         "venue": venue_guess,
+        "upstream_schema_sha256": schema_sha256,
         "tools": order_mappings,
     }
     read_section: dict[str, Any] = {}

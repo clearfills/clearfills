@@ -1,0 +1,67 @@
+# ClearFills Declarative MCP Adapter Spec: Robinhood Agentic Trading MCP (Equities)
+# Verify offline:
+#   clearfills validate-adapter examples/adapters/robinhood_mcp.yaml
+# Run proxy:
+#   clearfills proxy --adapter config --adapter-config examples/adapters/robinhood_mcp.yaml --upstream "<robinhood-mcp-cmd>"
+
+schema: clearfills.adapter/v1
+venue: robinhood
+venue_type: EQUITY
+
+# Optional integrity pin: populate via `clearfills proxy --inspect "<cmd>"`
+# upstream_schema_sha256: "<64-char sha256 from tools/list>"
+
+tools:
+  place_equity_order:
+    symbol: symbol
+    side: side
+    qty: quantity
+    limit_price: limit_price
+    stop_price: stop_price
+    target_price: take_profit_price
+    order_type: order_type
+    time_in_force: time_in_force
+    outside_rth: extended_hours
+    side_map:
+      buy: BUY
+      sell: SELL
+    order_type_map:
+      limit: limit
+      market: market
+      stop: stop
+      stop_limit: stop_limit
+
+read_tools:
+  account: get_account_profile
+  positions: get_equity_positions
+  order_lookup:
+    tool: get_equity_order
+    order_id_arg: order_id
+  orders: list_equity_orders
+  passthrough:
+    - get_stock_quote
+    - get_market_hours
+    - search_instruments
+
+cancel_tools:
+  cancel_equity_order:
+    order_id: order_id
+    lookup_order_id_arg: order_id
+
+blocked_tools:
+  - place_option_strategy
+  - place_crypto_market_order
+  - replace_equity_order
+  - close_all_positions
+  - initiate_ach_transfer
+
+account_fields:
+  nav_usd: equity
+  cash_usd: cash_available_for_withdrawal
+  account_id: account_number
+
+positions_fields:
+  symbol: symbol
+  qty: quantity
+  current_price: current_price
+  avg_entry_price: average_buy_price

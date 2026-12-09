@@ -448,6 +448,10 @@ class MCPProxyEngine:
             on_notification if on_notification is not None else on_upstream_notification
         )
         self._available_tools: set[str] = set()
+        self._tools_discovered: bool = False
+        self._upstream_schema_sha256: Optional[str] = None
+        self._upstream_schema_discovery_error: Optional[str] = None
+        self._logged_observe_drift_hashes: set[str] = set()
         self._principal: Optional[dict[str, Any]] = None
         self._upstream_initialized: bool = False
         self._last_seen_prices: dict[str, float] = {}
@@ -485,17 +489,114 @@ class MCPProxyEngine:
         }
         return self._require_upstream().send_request(req, on_notification=self._on_upstream_notification)
 
-    def _discover_tools_if_needed(self) -> None:
-        if self._available_tools:
+    def _record_discovered_tools(self, tools: Any) -> None:
+        from .config_adapter import compute_upstream_schema_sha256
+
+        self._tools_discovered = True
+        self._upstream_schema_discovery_error = None
+        if not isinstance(tools, list):
+            self._upstream_schema_sha256 = compute_upstream_schema_sha256([])
+            return
+        for tool in tools:
+            if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+                self._available_tools.add(tool["name"])
+        self._upstream_schema_sha256 = compute_upstream_schema_sha256(tools)
+
+    def _discover_tools_if_needed(self, *, force_refresh: bool = False) -> None:
+        if self._tools_discovered and not force_refresh:
             return
         resp = self._require_upstream().send_request(
             {"jsonrpc": "2.0", "id": f"__clearfills_tools_{uuid4().hex[:8]}", "method": "tools/list", "params": {}},
             on_notification=self._on_upstream_notification,
         )
+        if "error" in resp:
+            self._upstream_schema_discovery_error = str((resp.get("error") or {}).get("message") or "tools/list error")
+            self._upstream_schema_sha256 = None
+            return
         tools = ((resp.get("result") or {}).get("tools")) or []
-        for tool in tools:
-            if isinstance(tool, dict) and isinstance(tool.get("name"), str):
-                self._available_tools.add(tool["name"])
+        self._record_discovered_tools(tools)
+
+    def _verify_upstream_schema_pin(self, tool_name: str, *, latency_ms: float = 0.0) -> Optional[dict[str, Any]]:
+        """Verify live upstream `tools/list` matches pinned `upstream_schema_sha256` before order tools."""
+        pinned = getattr(self.adapter, "upstream_schema_sha256", None)
+        if not pinned or self.upstream is None:
+            return None
+
+        try:
+            self._discover_tools_if_needed(force_refresh=True)
+        except Exception as exc:
+            self._upstream_schema_discovery_error = str(exc)
+            self._upstream_schema_sha256 = None
+
+        actual = self._upstream_schema_sha256
+        if self._upstream_schema_discovery_error or actual is None:
+            detail = self._upstream_schema_discovery_error or "missing tools/list response"
+            reason = (
+                f"Failed to verify live upstream tools/list against pinned upstream_schema_sha256 "
+                f"({pinned[:12]}...): {detail} (fail closed)."
+            )
+        elif hmac.compare_digest(actual, pinned):
+            return None
+        else:
+            reason = (
+                f"Upstream MCP tools/list schema SHA-256 drifted from pinned adapter hash "
+                f"(expected={pinned}, actual={actual}). Re-audit tools with `clearfills proxy --inspect`."
+            )
+
+        if self.observe:
+            drift_key = f"{pinned}:{actual or 'error'}"
+            if drift_key not in self._logged_observe_drift_hashes:
+                self._logged_observe_drift_hashes.add(drift_key)
+                self._stderr.write(f"[clearfills-proxy] WARNING: UPSTREAM_SCHEMA_DRIFT (--observe): {reason}\n")
+                self._stderr.flush()
+                self.service.ledger.append(
+                    event_type="UPSTREAM_SCHEMA_DRIFT",
+                    actor=self._agent_id(),
+                    payload={
+                        "tool_name": tool_name,
+                        "venue": self.adapter.venue,
+                        "expected_schema_sha256": pinned,
+                        "actual_schema_sha256": actual,
+                        "observe_only": True,
+                        "blocked": False,
+                        "reason_codes": ["UPSTREAM_SCHEMA_DRIFT"],
+                        "reasons": [reason],
+                        **({"principal": dict(self._principal)} if self._principal else {}),
+                    },
+                )
+            return None
+
+        entry = self.service.ledger.append(
+            event_type="UPSTREAM_SCHEMA_DRIFT",
+            actor=self._agent_id(),
+            payload={
+                "tool_name": tool_name,
+                "venue": self.adapter.venue,
+                "expected_schema_sha256": pinned,
+                "actual_schema_sha256": actual,
+                "observe_only": False,
+                "blocked": True,
+                "approved": False,
+                "reason_codes": ["UPSTREAM_SCHEMA_DRIFT"],
+                "reasons": [reason],
+                **({"principal": dict(self._principal)} if self._principal else {}),
+            },
+        )
+        return _tool_result(
+            {
+                "clearfills_status": "VETOED",
+                "approved": False,
+                "reason_codes": ["UPSTREAM_SCHEMA_DRIFT"],
+                "reasons": [reason],
+                "expected_schema_sha256": pinned,
+                "actual_schema_sha256": actual,
+                "latency_ms": round(latency_ms, 3),
+                "ledger_seq": entry.seq,
+                "ledger_entry_hash": entry.entry_hash,
+                "message": "Blocked locally by ClearFills pre-trade firewall; order was NOT sent to upstream broker.",
+            },
+            is_error=True,
+        )
 
     def _hydrate_from_upstream(self) -> None:
         self._discover_tools_if_needed()
@@ -1463,6 +1564,7 @@ class MCPProxyEngine:
 
         if self.observe:
             t0 = time.perf_counter()
+            self._verify_upstream_schema_pin(tool_name)
             if self.portfolio_provider.needs_hydration(now, max_age) and self.auto_hydrate:
                 try:
                     self._hydrate_from_upstream()
@@ -1525,6 +1627,10 @@ class MCPProxyEngine:
                 proposal=proposal,
                 decision=decision,
             )
+
+        drift_err = self._verify_upstream_schema_pin(tool_name)
+        if drift_err is not None:
+            return _jsonrpc_result(req_id, drift_err)
 
         if self.portfolio_provider.needs_hydration(now, max_age):
             if self.auto_hydrate:
@@ -1856,6 +1962,16 @@ class MCPProxyEngine:
                 self._require_upstream().send_notification({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
                 self._upstream_initialized = True
 
+            drift_err = self._verify_upstream_schema_pin(held.tool_name)
+            if drift_err is not None:
+                self.held_store.release_claim(hold_id)
+                return {
+                    "confirmed": False,
+                    "hold_id": hold_id,
+                    "reason_codes": ["UPSTREAM_SCHEMA_DRIFT"],
+                    "reasons": ["Upstream MCP tools/list schema drifted from pinned adapter hash (fail closed)."],
+                }
+
             if self.auto_hydrate:
                 self._hydrate_from_upstream()
             if self.allow_unhydrated and self.portfolio_provider.needs_hydration(
@@ -2136,10 +2252,9 @@ class MCPProxyEngine:
 
         if method == "tools/list":
             resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
-            tools = ((resp.get("result") or {}).get("tools")) or []
-            for tool in tools:
-                if isinstance(tool, dict) and isinstance(tool.get("name"), str):
-                    self._available_tools.add(tool["name"])
+            if "error" not in resp:
+                tools = ((resp.get("result") or {}).get("tools")) or []
+                self._record_discovered_tools(tools)
             return resp
 
         if method == "tools/call":
@@ -2328,6 +2443,10 @@ def build_proxy_report(state_dir: str | Path) -> dict[str, Any]:
             codes = list(p.get("reason_codes") or [])
             for code in codes:
                 reason_counts[str(code)] = reason_counts.get(str(code), 0) + 1
+        elif et == "UPSTREAM_SCHEMA_DRIFT":
+            if p.get("blocked"):
+                enforced_veto_count += 1
+                reason_counts["UPSTREAM_SCHEMA_DRIFT"] = reason_counts.get("UPSTREAM_SCHEMA_DRIFT", 0) + 1
         elif et == "UPSTREAM_ORDER_DISPATCHED":
             enforced_dispatched_count += 1
             enforced_dispatched_exposure += _payload_exposure_usd(p)

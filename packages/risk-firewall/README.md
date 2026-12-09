@@ -22,7 +22,7 @@ clearfills-firewall-mcp
 CLEARFILLS_API_KEY="cf_sk_..." clearfills-firewall-mcp --cloud
 ```
 
-Or connect directly to the hosted Streamable-HTTP MCP endpoint at `https://clearfills-api.fly.dev/mcp` with `Authorization: Bearer cf_sk_...` (no local install required).
+Or connect directly to the hosted Streamable-HTTP MCP endpoint at `https://api.clearfills.com/mcp` with `Authorization: Bearer cf_sk_...` (no local install required).
 
 ## Key Features (`v0.4.0`)
 

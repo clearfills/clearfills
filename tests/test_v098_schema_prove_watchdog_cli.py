@@ -1,4 +1,4 @@
-"""Tests for v0.9.8 agent-native schemas, policy prover, adapter verifier, and watchdog CLI."""
+"""Tests for v0.9.8 strict JSON Schemas, policy prover, adapter verifier, and watchdog CLI."""
 
 from __future__ import annotations
 

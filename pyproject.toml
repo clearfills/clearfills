@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "clearfills"
-version = "0.9.10"
-description = "Deterministic Ed25519 pre-trade risk firewall, MCP server, and IBKR execution guard for AI trading agents (clearfills.com)"
+version = "0.9.11"
+description = "Pre-trade risk checks for AI agents. Your broker caps how much an agent can lose. ClearFills decides which orders it may send."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.11"
@@ -50,10 +50,14 @@ server = [
     "fastapi>=0.111.0",
     "uvicorn>=0.30.0",
 ]
+smt = [
+    "z3-solver>=4.13.0",
+]
 all = [
     "ib-async>=1.0.0",
     "fastapi>=0.111.0",
     "uvicorn>=0.30.0",
+    "z3-solver>=4.13.0",
 ]
 dev = [
     "pytest>=8.0.0",
