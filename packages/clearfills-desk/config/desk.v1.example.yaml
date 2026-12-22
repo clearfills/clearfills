@@ -35,6 +35,9 @@ risk:
   allow_shorting: false
   allow_market_orders: false
   allow_margin: false
+  allow_reducing_exits_when_kill_switch_tripped: false
+  allow_market_orders_for_reducing_exits: false
+  exempt_reducing_exits_from_notional_cap: false
   max_prediction_market_exposure_pct: 15.0
   fractional_kelly_multiplier: 0.25
   max_kelly_confidence: 0.75
