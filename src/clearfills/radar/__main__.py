@@ -16,7 +16,23 @@ def cli() -> None:
     """Daily Opportunity Radar CLI."""
 
 
+def _workspace(workspace_root: str | None, user: str | None):
+    if not workspace_root and not user:
+        return None
+    if not (workspace_root and user):
+        raise click.UsageError("--workspace-root and --user must be given together")
+    from clearfills.workspace import UserContentStore
+
+    return UserContentStore(Path(workspace_root)).for_user(user, ensure=True)
+
+
+_WS_ROOT_OPT = click.option("--workspace-root", default=None, help="UserContentStore base directory")
+_WS_USER_OPT = click.option("--user", default=None, help="User ID whose workspace to read/write")
+
+
 @cli.command("run")
+@_WS_ROOT_OPT
+@_WS_USER_OPT
 @click.option("--date", "as_of_str", default=None, help="As-of date YYYY-MM-DD (default: today)")
 @click.option("--weights", "weights_path", default=None, help="Optional weights JSON path")
 @click.option("--output-dir", default=None, help="Override output directory")
@@ -27,6 +43,8 @@ def cli() -> None:
 @click.option("--no-watchlist-hook", is_flag=True, help="Do not update desk/watchlists/radar_latest.*")
 @click.option("--json", "as_json", is_flag=True, help="Print JSON summary to stdout")
 def run_cmd(
+    workspace_root: str | None,
+    user: str | None,
     as_of_str: str | None,
     weights_path: str | None,
     output_dir: str | None,
@@ -39,7 +57,9 @@ def run_cmd(
 ) -> None:
     """Run the daily Opportunity Radar and write YYYYMMDD.json + YYYYMMDD.md."""
     as_of = date.fromisoformat(as_of_str) if as_of_str else date.today()
+    ws = _workspace(workspace_root, user)
     report = run_daily_radar(
+        workspace=ws,
         as_of=as_of,
         weights_path=weights_path,
         output_dir=Path(output_dir) if output_dir else None,
@@ -68,10 +88,12 @@ def run_cmd(
 
 
 @cli.command("watchlist")
+@_WS_ROOT_OPT
+@_WS_USER_OPT
 @click.option("--json", "as_json", is_flag=True)
-def watchlist_cmd(as_json: bool) -> None:
+def watchlist_cmd(workspace_root: str | None, user: str | None, as_json: bool) -> None:
     """Inspect the latest downstream agent radar watchlist hook."""
-    data = load_latest_radar_watchlist()
+    data = load_latest_radar_watchlist(workspace=_workspace(workspace_root, user))
     if as_json:
         click.echo(json.dumps(data, indent=2))
         return
@@ -80,5 +102,19 @@ def watchlist_cmd(as_json: bool) -> None:
         click.echo(f"  #{c['rank']:2d} {c['ticker']:6s} [{c['category']}] score={c['composite_score']:.3f}")
 
 
+def main(argv: list[str] | None = None) -> int:
+    """Entry point used by the clearfills radar command; returns a process exit code."""
+    try:
+        cli.main(args=list(argv) if argv is not None else None, prog_name="clearfills radar", standalone_mode=False)
+    except click.exceptions.Exit as exc:
+        return int(exc.exit_code)
+    except click.ClickException as exc:
+        exc.show()
+        return int(exc.exit_code)
+    except click.Abort:
+        return 1
+    return 0
+
+
 if __name__ == "__main__":
-    cli()
+    raise SystemExit(main())

@@ -18,7 +18,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
 import pandas as pd
 
@@ -70,6 +70,7 @@ def run_daily_radar(
     *,
     weights_path: str | Path | None = None,
     output_dir: Path | None = None,
+    workspace: Any | None = None,
     write_outputs: bool = True,
     update_watchlist_hook: bool = True,
     enable_social: bool = False,
@@ -82,7 +83,7 @@ def run_daily_radar(
     preloaded_prices: dict[str, pd.DataFrame] | None = None,
 ) -> RadarReport:
     """Run the full v2 Opportunity Radar strictly point-in-time as of as_of."""
-    cfg: RadarConfig = load_radar_config(weights_path)
+    cfg: RadarConfig = load_radar_config(weights_path, workspace=workspace)
     min_price = float(cfg.thresholds.get("min_price_usd", 3.0))
     min_adv = float(cfg.thresholds.get("min_adv20_usd", 5_000_000.0))
 
@@ -337,6 +338,8 @@ def run_daily_radar(
     )
 
     if write_outputs:
-        write_radar_outputs(report, output_dir=output_dir, update_watchlist_hook=update_watchlist_hook)
+        write_radar_outputs(
+            report, output_dir=output_dir, workspace=workspace, update_watchlist_hook=update_watchlist_hook
+        )
 
     return report

@@ -2154,7 +2154,11 @@ def _cmd_sleeve(extra: list[str]) -> int:
     if extra[0] == "momentum":
         from clearfills.sleeves.momentum import main as mom_main
 
-        return int(mom_main(extra[1:] or ["--help"]))
+        try:
+            return int(mom_main(extra[1:] or ["--help"]))
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"clearfills sleeve momentum: {exc}", file=sys.stderr)
+            return 2
     print(f"Unknown sleeve: {extra[0]}", file=sys.stderr)
     return 2
 
@@ -2591,8 +2595,8 @@ def build_parser() -> argparse.ArgumentParser:
         p_act = ws_sub.add_parser(act, help=desc)
         p_act.add_argument("--user", required=True, help="User ID slug")
 
-    sub.add_parser("radar", help="Run the Opportunity Radar engine (delegates args)")
-    sub.add_parser("sleeve", help="Run paper-only simulated strategy sleeves (e.g. momentum)")
+    sub.add_parser("radar", add_help=False, help="Run the Opportunity Radar engine (delegates args)")
+    sub.add_parser("sleeve", add_help=False, help="Run paper-only simulated strategy sleeves (e.g. momentum)")
 
     return parser
 

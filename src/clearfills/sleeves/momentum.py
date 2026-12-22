@@ -13,6 +13,7 @@ Hard guardrails:
 from __future__ import annotations
 
 import argparse
+import sys
 import json
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
@@ -175,7 +176,13 @@ def _read_parquet_close_on_or_before(
 ) -> tuple[float, str] | None:
     if not parquet_path.exists():
         return None
-    df = pd.read_parquet(parquet_path)
+    try:
+        import pandas as pd
+
+        df = pd.read_parquet(parquet_path)
+    except Exception:
+        # Missing pandas/pyarrow or unreadable cache file: fall through to other price sources.
+        return None
     if df.empty:
         return None
     idx = pd.to_datetime(df.index)
@@ -787,6 +794,8 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="Output directory for ledger & scorecard.")
         sp.add_argument("--price-cache-dir", type=Path, default=DEFAULT_PRICE_CACHE_DIR, help="Local parquet price cache dir.")
         sp.add_argument("--offline", action="store_true", help="Do not call yfinance; use local cache / radar snapshot only.")
+        sp.add_argument("--workspace-root", type=Path, default=None, help="UserContentStore base directory.")
+        sp.add_argument("--user", default=None, help="User ID whose workspace holds the sleeve ledger.")
         if cmd == "rebalance":
             sp.add_argument("--radar-json", type=Path, default=DEFAULT_RADAR_JSON, help="Path to radar_latest.json.")
             sp.add_argument("--capital", type=float, default=DEFAULT_INITIAL_CAPITAL, help="Initial simulated capital (Day-0 only).")
@@ -799,6 +808,14 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    ws = None
+    if args.workspace_root is not None or args.user is not None:
+        if args.workspace_root is None or args.user is None:
+            print("--workspace-root and --user must be given together", file=sys.stderr)
+            return 2
+        from clearfills.workspace import UserContentStore
+
+        ws = UserContentStore(args.workspace_root).for_user(args.user, ensure=True)
     if args.command == "rebalance":
         cfg = SleeveConfig(
             initial_capital=args.capital,
@@ -808,8 +825,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         res = rebalance_sleeve(
             args.date,
-            radar_json_path=args.radar_json,
-            state_dir=args.state_dir,
+            workspace=ws,
+            radar_json_path=None if ws is not None and args.radar_json == DEFAULT_RADAR_JSON else args.radar_json,
+            state_dir=None if ws is not None and args.state_dir == DEFAULT_STATE_DIR else args.state_dir,
             price_cache_dir=args.price_cache_dir,
             cfg=cfg,
             offline=args.offline,
@@ -826,7 +844,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "mark":
         res = mark_sleeve(
             args.date,
-            state_dir=args.state_dir,
+            workspace=ws,
+            state_dir=None if ws is not None and args.state_dir == DEFAULT_STATE_DIR else args.state_dir,
             price_cache_dir=args.price_cache_dir,
             offline=args.offline,
         )
