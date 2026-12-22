@@ -2117,6 +2117,52 @@ def _cmd_watchdog(args: argparse.Namespace) -> int:
     return 0 if result.ok else 1
 
 
+
+def _cmd_workspace(args: argparse.Namespace) -> int:
+    from clearfills.workspace import UserContentStore
+
+    store = UserContentStore(Path(args.root))
+    action = args.ws_action
+    if action == "list":
+        users = store.list_users()
+        print(json.dumps({"users": users, "count": len(users)}, indent=2))
+        return 0
+    ws = store.for_user(args.user, ensure=(action == "init"))
+    if action == "init":
+        print(json.dumps(ws.summary(), indent=2))
+        return 0
+    if action == "summary":
+        print(json.dumps(ws.summary(), indent=2))
+        return 0
+    if action == "check-hygiene":
+        issues = ws.check_hygiene()
+        print(json.dumps({"user_id": ws.user_id, "clean": not issues, "issues": issues}, indent=2))
+        return 0 if not issues else 2
+    return 1
+
+
+def _cmd_radar(extra: list[str]) -> int:
+    from clearfills.radar.__main__ import main as radar_main
+
+    return int(radar_main(extra or ["--help"]))
+
+
+def _cmd_sleeve(extra: list[str]) -> int:
+    if not extra or extra[0] in {"-h", "--help"}:
+        print("Usage: clearfills sleeve momentum [rebalance|mark] ...")
+        return 0
+    if extra[0] == "momentum":
+        from clearfills.sleeves.momentum import main as mom_main
+
+        try:
+            return int(mom_main(extra[1:] or ["--help"]))
+        except (FileNotFoundError, ValueError) as exc:
+            print(f"clearfills sleeve momentum: {exc}", file=sys.stderr)
+            return 2
+    print(f"Unknown sleeve: {extra[0]}", file=sys.stderr)
+    return 2
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="clearfills",
@@ -2537,6 +2583,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_vproof.add_argument("--tlsn-bin", type=Path, default=None, help="Explicit path to tlsn / tlsn-verifier binary.")
     p_vproof.add_argument("--json", action="store_true", help="Output structured JSON with explicit trust_level.")
 
+    ws_p = sub.add_parser("workspace", help="Manage isolated per-user ClearFills workspaces")
+    ws_p.add_argument("--root", default=".clearfills-data", help="Base directory for user workspaces")
+    ws_sub = ws_p.add_subparsers(dest="ws_action", required=True)
+    ws_sub.add_parser("list", help="List user workspaces")
+    for act, desc in [
+        ("init", "Initialize a user workspace layout"),
+        ("summary", "Print workspace metadata summary"),
+        ("check-hygiene", "Scan workspace for secrets or unmasked account IDs"),
+    ]:
+        p_act = ws_sub.add_parser(act, help=desc)
+        p_act.add_argument("--user", required=True, help="User ID slug")
+
+    sub.add_parser("radar", add_help=False, help="Run the Opportunity Radar engine (delegates args)")
+    sub.add_parser("sleeve", add_help=False, help="Run paper-only simulated strategy sleeves (e.g. momentum)")
+
     return parser
 
 
@@ -2544,7 +2605,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args, extra = parser.parse_known_args(argv)
 
-    if extra and args.command not in {"mcp", "sync", "desk"}:
+    if extra and args.command not in {"mcp", "sync", "desk", "radar", "sleeve"}:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
 
     if args.command == "desk":
@@ -2593,6 +2654,12 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_prove(args)
     if args.command == "verify-proof":
         return _cmd_verify_proof(args)
+    if args.command == "workspace":
+        return _cmd_workspace(args)
+    if args.command == "radar":
+        return _cmd_radar(extra)
+    if args.command == "sleeve":
+        return _cmd_sleeve(extra)
     return 1
 
 

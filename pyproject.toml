@@ -53,6 +53,13 @@ server = [
 smt = [
     "z3-solver>=4.13.0",
 ]
+radar = [
+    "click>=8.1.0",
+    "numpy>=1.26.0",
+    "pandas>=2.0.0",
+    "yfinance>=0.2.0",
+    "pyarrow>=14.0.0",
+]
 all = [
     "ib-async>=1.0.0",
     "fastapi>=0.111.0",
