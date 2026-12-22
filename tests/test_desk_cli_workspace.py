@@ -46,18 +46,31 @@ def _radar_payload() -> dict:
     }
 
 
+def _write_price_cache(cache_dir: Path) -> None:
+    pd = pytest.importorskip("pandas")
+    pytest.importorskip("pyarrow")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    idx = pd.to_datetime(["2026-12-16", "2026-12-17", "2026-12-18"])
+    pd.DataFrame({"Close": [598.0, 600.0, 601.0]}, index=idx).to_parquet(cache_dir / "SPY.parquet")
+    for i in range(1, 16):
+        pd.DataFrame({"Close": [49.0 + i, 50.0 + i, 50.5 + i]}, index=idx).to_parquet(cache_dir / f"STK{i:02d}.parquet")
+
+
 def test_sleeve_cli_uses_user_workspace(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    ws = UserContentStore(tmp_path).for_user("cli-user", ensure=True)
+    cache = tmp_path / "prices"
+    _write_price_cache(cache)
+    ws = UserContentStore(tmp_path / "store").for_user("cli-user", ensure=True)
     ws.put_radar_latest(_radar_payload())
-    rc = cli_main(["sleeve", "momentum", "rebalance", "--date", "2026-12-18", "--workspace-root", str(tmp_path),
-                   "--user", "cli-user", "--offline"])
+    base = ["--workspace-root", str(tmp_path / "store"), "--user", "cli-user", "--price-cache-dir", str(cache), "--offline"]
+    rc = cli_main(["sleeve", "momentum", "rebalance", "--date", "2026-12-18", *base])
     assert rc == 0
     ledger = ws.get_sleeve_ledger("momentum")
     assert ledger is not None
     assert ledger["broker_orders_placed"] == 0 and ledger["live_eligible"] is False
     assert len(ledger["positions"]) == 12
-    rc = cli_main(["sleeve", "momentum", "rebalance", "--date", "2026-12-18", "--workspace-root", str(tmp_path),
-                   "--user", "cli-user", "--offline"])
+    rc = cli_main(["sleeve", "momentum", "mark", "--date", "2026-12-18", *base])
+    assert rc == 0
+    rc = cli_main(["sleeve", "momentum", "rebalance", "--date", "2026-12-18", *base])
     assert rc == 0
     assert "already_rebalanced" in capsys.readouterr().out
 
