@@ -16,7 +16,7 @@ import argparse
 import sys
 import json
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -226,6 +226,65 @@ def _fetch_yfinance_close_on_or_before(ticker: str, as_of: date) -> tuple[float,
     if close_col.empty:
         return None
     return float(close_col.iloc[-1]), pd.Timestamp(close_col.index[-1]).strftime("%Y-%m-%d")
+
+
+class StalePriceError(ValueError):
+    """Raised by mark_sleeve(strict_prices=True) when resolved prices predate the requested close."""
+
+    def __init__(self, report: dict[str, Any]) -> None:
+        self.report = report
+        super().__init__(
+            "Stale prices for "
+            + ", ".join(f"{s['ticker']} ({s['price_date']})" for s in report["stale_details"])
+            + f"; expected close of {report['expected_price_date']}"
+        )
+
+
+def expected_close_date(as_of: date) -> date:
+    """Latest weekday on or before as_of (weekend requests expect the prior Friday close).
+
+    Exchange holidays are not modelled; a mark on a market holiday is reported as stale,
+    which is the conservative direction (it flags rather than hides old prices).
+    """
+    d = as_of
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def price_staleness(
+    as_of: date,
+    prices: dict[str, tuple[str, str]],
+) -> dict[str, Any]:
+    """Summarise whether resolved prices are older than the close expected for as_of.
+
+    prices maps ticker -> (price_date, price_source). Returns a JSON-safe report with
+    stale_prices (bool), stale_tickers, per-ticker price_as_of and max_lag_days.
+    """
+    expected = expected_close_date(as_of)
+    stale: list[dict[str, Any]] = []
+    price_as_of: dict[str, str] = {}
+    max_lag = 0
+    for sym in sorted(prices):
+        px_date, src = prices[sym]
+        price_as_of[sym] = px_date
+        try:
+            pd_ = date.fromisoformat(str(px_date))
+        except ValueError:
+            continue
+        lag = (expected - pd_).days
+        if lag > 0:
+            max_lag = max(max_lag, lag)
+            stale.append({"ticker": sym, "price_date": px_date, "price_source": src, "lag_days": lag})
+    return {
+        "requested_date": as_of.isoformat(),
+        "expected_price_date": expected.isoformat(),
+        "stale_prices": bool(stale),
+        "stale_tickers": [s["ticker"] for s in stale],
+        "stale_details": stale,
+        "price_as_of": price_as_of,
+        "max_lag_days": max_lag,
+    }
 
 
 def resolve_price(
@@ -707,8 +766,15 @@ def mark_sleeve(
     cfg: SleeveConfig = SleeveConfig(),
     price_overrides: dict[str, float] | None = None,
     offline: bool = False,
+    strict_prices: bool = False,
 ) -> dict[str, Any]:
-    """Mark-to-market existing simulated paper holdings and update the monthly SPY scorecard (idempotent)."""
+    """Mark-to-market existing simulated paper holdings and update the monthly SPY scorecard (idempotent).
+
+    If any holding or the benchmark resolves to a close older than the close expected for
+    as_of, the result carries stale_prices: true with the affected tickers, and the
+    staleness report is stored on the ledger (last_mark_prices) and history entry.
+    With strict_prices=True a stale mark raises StalePriceError before anything is written.
+    """
     dt = _parse_date(as_of)
     dt_str = dt.isoformat()
     if workspace is not None and state_dir is None:
@@ -721,13 +787,14 @@ def mark_sleeve(
             f"Paper sleeve ledger not initialized at {ledger_path}. Run 'rebalance --date {dt_str}' first."
         )
 
-    spy_px, spy_px_date, _ = resolve_price(
+    spy_px, spy_px_date, spy_px_src = resolve_price(
         cfg.benchmark,
         dt,
         price_overrides=price_overrides,
         price_cache_dir=price_cache_dir,
         offline=offline,
     )
+    resolved_prices: dict[str, tuple[str, str]] = {cfg.benchmark.upper(): (spy_px_date, spy_px_src)}
 
     updated_positions: list[dict[str, Any]] = []
     invested = 0.0
@@ -740,6 +807,7 @@ def mark_sleeve(
             price_cache_dir=price_cache_dir,
             offline=offline,
         )
+        resolved_prices[str(sym).upper()] = (px_date, px_src)
         mv = round(float(pos["shares"]) * px, 2)
         invested += mv
         updated_positions.append({
@@ -750,10 +818,15 @@ def mark_sleeve(
             "market_value": mv,
         })
 
+    staleness = price_staleness(dt, resolved_prices)
+    if strict_prices and staleness["stale_prices"]:
+        raise StalePriceError(staleness)
+
     cash = round(float(ledger["cash"]), 2)
     nav = round(invested + cash, 2)
     ledger["positions"] = updated_positions
     ledger["updated_at"] = datetime.now(timezone.utc).isoformat()
+    ledger["last_mark_prices"] = staleness
 
     existing_same_day = [h for h in ledger["history"] if h["date"] == dt_str]
     event_name = existing_same_day[0]["event"] if existing_same_day else "mark"
@@ -766,6 +839,9 @@ def mark_sleeve(
         "spy_price": round(spy_px, 4),
         "spy_price_date": spy_px_date,
         "n_positions": len(updated_positions),
+        "stale_prices": staleness["stale_prices"],
+        "stale_tickers": staleness["stale_tickers"],
+        "expected_price_date": staleness["expected_price_date"],
     }
     ledger["history"] = sorted(
         [h for h in ledger["history"] if h["date"] != dt_str] + [hist_entry],
@@ -777,6 +853,8 @@ def mark_sleeve(
     return {
         "status": "marked",
         "as_of": dt_str,
+        "stale_prices": staleness["stale_prices"],
+        "price_report": staleness,
         "ledger": ledger,
     }
 
@@ -794,6 +872,12 @@ def _build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--state-dir", type=Path, default=DEFAULT_STATE_DIR, help="Output directory for ledger & scorecard.")
         sp.add_argument("--price-cache-dir", type=Path, default=DEFAULT_PRICE_CACHE_DIR, help="Local parquet price cache dir.")
         sp.add_argument("--offline", action="store_true", help="Do not call yfinance; use local cache / radar snapshot only.")
+        if cmd == "mark":
+            sp.add_argument(
+                "--strict-prices",
+                action="store_true",
+                help="Refuse to write the mark (exit 3) if any price is older than the expected close.",
+            )
         sp.add_argument("--workspace-root", type=Path, default=None, help="UserContentStore base directory.")
         sp.add_argument("--user", default=None, help="User ID whose workspace holds the sleeve ledger.")
         if cmd == "rebalance":
@@ -842,14 +926,29 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "mark":
-        res = mark_sleeve(
-            args.date,
-            workspace=ws,
+        try:
+            res = mark_sleeve(
+                args.date,
+                workspace=ws,
+                strict_prices=args.strict_prices,
             state_dir=None if ws is not None and args.state_dir == DEFAULT_STATE_DIR else args.state_dir,
-            price_cache_dir=args.price_cache_dir,
-            offline=args.offline,
-        )
+                price_cache_dir=args.price_cache_dir,
+                offline=args.offline,
+            )
+        except StalePriceError as exc:
+            print(f"WARNING: stale prices; mark NOT written. {exc}", file=sys.stderr)
+            return 3
         s = res["ledger"]["summary"]
+        pr = res.get("price_report") or {}
+        if pr.get("stale_prices"):
+            print(
+                "WARNING: stale prices for mark "
+                + res["as_of"]
+                + f" (expected close {pr['expected_price_date']}): "
+                + ", ".join(f"{d['ticker']}@{d['price_date']}" for d in pr["stale_details"])
+                + f"; max lag {pr['max_lag_days']} day(s). NAV uses older closes.",
+                file=sys.stderr,
+            )
         print(
             f"[{res['status']}] {res['as_of']} | NAV ${s['nav']:,.2f} | Cum {s['cum_return_from_initial']:+.2%} "
             f"vs SPY {s['spy_cum_return']:+.2%} (Spread {s['cum_spread_vs_spy']:+.2%})"
