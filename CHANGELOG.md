@@ -2,6 +2,13 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.13 (2026-12-22)
+
+### Desk engines & per-user workspace
+- **Opportunity Radar, Paper Momentum Sleeve, predeclared evaluation (#17):** Migrated the user-agnostic Opportunity Radar (`clearfills.radar`), the strictly paper-only simulated momentum sleeve ledger (`clearfills.sleeves.momentum`), and COS-39 predeclared evaluation helpers (`clearfills.evidence.predeclared`) into open-core, with `clearfills radar` and `clearfills sleeve momentum` CLI commands and an optional `radar` extra (numpy, pandas, yfinance, pyarrow, click).
+- **Per-user content store (#17):** Added `clearfills.workspace` (`UserContentStore`, `UserWorkspace`) with isolated `users/<user_id>/` trees for config, receipts, evidence, radar, and paper sleeves, atomic writes, path-traversal rejection, and secret/account-masking hygiene checks; `clearfills workspace init|list|summary|check-hygiene`.
+- **Stale-price flagging (#18):** `mark_sleeve` now reports `stale_prices`, `stale_tickers`, `price_as_of`, and `max_lag_days` when resolved closes predate the expected close; the CLI prints a stale-price warning and `--strict-prices` refuses to write a stale mark (exit 3).
+
 ## 0.9.12 (2026-12-09)
 
 ### Security & Hardening
