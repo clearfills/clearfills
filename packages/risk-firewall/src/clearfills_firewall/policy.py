@@ -139,6 +139,28 @@ class RiskPolicy(BaseModel):
     allow_shorting: bool = Field(default=False)
     allow_market_orders: bool = Field(default=False)
     allow_margin: bool = Field(default=False)
+    allow_reducing_exits_when_kill_switch_tripped: bool = Field(
+        default=False,
+        description=(
+            "Allow strictly risk-reducing closes when the kill switch is explicitly tripped. "
+            "Never bypasses corrupt/missing KILL_SWITCH_FAIL_CLOSED state. Default False so a "
+            "compromised agent cannot liquidate holdings during a halt."
+        ),
+    )
+    allow_market_orders_for_reducing_exits: bool = Field(
+        default=False,
+        description=(
+            "Allow MARKET orders strictly for risk-reducing closes even when allow_market_orders=False. "
+            "Default False so prompt-injected urgent liquidation market sells remain blocked."
+        ),
+    )
+    exempt_reducing_exits_from_notional_cap: bool = Field(
+        default=False,
+        description=(
+            "Exempt strictly risk-reducing closes from max_order_notional_usd so an appreciated "
+            "position can be closed in one order (price-band deviation checks still apply). Default False."
+        ),
+    )
     max_prediction_market_exposure_pct: float = Field(default=15.0, ge=0.0, le=100.0, allow_inf_nan=False)
     fractional_kelly_multiplier: float = Field(default=0.25, gt=0.0, le=1.0, allow_inf_nan=False)
     max_kelly_confidence: float = Field(default=0.75, gt=0.0, le=1.0, allow_inf_nan=False)
@@ -526,12 +548,25 @@ def evaluate_proposal(
         reason_codes.append(code)
         reasons.append(message)
 
-    # 1. Fail-closed Kill Switch check
+    # Compute exposure-reduction classification up front so KillSwitch, order-type,
+    # notional, and entry-side breakers share one canonical definition.
+    held_qty = portfolio.held_quantity(proposal.symbol)
+    is_reducing_long = proposal.side == Side.SELL and held_qty > 0 and proposal.quantity <= held_qty
+    is_covering_short = proposal.side == Side.BUY and held_qty < 0 and proposal.quantity <= -held_qty
+    reduces_exposure = is_reducing_long or is_covering_short
+    is_flipping = (
+        (proposal.side == Side.SELL and held_qty > 0 and proposal.quantity > held_qty)
+        or (proposal.side == Side.BUY and held_qty < 0 and proposal.quantity > -held_qty)
+    )
+    metrics["reduces_exposure"] = reduces_exposure
+
+    # 1. Fail-closed Kill Switch check (corrupt/missing state always blocks; explicit trip
+    #    blocks all orders by default unless allow_reducing_exits_when_kill_switch_tripped=True)
     ks_state = kill_switch.status()
     if ks_state.tripped:
         if ks_state.corrupt_or_missing:
             add_veto("KILL_SWITCH_FAIL_CLOSED", ks_state.reason)
-        else:
+        elif not (reduces_exposure and policy.allow_reducing_exits_when_kill_switch_tripped):
             add_veto(
                 "KILL_SWITCH_TRIPPED",
                 f"Kill switch is tripped by {ks_state.actor}: {ks_state.reason}",
@@ -629,22 +664,19 @@ def evaluate_proposal(
                 )
                 break
 
-    # 3b. Order-type enforcement (LIMIT-only by default unless allow_market_orders=True)
-    if proposal.order_type != OrderType.LIMIT and not eff_allow_market_orders:
+    # 3b. Order-type enforcement (LIMIT-only by default unless allow_market_orders=True
+    #     or reducing exit with allow_market_orders_for_reducing_exits=True)
+    if (
+        proposal.order_type != OrderType.LIMIT
+        and not eff_allow_market_orders
+        and not (reduces_exposure and policy.allow_market_orders_for_reducing_exits)
+    ):
         add_veto(
             "MARKET_ORDER_FORBIDDEN",
             f"Order type '{proposal.order_type.value}' is forbidden by policy; LIMIT orders are required unless allow_market_orders=True",
         )
 
     # 4. Shorting check
-    held_qty = portfolio.held_quantity(proposal.symbol)
-    is_reducing_long = proposal.side == Side.SELL and held_qty > 0 and proposal.quantity <= held_qty
-    is_covering_short = proposal.side == Side.BUY and held_qty < 0 and proposal.quantity <= -held_qty
-    reduces_exposure = is_reducing_long or is_covering_short
-    is_flipping = (
-        (proposal.side == Side.SELL and held_qty > 0 and proposal.quantity > held_qty)
-        or (proposal.side == Side.BUY and held_qty < 0 and proposal.quantity > -held_qty)
-    )
     if proposal.side == Side.SELL and not eff_allow_shorting and held_qty < proposal.quantity:
         add_veto(
             "SHORTING_NOT_ALLOWED",
@@ -958,8 +990,10 @@ def evaluate_proposal(
             post_symbol_notional = existing_symbol_notional + order_notional_usd
             projected_gross_usd = portfolio.gross_exposure_usd + order_notional_usd + pending_gross_usd
 
-        # 8. Max order notional cap
-        if order_notional_usd > eff_max_notional:
+        # 8. Max order notional cap (optional exemption for strictly reducing closes)
+        if order_notional_usd > eff_max_notional and not (
+            reduces_exposure and policy.exempt_reducing_exits_from_notional_cap
+        ):
             add_veto(
                 "MAX_ORDER_NOTIONAL_EXCEEDED",
                 f"Order notional ${order_notional_usd:,.2f} exceeds max_order_notional_usd ${eff_max_notional:,.2f} (sleeve={sleeve_name})",

@@ -390,3 +390,103 @@ def test_options_100x_contract_multiplier_notional_risk_and_caps(tmp_path: Path)
     dec_second = svc.propose(opt_over_cap, portfolio)
     assert dec_second.approved is False
     assert "MAX_DAILY_CUMULATIVE_NOTIONAL_EXCEEDED" in dec_second.reason_codes
+
+
+def test_reducing_exit_policy_controls_default_fail_closed_and_opt_in(tmp_path: Path) -> None:
+    """Reducing exits respect fail-closed defaults and honor explicit opt-in exit knobs."""
+    held_portfolio = PortfolioSnapshot(
+        account_id="ACC_EXIT",
+        nav_usd=200_000.0,
+        cash_usd=50_000.0,
+        daily_pnl_usd=0.0,
+        open_positions=[
+            Position(symbol="AAPL", venue="ibkr", quantity=100.0, avg_entry_price=150.0, current_price=250.0, stop_price=140.0)
+        ],
+        reference_prices={"AAPL": 250.0},
+    )
+    limit_close = TradeProposal(
+        agent_id="desk",
+        venue="ibkr",
+        symbol="AAPL",
+        side=Side.SELL,
+        order_type=OrderType.LIMIT,
+        quantity=100.0,
+        limit_price=250.0,
+    )
+    market_close = TradeProposal(
+        agent_id="desk",
+        venue="ibkr",
+        symbol="AAPL",
+        side=Side.SELL,
+        order_type=OrderType.MARKET,
+        quantity=100.0,
+    )
+    oversized_close = TradeProposal(
+        agent_id="desk",
+        venue="ibkr",
+        symbol="AAPL",
+        side=Side.SELL,
+        order_type=OrderType.LIMIT,
+        quantity=120.0,
+        limit_price=250.0,
+    )
+    new_buy = TradeProposal(
+        agent_id="desk",
+        venue="ibkr",
+        symbol="MSFT",
+        side=Side.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=10.0,
+        limit_price=400.0,
+        stop_price=380.0,
+    )
+
+    # 1. Defaults stay fail-closed: kill switch, market-order ban, and notional cap all block exits
+    ks_default = KillSwitch(tmp_path / "ks_default.json")
+    ks_default.initialize_armed(actor="ops", reason="init")
+    ks_default.trip(actor="ops", reason="halt")
+    strict_policy = RiskPolicy(max_order_notional_usd=20_000.0, enforce_kelly_sizing=False)
+    dec_strict = evaluate_proposal(market_close, held_portfolio, strict_policy, ks_default)
+    assert dec_strict.approved is False
+    assert dec_strict.metrics["reduces_exposure"] is True
+    assert "KILL_SWITCH_TRIPPED" in dec_strict.reason_codes
+    assert "MARKET_ORDER_FORBIDDEN" in dec_strict.reason_codes
+    assert "MAX_ORDER_NOTIONAL_EXCEEDED" in dec_strict.reason_codes
+
+    # 2. Explicit opt-in allows strictly reducing closes under all three conditions
+    opt_in_policy = RiskPolicy(
+        max_order_notional_usd=20_000.0,
+        enforce_kelly_sizing=False,
+        allow_reducing_exits_when_kill_switch_tripped=True,
+        allow_market_orders_for_reducing_exits=True,
+        exempt_reducing_exits_from_notional_cap=True,
+    )
+    dec_opt_in = evaluate_proposal(market_close, held_portfolio, opt_in_policy, ks_default)
+    assert dec_opt_in.approved is True
+    assert dec_opt_in.metrics["reduces_exposure"] is True
+
+    # New entries and oversized flips (120 > 100 held) remain blocked even with all opt-in flags on
+    dec_new = evaluate_proposal(new_buy, held_portfolio, opt_in_policy, ks_default)
+    assert dec_new.approved is False
+    assert "KILL_SWITCH_TRIPPED" in dec_new.reason_codes
+
+    dec_flip = evaluate_proposal(oversized_close, held_portfolio, opt_in_policy, ks_default)
+    assert dec_flip.approved is False
+    assert dec_flip.metrics["reduces_exposure"] is False
+    assert "KILL_SWITCH_TRIPPED" in dec_flip.reason_codes
+    assert "SHORTING_NOT_ALLOWED" in dec_flip.reason_codes
+
+    # 3. Corrupt/missing kill switch ALWAYS fails closed, even for reducing exits with opt-in=True
+    ks_missing = KillSwitch(tmp_path / "does_not_exist.json")
+    dec_corrupt = evaluate_proposal(limit_close, held_portfolio, opt_in_policy, ks_missing)
+    assert dec_corrupt.approved is False
+    assert "KILL_SWITCH_FAIL_CLOSED" in dec_corrupt.reason_codes
+
+    # 4. Price-band deviation still blocks spoofed $0.01 reducing sells even when notional cap is exempted
+    ks_armed = KillSwitch(tmp_path / "ks_armed.json")
+    ks_armed.initialize_armed(actor="ops", reason="armed")
+    spoof_close = limit_close.model_copy(update={"limit_price": 0.01})
+    dec_spoof = evaluate_proposal(spoof_close, held_portfolio, opt_in_policy, ks_armed)
+    assert dec_spoof.approved is False
+    assert "MARKETABLE_LIMIT_PRICE_DEVIATION" in dec_spoof.reason_codes
+    assert "MAX_ORDER_NOTIONAL_EXCEEDED" not in dec_spoof.reason_codes

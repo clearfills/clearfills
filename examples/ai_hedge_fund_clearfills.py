@@ -25,6 +25,7 @@ from typing import Any
 from clearfills_firewall import (
     FirewallService,
     PortfolioSnapshot,
+    Position,
     RiskDecision,
     RiskPolicy,
     TradeProposal,
@@ -98,13 +99,22 @@ def run(dry_run: bool) -> None:
         sleeves=default_allocation_sleeves(),
     )
     portfolio = PortfolioSnapshot(
-        account_id="DU1234567", nav_usd=100_000.0, cash_usd=50_000.0, daily_pnl_usd=0.0, session_entries=0, open_positions=[]
+        account_id="DU1234567",
+        nav_usd=100_000.0,
+        cash_usd=50_000.0,
+        daily_pnl_usd=0.0,
+        session_entries=0,
+        open_positions=[
+            Position(symbol="MSFT", venue="alpaca", quantity=50.0, avg_entry_price=400.0, current_price=415.0, stop_price=385.0)
+        ],
     )
 
     pm_decisions: list[tuple[str, dict[str, Any]]] = [
         ("tfsa", {"ticker": "SCHD", "action": "buy", "quantity": 100, "confidence": 80, "limit_price": 80.0, "stop_price": 75.0, "venue": "ibkr", "reasoning": "Dividend growth allocation."}),
         ("holdco", {"ticker": "AAPL", "action": "buy", "quantity": 50, "confidence": 76, "limit_price": 200.0, "stop_price": 190.0, "target_price": 225.0, "venue": "alpaca", "reasoning": "Free cash flow durability."}),
         ("holdco", {"ticker": "SGOV", "action": "buy", "quantity": 200, "confidence": 95, "limit_price": 100.50, "stop_price": None, "venue": "ibkr", "reasoning": "Sweep idle corporate cash into T-bills."}),
+        ("holdco", {"ticker": "MSFT", "action": "sell", "quantity": 50, "confidence": 82, "limit_price": 415.0, "stop_price": None, "venue": "alpaca", "reasoning": "Close existing 50-share MSFT position (reducing exit; no stop_price required)."}),
+        ("holdco", {"ticker": "NVDA", "action": "sell", "quantity": 25, "confidence": 80, "limit_price": 130.0, "stop_price": None, "venue": "alpaca", "reasoning": "Duplicate close after exchange stop already flattened NVDA (0 held -> vetoed)."}),
     ]
 
     api_key = os.environ.get("CLEARFILLS_API_KEY", "").strip()

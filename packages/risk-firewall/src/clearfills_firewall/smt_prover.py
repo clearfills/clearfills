@@ -966,10 +966,7 @@ def encode_policy_verdict(
                 )
             )
 
-    # 3b. Order-type enforcement (LIMIT-only unless allow_market_orders=True)
-    conjuncts.append(z3.Implies(z3.Not(eff_allow_market), state.order_type == "LIMIT"))
-
-    # 4. Shorting check + unified exposure-reduction / flip predicates
+    # 4. Unified exposure-reduction / flip predicates (needed by 3b, 4, 5, 6b, 8)
     is_reducing_long = z3.And(state.side == "SELL", state.held_qty > 0, state.quantity <= state.held_qty)
     is_covering_short = z3.And(state.side == "BUY", state.held_qty < 0, state.quantity <= -state.held_qty)
     reduces_exposure = z3.Or(is_reducing_long, is_covering_short)
@@ -977,6 +974,13 @@ def encode_policy_verdict(
         z3.And(state.side == "SELL", state.held_qty > 0, state.quantity > state.held_qty),
         z3.And(state.side == "BUY", state.held_qty < 0, state.quantity > -state.held_qty),
     )
+
+    # 3b. Order-type enforcement (LIMIT-only unless allow_market_orders=True or opt-in reducing exit)
+    if policy.allow_market_orders_for_reducing_exits:
+        conjuncts.append(z3.Implies(z3.And(z3.Not(eff_allow_market), z3.Not(reduces_exposure)), state.order_type == "LIMIT"))
+    else:
+        conjuncts.append(z3.Implies(z3.Not(eff_allow_market), state.order_type == "LIMIT"))
+
     conjuncts.append(z3.Implies(z3.And(state.side == "SELL", z3.Not(eff_allow_shorting)), state.held_qty >= state.quantity))
 
     # 5. Daily loss circuit breaker (exits allowed)
@@ -1137,8 +1141,11 @@ def encode_policy_verdict(
     )
     proj_gross_usd = proj_gross_no_pending + state.pending_gross_usd
 
-    # 8. Max order notional cap
-    conjuncts.append(order_notional <= eff_max_notional)
+    # 8. Max order notional cap (optional exemption for strictly reducing closes)
+    if policy.exempt_reducing_exits_from_notional_cap:
+        conjuncts.append(z3.Implies(z3.Not(reduces_exposure), order_notional <= eff_max_notional))
+    else:
+        conjuncts.append(order_notional <= eff_max_notional)
 
     # 8a. Cash check
     eff_cash = z3.If(state.cash_usd >= state.pending_buy_usd, state.cash_usd - state.pending_buy_usd, z3.RealVal(0))
