@@ -1,8 +1,13 @@
 # ClearFills Declarative MCP Adapter Spec: Interactive Brokers (IBKR) Hosted MCP
 # Verify offline:
 #   clearfills validate-adapter examples/adapters/ibkr_hosted_mcp.yaml
-# Run proxy:
-#   clearfills proxy --adapter config --adapter-config examples/adapters/ibkr_hosted_mcp.yaml --upstream "<ibkr-mcp-cmd>"
+# Run proxy (Streamable HTTP hosted server):
+#   clearfills proxy --adapter config --adapter-config examples/adapters/ibkr_hosted_mcp.yaml \
+#     --upstream-url "https://<ibkr-hosted-mcp-endpoint>" \
+#     --upstream-header "Authorization: Bearer ${IBKR_MCP_TOKEN}"
+# Or inspect its live tool schema first:
+#   clearfills proxy --inspect "https://<ibkr-hosted-mcp-endpoint>" \
+#     --upstream-header "Authorization: Bearer ${IBKR_MCP_TOKEN}"
 
 schema: clearfills.adapter/v1
 venue: ibkr

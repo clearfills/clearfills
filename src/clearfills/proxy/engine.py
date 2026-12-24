@@ -7,6 +7,7 @@ import inspect
 import io
 import json
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -413,6 +414,288 @@ class SubprocessMCPClient:
                 except subprocess.TimeoutExpired:
                     self._proc.kill()
                     self._proc.wait()
+
+
+_ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def is_http_mcp_url(target: Any) -> bool:
+    """Return True if *target* is an HTTP(S) Streamable MCP endpoint URL."""
+    if not isinstance(target, str):
+        return False
+    low = target.strip().lower()
+    return low.startswith("https://") or low.startswith("http://")
+
+
+def parse_upstream_headers(
+    raw_headers: Optional[list[str] | tuple[str, ...] | dict[str, str]],
+    *,
+    env: Optional[dict[str, str]] = None,
+) -> dict[str, str]:
+    """Parse repeatable `Name: Value` headers with `${ENV_VAR}` expansion and CRLF rejection."""
+    if not raw_headers:
+        return {}
+    lookup = os.environ if env is None else env
+    pairs: list[tuple[str, str]] = []
+    if isinstance(raw_headers, dict):
+        pairs = [(str(k), str(v)) for k, v in raw_headers.items()]
+    else:
+        for item in raw_headers:
+            if not isinstance(item, str) or ":" not in item:
+                raise ValueError(
+                    "Upstream header must use 'Header-Name: value' format."
+                )
+            k, v = item.split(":", 1)
+            pairs.append((k, v))
+
+    resolved: dict[str, str] = {}
+    for raw_k, raw_v in pairs:
+        name = raw_k.strip()
+        if not name or any(ch in name for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"Invalid upstream HTTP header name: {name!r}")
+        raw_val = raw_v.strip()
+
+        def _expand(match: re.Match[str]) -> str:
+            var = match.group(1)
+            val = lookup.get(var, "")
+            if not val:
+                raise ValueError(
+                    f"Environment variable '${{{var}}}' referenced in upstream header '{name}' is unset or empty."
+                )
+            return val
+
+        value = _ENV_VAR_PATTERN.sub(_expand, raw_val)
+        if any(ch in value for ch in ("\r", "\n", "\x00")):
+            raise ValueError(f"Invalid control characters in upstream HTTP header '{name}'.")
+        resolved[name] = value
+    return resolved
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so Authorization headers never leak across hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
+        raise urllib.error.HTTPError(
+            req.full_url,
+            code,
+            f"HTTP redirect ({code}) blocked by ClearFills fail-closed transport",
+            headers,
+            fp,
+        )
+
+
+def _iter_sse_json_messages(raw_body: bytes) -> Iterator[Any]:
+    """Yield parsed JSON objects from a text/event-stream (SSE) payload."""
+    text = raw_body.decode("utf-8", errors="replace")
+    data_lines: list[str] = []
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r")
+        if line == "":
+            if data_lines:
+                payload = "\n".join(data_lines).strip()
+                data_lines.clear()
+                if payload and payload != "[DONE]":
+                    try:
+                        yield json.loads(payload)
+                    except json.JSONDecodeError:
+                        pass
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip(" "))
+    if data_lines:
+        payload = "\n".join(data_lines).strip()
+        if payload and payload != "[DONE]":
+            try:
+                yield json.loads(payload)
+            except json.JSONDecodeError:
+                pass
+
+
+class StreamableHTTPMCPClient:
+    """MCP Streamable HTTP (JSON-RPC 2.0 + SSE) client for hosted broker MCP servers.
+
+    Implements `UpstreamTransport` with fail-closed HTTPS enforcement for remote hosts,
+    no cross-host redirects, `Mcp-Session-Id` persistence, `MCP-Protocol-Version` tracking,
+    and support for both `application/json` and `text/event-stream` responses.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        *,
+        headers: Optional[dict[str, str] | list[str] | tuple[str, ...]] = None,
+        timeout_seconds: float = 30.0,
+        allow_insecure_http: bool = False,
+        env: Optional[dict[str, str]] = None,
+    ) -> None:
+        cleaned = (url or "").strip()
+        parsed = urllib.parse.urlparse(cleaned)
+        if parsed.scheme not in ("https", "http") or not parsed.netloc:
+            raise ValueError(f"Invalid upstream MCP URL (must be https:// or loopback http://): {url!r}")
+        host = (parsed.hostname or "").strip().lower()
+        if parsed.scheme == "http" and not allow_insecure_http and host not in _LOOPBACK_HOSTS:
+            raise ValueError(
+                f"Plaintext http:// upstream MCP URLs are only permitted on loopback hosts ({sorted(_LOOPBACK_HOSTS)}); "
+                f"use https:// for remote host '{host}'."
+            )
+        if timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be positive.")
+
+        self.url = cleaned
+        self.timeout_seconds = float(timeout_seconds)
+        self._headers = parse_upstream_headers(headers, env=env)
+        self._session_id: Optional[str] = None
+        self._protocol_version: str = "2025-03-26"
+        self._opener = urllib.request.build_opener(_NoRedirectHandler())
+        self._closed = False
+
+    @property
+    def session_id(self) -> Optional[str]:
+        return self._session_id
+
+    @property
+    def protocol_version(self) -> str:
+        return self._protocol_version
+
+    def _build_headers(self, *, include_body: bool = True) -> dict[str, str]:
+        hdrs: dict[str, str] = {
+            "Accept": "application/json, text/event-stream",
+            "User-Agent": "clearfills-mcp-proxy",
+            "MCP-Protocol-Version": self._protocol_version,
+        }
+        if include_body:
+            hdrs["Content-Type"] = "application/json"
+        if self._session_id:
+            hdrs["Mcp-Session-Id"] = self._session_id
+        hdrs.update(self._headers)
+        return hdrs
+
+    def _capture_session_id(self, resp_headers: Any) -> None:
+        if resp_headers is None:
+            return
+        sid = resp_headers.get("Mcp-Session-Id") or resp_headers.get("mcp-session-id")
+        if isinstance(sid, str) and sid.strip():
+            self._session_id = sid.strip()
+
+    def _post_json(self, payload: dict[str, Any]) -> tuple[int, str, bytes]:
+        if self._closed:
+            raise RuntimeError("Upstream HTTP MCP client is closed.")
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            self.url,
+            data=data,
+            headers=self._build_headers(include_body=True),
+            method="POST",
+        )
+        try:
+            with self._opener.open(req, timeout=self.timeout_seconds) as resp:
+                self._capture_session_id(resp.headers)
+                ctype = str(resp.headers.get("Content-Type") or "").lower()
+                return int(resp.status), ctype, resp.read()
+        except urllib.error.HTTPError as exc:
+            body_preview = ""
+            try:
+                body_preview = exc.read().decode("utf-8", errors="replace").strip()[:240]
+            except Exception:
+                pass
+            detail = f": {body_preview}" if body_preview else ""
+            raise RuntimeError(f"Upstream HTTP MCP error (HTTP {exc.code}){detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Upstream HTTP MCP connection failed: {exc.reason}") from exc
+
+    def send_notification(self, notification: dict[str, Any]) -> None:
+        status, _, _ = self._post_json(notification)
+        if status not in (200, 202, 204):
+            raise RuntimeError(f"Upstream HTTP MCP rejected notification with HTTP {status}.")
+
+    def send_request(
+        self,
+        request: dict[str, Any],
+        *,
+        on_notification: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> dict[str, Any]:
+        expected_id = request.get("id")
+        status, content_type, raw_body = self._post_json(request)
+        if status not in (200, 202):
+            raise RuntimeError(f"Upstream HTTP MCP returned unexpected HTTP {status}.")
+        if not raw_body.strip():
+            raise RuntimeError("Upstream HTTP MCP returned an empty body for a JSON-RPC request.")
+
+        messages: list[Any] = []
+        if "text/event-stream" in content_type:
+            messages.extend(_iter_sse_json_messages(raw_body))
+        else:
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"Upstream HTTP MCP returned invalid JSON: {exc}") from exc
+            if isinstance(parsed, list):
+                messages.extend(parsed)
+            else:
+                messages.append(parsed)
+
+        matched: Optional[dict[str, Any]] = None
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            if "method" in msg and "result" not in msg and "error" not in msg:
+                if "id" not in msg or msg["id"] is None:
+                    if on_notification is not None:
+                        on_notification(msg)
+                continue
+            if msg.get("id") == expected_id:
+                matched = msg
+
+        if matched is None:
+            raise RuntimeError(
+                f"Upstream HTTP MCP response did not include a JSON-RPC reply for id={expected_id!r}."
+            )
+        if request.get("method") == "initialize" and isinstance(matched.get("result"), dict):
+            negotiated = matched["result"].get("protocolVersion")
+            if isinstance(negotiated, str) and negotiated.strip():
+                self._protocol_version = negotiated.strip()
+        return matched
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        if self._session_id:
+            req = urllib.request.Request(
+                self.url,
+                headers=self._build_headers(include_body=False),
+                method="DELETE",
+            )
+            try:
+                with self._opener.open(req, timeout=min(5.0, self.timeout_seconds)):
+                    pass
+            except Exception:
+                pass
+
+
+def create_upstream_transport(
+    upstream: str | list[str],
+    *,
+    env: Optional[dict[str, str]] = None,
+    env_allowlist: Optional[list[str] | tuple[str, ...]] = None,
+    headers: Optional[dict[str, str] | list[str] | tuple[str, ...]] = None,
+    timeout_seconds: float = 30.0,
+    allow_insecure_http: bool = False,
+) -> UpstreamTransport:
+    """Create either a `StreamableHTTPMCPClient` (for http/https URLs) or `SubprocessMCPClient`."""
+    if is_http_mcp_url(upstream):
+        assert isinstance(upstream, str)
+        return StreamableHTTPMCPClient(
+            upstream,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+            allow_insecure_http=allow_insecure_http,
+            env=env,
+        )
+    return SubprocessMCPClient(upstream, env=env, env_allowlist=env_allowlist)
 
 
 def _jsonrpc_result(req_id: Any, result: Any) -> dict[str, Any]:
@@ -3172,7 +3455,10 @@ def format_proxy_report(report: dict[str, Any]) -> str:
 
 def run_stdio_proxy(
     *,
-    upstream_cmd: str | list[str],
+    upstream_cmd: Optional[str | list[str]] = None,
+    upstream_url: Optional[str] = None,
+    upstream_headers: Optional[dict[str, str] | list[str] | tuple[str, ...]] = None,
+    upstream_timeout_seconds: float = 30.0,
     policy_path: Optional[str | Path] = None,
     state_dir: str | Path = ".clearfills_proxy_state",
     adapter_name: str = "alpaca",
@@ -3255,10 +3541,18 @@ def run_stdio_proxy(
         stdout.write(json.dumps(note) + "\n")
         stdout.flush()
 
+    target: Optional[str | list[str]] = upstream_url.strip() if isinstance(upstream_url, str) and upstream_url.strip() else upstream_cmd
+    if not target:
+        raise ValueError("Either upstream_cmd or upstream_url must be provided.")
     adapter_env_allowlist = list(getattr(adapter, "upstream_env_allowlist", ()) or ())
     if upstream_env_allowlist:
         adapter_env_allowlist.extend(upstream_env_allowlist)
-    upstream = SubprocessMCPClient(upstream_cmd, env_allowlist=adapter_env_allowlist)
+    upstream = create_upstream_transport(
+        target,
+        env_allowlist=adapter_env_allowlist,
+        headers=upstream_headers,
+        timeout_seconds=upstream_timeout_seconds,
+    )
     engine = MCPProxyEngine(
         service=service,
         adapter=adapter,

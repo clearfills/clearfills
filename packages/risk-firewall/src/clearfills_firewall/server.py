@@ -424,7 +424,11 @@ class FirewallService:
         principal: Optional[dict[str, Any]] = None,
     ) -> DispatchCheckResponse:
         """Verify and atomically consume an attestation at the execution boundary."""
-        allowed, reason = self.authority.verify_and_consume(attestation=attestation, proposal=proposal)
+        allowed, reason = self.authority.verify_and_consume(
+            attestation=attestation,
+            proposal=proposal,
+            now=self.firewall.now(),
+        )
         computed_hash = canonical_order_hash(proposal)
 
         self.ledger.append(

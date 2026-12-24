@@ -1349,9 +1349,20 @@ def generate_starter_adapter_yaml(
     return "\n".join(header) + "\n" + yaml.safe_dump(doc, sort_keys=False, default_flow_style=False)
 
 
-def inspect_upstream_mcp(upstream_cmd: str | list[str]) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
-    """Connect to an upstream MCP server command, call `tools/list`, and generate starter YAML."""
-    client = SubprocessMCPClient(upstream_cmd)
+def inspect_upstream_mcp(
+    upstream_cmd: str | list[str],
+    *,
+    headers: Optional[dict[str, str] | list[str] | tuple[str, ...]] = None,
+    timeout_seconds: float = 30.0,
+) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
+    """Connect to an upstream MCP server (stdio command or Streamable HTTP URL), call `tools/list`, and generate starter YAML."""
+    from .engine import create_upstream_transport
+
+    client = create_upstream_transport(
+        upstream_cmd,
+        headers=headers,
+        timeout_seconds=timeout_seconds,
+    )
     try:
         init_resp = client.send_request(
             {

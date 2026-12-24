@@ -10,7 +10,7 @@ import tempfile
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Literal, Optional
+from typing import Callable, Literal, Optional
 
 import yaml
 from cryptography.exceptions import InvalidSignature
@@ -254,6 +254,7 @@ class DeskRuntime:
         *,
         enclave_client: RemoteEnclaveFirewallClient | None = None,
         enclave_transport: TransportCallable | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self.config = config
         self.state_dir = Path(state_dir)
@@ -275,12 +276,15 @@ class DeskRuntime:
             )
             self.firewall = self.enclave_client
         else:
-            self.firewall = FirewallService.from_data_dir(
-                data_dir=self.state_dir / "firewall",
-                policy=config.risk,
-                initialize_armed=True,
-                ttl_seconds=120,
-            )
+            fw_kwargs: dict[str, object] = {
+                "data_dir": self.state_dir / "firewall",
+                "policy": config.risk,
+                "initialize_armed": True,
+                "ttl_seconds": 120,
+            }
+            if clock is not None:
+                fw_kwargs["clock"] = clock
+            self.firewall = FirewallService.from_data_dir(**fw_kwargs)  # type: ignore[arg-type]
 
     def set_authority_public_key(self, authority_public_key_pem: str) -> SplitKeyTicketVerifier:
         """Configure verify-only Ed25519 split-key policy ticket verification."""

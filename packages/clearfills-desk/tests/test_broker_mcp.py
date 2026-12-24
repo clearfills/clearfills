@@ -21,8 +21,10 @@ from clearfills_desk import (
 )
 from clearfills_firewall import RiskPolicy, default_allocation_sleeves
 
-_FRIDAY_ET = datetime(2026, 11, 27, 19, 0, tzinfo=timezone.utc).isoformat()
-_MONDAY_ET = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc).isoformat()
+_FRIDAY_DT = datetime(2026, 11, 27, 19, 0, tzinfo=timezone.utc)
+_MONDAY_DT = datetime(2026, 11, 23, 15, 0, tzinfo=timezone.utc)
+_FRIDAY_ET = _FRIDAY_DT.isoformat()
+_MONDAY_ET = _MONDAY_DT.isoformat()
 
 
 class _FakeIB:
@@ -157,7 +159,7 @@ def _make_live_server(tmp_path: Path) -> tuple[BrokerMCPServer, _FakeIB]:
             sleeves=default_allocation_sleeves(),
         ),
     )
-    runtime = DeskRuntime(cfg, state_dir=tmp_path / "desk")
+    runtime = DeskRuntime(cfg, state_dir=tmp_path / "desk", clock=lambda: _MONDAY_DT)
     fake_ib = _FakeIB(accounts=["U0000001"])
     adapter = IBKRExecutionAdapter(runtime, ib_client=fake_ib, env={"CLEARFILLS_ALLOW_LIVE": "1"})
     return BrokerMCPServer(adapter), fake_ib
@@ -235,7 +237,7 @@ def test_large_cash_equivalent_sleeve_blocks_llm_confirm_and_requires_out_of_ban
             sleeves=default_allocation_sleeves(),
         ),
     )
-    runtime = DeskRuntime(cfg, state_dir=tmp_path / "desk")
+    runtime = DeskRuntime(cfg, state_dir=tmp_path / "desk", clock=lambda: _MONDAY_DT)
     fake_ib = _FakeIB(accounts=["U0000001"])
     adapter = IBKRExecutionAdapter(runtime, ib_client=fake_ib, env={"CLEARFILLS_ALLOW_LIVE": "1"})
     server = BrokerMCPServer(adapter)

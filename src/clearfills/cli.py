@@ -1698,6 +1698,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         SubprocessMCPClient,
         apply_adapter_default_venues,
         build_proxy_report,
+        create_upstream_transport,
         format_demo_output,
         format_proxy_report,
         get_adapter,
@@ -1727,7 +1728,11 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
 
     if args.inspect:
         try:
-            tools, server_info, starter_yaml = inspect_upstream_mcp(args.inspect)
+            tools, server_info, starter_yaml = inspect_upstream_mcp(
+                args.inspect,
+                headers=args.upstream_header,
+                timeout_seconds=args.upstream_timeout,
+            )
         except (ValueError, RuntimeError, OSError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
@@ -1787,8 +1792,16 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
             print(f"Error: {exc}", file=sys.stderr)
             return 2
 
-    if not args.upstream or not str(args.upstream).strip():
-        print("Error: --upstream \"<command>\" is required (or pass --demo / --inspect / --report).", file=sys.stderr)
+    upstream_target = (
+        args.upstream_url.strip()
+        if isinstance(args.upstream_url, str) and args.upstream_url.strip()
+        else (args.upstream.strip() if isinstance(args.upstream, str) and args.upstream.strip() else None)
+    )
+    if not upstream_target:
+        print(
+            'Error: --upstream "<command>" or --upstream-url "https://..." is required (or pass --demo / --inspect / --report).',
+            file=sys.stderr,
+        )
         return 2
 
     if args.confirm:
@@ -1815,7 +1828,12 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
             confirm_env_allowlist = list(getattr(adapter, "upstream_env_allowlist", ()) or ())
             if args.upstream_env:
                 confirm_env_allowlist.extend(args.upstream_env)
-            upstream = SubprocessMCPClient(args.upstream, env_allowlist=confirm_env_allowlist)
+            upstream = create_upstream_transport(
+                upstream_target,
+                env_allowlist=confirm_env_allowlist,
+                headers=args.upstream_header,
+                timeout_seconds=args.upstream_timeout,
+            )
             engine = MCPProxyEngine(
                 service=service,
                 adapter=adapter,
@@ -1844,6 +1862,9 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         resolved_cloud_url = args.cloud_url or os.environ.get("CLEARFILLS_API_URL") or DEFAULT_CLOUD_API_URL
         return run_stdio_proxy(
             upstream_cmd=args.upstream,
+            upstream_url=args.upstream_url,
+            upstream_headers=args.upstream_header,
+            upstream_timeout_seconds=args.upstream_timeout,
             policy_path=args.policy,
             state_dir=state_dir,
             adapter_name=args.adapter,
@@ -2255,7 +2276,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_proxy.add_argument(
         "--upstream",
         default=None,
-        help='Upstream MCP server command (e.g. "uvx alpaca-mcp-server").',
+        help='Upstream MCP server command (e.g. "uvx alpaca-mcp-server") or https:// Streamable HTTP MCP URL.',
+    )
+    p_proxy.add_argument(
+        "--upstream-url",
+        default=None,
+        metavar="URL",
+        help='Remote Streamable HTTP MCP server URL (e.g. "https://broker.example.com/mcp").',
+    )
+    p_proxy.add_argument(
+        "--upstream-header",
+        action="append",
+        default=[],
+        metavar="NAME:VALUE",
+        help='HTTP header for --upstream-url (repeatable; expands ${ENV_VAR}, e.g. "Authorization: Bearer ${TOKEN}").',
+    )
+    p_proxy.add_argument(
+        "--upstream-timeout",
+        type=float,
+        default=30.0,
+        metavar="SECONDS",
+        help="HTTP request timeout in seconds for --upstream-url (default: 30.0).",
     )
     p_proxy.add_argument(
         "--adapter",
