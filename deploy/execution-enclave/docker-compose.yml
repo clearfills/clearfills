@@ -1,0 +1,122 @@
+# ClearFills Self-Healing Execution Enclave Kit
+#
+# Architecture:
+#   - `clearfills-proxy` runs as isolated non-root UID 10001 on `enclave-internal` + loopback `127.0.0.1:8080`.
+#   - `health-watchdog` runs `health-watchdog.sh` with shared read/write access to the UID 10001 state volume
+#     for `clearfills sync-equity`, stale-snapshot detection, `clearfills watchdog --halt-on-orphan`, and
+#     SIGTERM -> 20s -> SIGKILL recovery on hung broker gateways.
+#   - `ib-gateway` (optional profile `ibkr`) holds broker credentials on `enclave-internal` + `broker-egress` ONLY.
+#     AI agent containers NEVER receive broker credentials or direct access to `broker-egress`.
+#
+# Quick start:
+#   docker compose -f deploy/execution-enclave/docker-compose.yml up -d --build
+#   # With optional IB Gateway bridge (paper mode by default):
+#   docker compose -f deploy/execution-enclave/docker-compose.yml --profile ibkr up -d --build
+
+name: clearfills-execution-enclave
+
+services:
+  clearfills-proxy:
+    build:
+      context: ../..
+      dockerfile: deploy/isolated-worker/Dockerfile
+    image: clearfills-execution-enclave:local
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    environment:
+      CLEARFILLS_DATA_DIR: /var/lib/clearfills/state
+      CLEARFILLS_POLICY_YAML: /etc/clearfills/policy.yaml
+    ports:
+      # Agent / caller reaches ONLY the ClearFills firewall API on host loopback.
+      - "127.0.0.1:${CLEARFILLS_PORT:-8080}:8080"
+    volumes:
+      - clearfills_enclave_state:/var/lib/clearfills/state
+      - ${CLEARFILLS_POLICY_FILE:-../../examples/policy.strict.yaml}:/etc/clearfills/policy.yaml:ro
+    networks:
+      - enclave-internal
+    command:
+      - clearfills
+      - serve
+      - --host
+      - "0.0.0.0"
+      - --port
+      - "8080"
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
+  health-watchdog:
+    build:
+      context: ../..
+      dockerfile: deploy/isolated-worker/Dockerfile
+    image: clearfills-execution-enclave:local
+    user: "10001:10001"
+    restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    depends_on:
+      - clearfills-proxy
+    environment:
+      CLEARFILLS_STATE_DIR: /var/lib/clearfills/state
+      GATEWAY_HOST: ${GATEWAY_HOST:-ib-gateway}
+      GATEWAY_PORT: ${GATEWAY_PORT:-4004}
+      SIGTERM_GRACE_SECONDS: ${SIGTERM_GRACE_SECONDS:-20}
+      MAX_EQUITY_AGE_SECONDS: ${MAX_EQUITY_AGE_SECONDS:-60}
+      POLL_INTERVAL_SECONDS: ${POLL_INTERVAL_SECONDS:-15}
+      EQUITY_FEED_CMD: ${EQUITY_FEED_CMD:-}
+      POSITIONS_JSON: ${POSITIONS_JSON:-}
+      ORDERS_JSON: ${ORDERS_JSON:-}
+      POLICY_PATH: /etc/clearfills/policy.yaml
+    volumes:
+      - clearfills_enclave_state:/var/lib/clearfills/state
+      - ./health-watchdog.sh:/usr/local/bin/health-watchdog.sh:ro
+      - ${CLEARFILLS_POLICY_FILE:-../../examples/policy.strict.yaml}:/etc/clearfills/policy.yaml:ro
+    networks:
+      - enclave-internal
+    entrypoint: ["/bin/bash", "/usr/local/bin/health-watchdog.sh"]
+
+  ib-gateway:
+    profiles: ["ibkr"]
+    # Pinned multi-arch digest for IB Gateway + IBC. Paper + read-only by default.
+    image: ghcr.io/gnzsnz/ib-gateway@sha256:75241053689af72fd68f92049f23984dda01a2a454b01100a4b5d5a1ba9b7690
+    restart: unless-stopped
+    stop_grace_period: 20s
+    environment:
+      TWS_USERID: ${TWS_USERID:-}
+      TWS_PASSWORD: ${TWS_PASSWORD:-}
+      TRADING_MODE: ${CLEARFILLS_GATEWAY_TRADING_MODE:-paper}
+      READ_ONLY_API: ${CLEARFILLS_GATEWAY_READ_ONLY_API:-yes}
+      TWOFA_TIMEOUT_ACTION: exit
+      AUTO_RESTART_TIME: ${AUTO_RESTART_TIME:-11:59 PM}
+      TIME_ZONE: ${TIME_ZONE:-America/New_York}
+    volumes:
+      - ib_gateway_settings:/home/ibgateway/tws_settings
+    networks:
+      - enclave-internal
+      - broker-egress
+
+networks:
+  # Internal-only enclave network: no external internet routing; isolates broker bridge from agent hosts.
+  enclave-internal:
+    internal: true
+  # Broker egress network: attached ONLY to optional broker bridge container (never to agent containers).
+  broker-egress:
+    driver: bridge
+
+volumes:
+  clearfills_enclave_state:
+  ib_gateway_settings:

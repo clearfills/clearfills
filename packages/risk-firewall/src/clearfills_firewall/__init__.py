@@ -100,7 +100,7 @@ from .smt_prover import (
     is_z3_available,
     prove_policy_smt,
 )
-from .state_store import FirewallQuotaState, SQLiteFirewallStateStore
+from .state_store import EquitySnapshotRecord, FirewallQuotaState, SQLiteFirewallStateStore
 
 __all__ = [
     "ALLOWED_RULE_FIELDS",
@@ -120,6 +120,7 @@ __all__ = [
     "DeclarativeGuardRule",
     "EnvelopeEvaluator",
     "EnvelopeVerdict",
+    "EquitySnapshotRecord",
     "ExchangeCalendar",
     "ExecutionReceipt",
     "ExtractedRule",

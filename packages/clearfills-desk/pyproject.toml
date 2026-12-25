@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "clearfills-desk"
-version = "0.9.14"
+version = "0.9.15"
 description = "Open-source 6-Agent AI Trading Desk OS powered by clearfills-firewall (clearfills.com)"
 readme = "README.md"
 license = "Apache-2.0"

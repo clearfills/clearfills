@@ -426,7 +426,7 @@ class BrokerMCPServer:
                     "capabilities": {"tools": {}},
                     "serverInfo": {
                         "name": f"clearfills-desk-broker-{self._execution_mode}",
-                        "version": "0.9.14",
+                        "version": "0.9.15",
                     },
                 },
             )

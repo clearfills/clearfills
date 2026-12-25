@@ -135,6 +135,8 @@ class TradeProposal(_OmitUnsetOptionalFields):
             "outside_rth",
             "data_as_of",
             "data_interval",
+            "quote_timestamp",
+            "reduce_only",
         }
     )
 
@@ -190,6 +192,14 @@ class TradeProposal(_OmitUnsetOptionalFields):
     )
     data_interval: Optional[str] = Field(
         default=None, description="Bar interval of data_as_of: 1d, 1m, 5m, 15m, 30m, 1h/60m (default 1d)"
+    )
+    quote_timestamp: Optional[datetime] = Field(
+        default=None,
+        description="Timestamp of the quote/price backing the order (RiskPolicy.max_quote_age_seconds)",
+    )
+    reduce_only: Optional[bool] = Field(
+        default=None,
+        description="Adapter hint indicating a reduce-only order; inventory reduction is still verified against portfolio positions.",
     )
 
     @field_validator("quantity", "limit_price", "stop_price", "target_price", "reference_price_usd", "confidence")
@@ -302,6 +312,11 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
             "pending_gross_exposure_usd",
             "pending_closing_sell_qty_by_symbol",
             "pending_closing_buy_qty_by_symbol",
+            "day_high_water_mark_usd",
+            "synced_equity_usd",
+            "synced_net_exposure_usd",
+            "equity_snapshot_updated_at",
+            "quote_timestamps",
         }
     )
 
@@ -370,6 +385,31 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
         default=None,
         description="Working/reserved BUY quantities already committed to covering short inventory, keyed by upper-case symbol",
     )
+    day_high_water_mark_usd: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Intraday high-water mark equity in USD from synced equity_snapshots",
+    )
+    synced_equity_usd: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description="Latest broker-synced account equity in USD",
+    )
+    synced_net_exposure_usd: Optional[float] = Field(
+        default=None,
+        allow_inf_nan=False,
+        description="Latest broker-synced signed net exposure in USD",
+    )
+    equity_snapshot_updated_at: Optional[datetime] = Field(
+        default=None,
+        description="UTC timestamp when the latest synced equity snapshot was recorded",
+    )
+    quote_timestamps: Optional[dict[str, datetime]] = Field(
+        default=None,
+        description="UTC timestamps of trusted live quotes keyed by upper-case symbol",
+    )
 
     @field_validator(
         "nav_usd",
@@ -381,6 +421,9 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
         "measured_payoff_ratio",
         "pending_buy_notional_usd",
         "pending_gross_exposure_usd",
+        "day_high_water_mark_usd",
+        "synced_equity_usd",
+        "synced_net_exposure_usd",
     )
     @classmethod
     def _validate_finite_numeric(cls, v: Optional[float], info: Any) -> Optional[float]:
@@ -424,6 +467,29 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
             if sym:
                 out[sym] = val
         return out
+
+    @field_validator("quote_timestamps")
+    @classmethod
+    def _normalize_quote_timestamps(
+        cls, v: Optional[dict[str, datetime]]
+    ) -> Optional[dict[str, datetime]]:
+        if v is None:
+            return None
+        out: dict[str, datetime] = {}
+        for k, dt in v.items():
+            sym = str(k).strip().upper()
+            if sym:
+                out[sym] = dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+        return out
+
+    def quote_timestamp_for(self, symbol: str) -> Optional[datetime]:
+        """Return UTC timestamp of trusted live quote for `symbol`, if recorded."""
+        if not self.quote_timestamps:
+            return None
+        dt = self.quote_timestamps.get(symbol.strip().upper())
+        if dt is None:
+            return None
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
 
     def reference_price_for(self, symbol: str) -> Optional[float]:
         """Return trusted reference price for `symbol` from `reference_prices` or open positions."""

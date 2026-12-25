@@ -41,7 +41,7 @@ from .models import (
 )
 from .providers import PortfolioProvider
 from .rule_ast import ClearFillsRule, evaluate_rule_ast
-from .state_store import FirewallQuotaState, SQLiteFirewallStateStore
+from .state_store import EquitySnapshotRecord, FirewallQuotaState, SQLiteFirewallStateStore
 
 
 class SleevePolicy(BaseModel):
@@ -104,6 +104,44 @@ class RiskPolicy(BaseModel):
     max_open_positions: int = Field(default=10, ge=1)
     max_total_heat_pct: float = Field(default=8.0, gt=0.0, le=100.0, allow_inf_nan=False)
     max_daily_loss_pct: float = Field(default=2.0, gt=0.0, le=100.0, allow_inf_nan=False)
+    max_daily_drawdown_pct: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        le=100.0,
+        allow_inf_nan=False,
+        description=(
+            "Fail-closed DAILY_DRAWDOWN_LIMIT_EXCEEDED when broker-synced account equity falls below "
+            "day_high_water_mark * (1 - pct/100) (or day_start_equity if higher); fails closed with "
+            "STALE_EQUITY_SNAPSHOT when no fresh synced equity snapshot exists."
+        ),
+    )
+    max_daily_drawdown_usd: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Fail-closed DAILY_DRAWDOWN_LIMIT_EXCEEDED when (day_high_water_mark - current_equity) "
+            "exceeds this USD limit; fails closed with STALE_EQUITY_SNAPSHOT when no fresh synced equity snapshot exists."
+        ),
+    )
+    max_quote_age_seconds: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Fail-closed STALE_MARKET_DATA when quote/price timestamp on order context or broker quote lookup "
+            "exceeds this age in seconds (or is missing)."
+        ),
+    )
+    max_net_exposure_usd: Optional[float] = Field(
+        default=None,
+        gt=0.0,
+        allow_inf_nan=False,
+        description=(
+            "Fail-closed MAX_NET_EXPOSURE_EXCEEDED when abs(synced_net_exposure_usd) + order_notional "
+            "exceeds this USD cap (reducing exits exempt)."
+        ),
+    )
     require_stop_loss: bool = Field(default=True)
     max_order_notional_usd: float = Field(default=50_000.0, gt=0.0, allow_inf_nan=False)
     max_marketable_deviation_bps: float = Field(
@@ -381,6 +419,78 @@ def _is_prediction_market(proposal: TradeProposal) -> bool:
         proposal.venue_type == VenueType.PREDICTION_MARKET
         or proposal.venue.lower() in {"polymarket", "kalshi"}
     )
+
+
+def _is_payment_venue(proposal: TradeProposal) -> bool:
+    return proposal.venue.lower() == "x402"
+
+
+def _parse_context_timestamp(raw: Any) -> Optional[datetime]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        return raw if raw.tzinfo is not None else raw.replace(tzinfo=timezone.utc)
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if not math.isfinite(val) or val <= 0:
+            return None
+        # Heuristic: values > 1e12 are epoch milliseconds
+        if val > 1e12:
+            val /= 1000.0
+        return datetime.fromtimestamp(val, tz=timezone.utc)
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+            return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            try:
+                num = float(text)
+                if math.isfinite(num) and num > 0:
+                    if num > 1e12:
+                        num /= 1000.0
+                    return datetime.fromtimestamp(num, tz=timezone.utc)
+            except ValueError:
+                return None
+    return None
+
+
+def _resolve_quote_timestamp(
+    proposal: TradeProposal,
+    portfolio: PortfolioSnapshot,
+    rule_context: Optional[Mapping[str, Any]],
+) -> Optional[datetime]:
+    if proposal.quote_timestamp is not None:
+        dt = proposal.quote_timestamp
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    snap_qts = portfolio.quote_timestamp_for(proposal.symbol)
+    if snap_qts is not None:
+        return snap_qts
+    if isinstance(rule_context, Mapping):
+        for key in ("quote_timestamp", "price_timestamp", "quote_as_of", "market_data_timestamp"):
+            cand = _parse_context_timestamp(rule_context.get(key))
+            if cand is not None:
+                return cand
+        quote_obj = rule_context.get("quote")
+        if isinstance(quote_obj, Mapping):
+            for key in ("timestamp", "as_of", "updated_at"):
+                cand = _parse_context_timestamp(quote_obj.get(key))
+                if cand is not None:
+                    return cand
+        md_obj = rule_context.get("market_data")
+        if isinstance(md_obj, Mapping):
+            for key in ("quote_timestamp", "timestamp", "as_of"):
+                cand = _parse_context_timestamp(md_obj.get(key))
+                if cand is not None:
+                    return cand
+    if proposal.data_as_of is not None:
+        dt = proposal.data_as_of
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+    return None
 
 
 def _compute_effective_portfolio_heat_pct(
@@ -731,6 +841,95 @@ def evaluate_proposal(
                     f"{expected_prev.isoformat()} (stale baseline): new entries blocked",
                 )
 
+    # 5b. Real-time broker-synced intraday drawdown circuit breaker (pct & USD)
+    eval_ts_utc = now or proposal.created_at
+    if eval_ts_utc.tzinfo is None:
+        eval_ts_utc = eval_ts_utc.replace(tzinfo=timezone.utc)
+    else:
+        eval_ts_utc = eval_ts_utc.astimezone(timezone.utc)
+
+    if policy.max_daily_drawdown_pct is not None or policy.max_daily_drawdown_usd is not None:
+        eff_eq_max_age = (
+            min(policy.max_snapshot_age_seconds, policy.max_quote_age_seconds)
+            if policy.max_quote_age_seconds is not None
+            else policy.max_snapshot_age_seconds
+        )
+        eq_fresh = False
+        if portfolio.synced_equity_usd is not None and portfolio.equity_snapshot_updated_at is not None:
+            eq_updated = portfolio.equity_snapshot_updated_at
+            eq_updated_utc = (
+                eq_updated.replace(tzinfo=timezone.utc)
+                if eq_updated.tzinfo is None
+                else eq_updated.astimezone(timezone.utc)
+            )
+            eq_age = (eval_ts_utc - eq_updated_utc).total_seconds()
+            metrics["equity_snapshot_age_seconds"] = round(eq_age, 4)
+            eq_fresh = -5.0 <= eq_age <= eff_eq_max_age + 1e-9
+
+        if not eq_fresh:
+            if not (reduces_exposure and policy.allow_reducing_exits_when_kill_switch_tripped):
+                age_detail = (
+                    f"age {metrics['equity_snapshot_age_seconds']:.2f}s exceeds limit {eff_eq_max_age:.2f}s"
+                    if "equity_snapshot_age_seconds" in metrics
+                    else "no synced equity snapshot found (run `clearfills sync-equity`)"
+                )
+                add_veto(
+                    "STALE_EQUITY_SNAPSHOT",
+                    f"Synced broker equity snapshot missing or stale ({age_detail}); fail closed",
+                )
+        else:
+            assert portfolio.synced_equity_usd is not None
+            cur_eq = float(portfolio.synced_equity_usd)
+            hwm = cur_eq
+            if portfolio.day_high_water_mark_usd is not None:
+                hwm = max(hwm, float(portfolio.day_high_water_mark_usd))
+            if portfolio.day_start_equity_usd is not None:
+                hwm = max(hwm, float(portfolio.day_start_equity_usd))
+            dd_usd = max(0.0, hwm - cur_eq)
+            dd_pct = (dd_usd / hwm) * 100.0 if hwm > 0.0 else 0.0
+            metrics["synced_equity_usd"] = round(cur_eq, 4)
+            metrics["day_high_water_mark_usd"] = round(hwm, 4)
+            metrics["daily_drawdown_usd"] = round(dd_usd, 4)
+            metrics["daily_drawdown_pct"] = round(dd_pct, 4)
+
+            if not reduces_exposure:
+                if policy.max_daily_drawdown_pct is not None:
+                    floor_eq = hwm * (1.0 - policy.max_daily_drawdown_pct / 100.0)
+                    if cur_eq < floor_eq - 1e-9:
+                        add_veto(
+                            "DAILY_DRAWDOWN_LIMIT_EXCEEDED",
+                            (
+                                f"Synced equity ${cur_eq:,.2f} fell {dd_pct:.2f}% below intraday high-water mark "
+                                f"${hwm:,.2f} (floor ${floor_eq:,.2f}, max_daily_drawdown_pct={policy.max_daily_drawdown_pct:.2f}%)"
+                            ),
+                        )
+                if policy.max_daily_drawdown_usd is not None and dd_usd > policy.max_daily_drawdown_usd + 1e-9:
+                    if "DAILY_DRAWDOWN_LIMIT_EXCEEDED" not in reason_codes:
+                        add_veto(
+                            "DAILY_DRAWDOWN_LIMIT_EXCEEDED",
+                            (
+                                f"Intraday equity drawdown ${dd_usd:,.2f} (hwm ${hwm:,.2f} -> current ${cur_eq:,.2f}) "
+                                f"exceeds max_daily_drawdown_usd ${policy.max_daily_drawdown_usd:,.2f}"
+                            ),
+                        )
+
+    # 5c. Stale quote / market data circuit breaker (fail-closed for non-reducing orders)
+    if policy.max_quote_age_seconds is not None and not reduces_exposure:
+        quote_ts = _resolve_quote_timestamp(proposal, portfolio, rule_context)
+        if quote_ts is None:
+            add_veto(
+                "STALE_MARKET_DATA",
+                f"Quote/price timestamp missing; max_quote_age_seconds ({policy.max_quote_age_seconds:g}s) requires fresh market data (fail closed)",
+            )
+        else:
+            quote_age = (eval_ts_utc - quote_ts.astimezone(timezone.utc)).total_seconds()
+            metrics["quote_age_seconds"] = round(quote_age, 4)
+            if quote_age > policy.max_quote_age_seconds + 1e-9 or quote_age < -5.0:
+                add_veto(
+                    "STALE_MARKET_DATA",
+                    f"Market quote age ({quote_age:.2f}s) exceeds max_quote_age_seconds ({policy.max_quote_age_seconds:.2f}s)",
+                )
+
     # 6. Max open positions (only applies when opening a new symbol exposure)
     if held_qty == 0 and portfolio.open_position_count >= policy.max_open_positions:
         add_veto(
@@ -1040,6 +1239,30 @@ def evaluate_proposal(
                     f"Projected net exposure {projected_net_pct:.2f}% exceeds max_net_exposure_pct {policy.max_net_exposure_pct:.2f}%",
                 )
 
+        # 8b''. Opt-in absolute USD net exposure cap (abs(synced_net_exposure_usd) + order_notional <= cap)
+        if policy.max_net_exposure_usd is not None and not reduces_exposure:
+            base_net_exposure_usd = (
+                float(portfolio.synced_net_exposure_usd)
+                if portfolio.synced_net_exposure_usd is not None
+                else sum(
+                    pos.quantity * pos.current_price * pos.contract_multiplier
+                    for pos in portfolio.open_positions
+                )
+            )
+            projected_net_exposure_usd = abs(base_net_exposure_usd) + order_notional_usd
+            metrics["synced_net_exposure_usd"] = round(base_net_exposure_usd, 4)
+            metrics["projected_net_exposure_usd"] = round(projected_net_exposure_usd, 4)
+            if projected_net_exposure_usd > policy.max_net_exposure_usd + 1e-6:
+                if "MAX_NET_EXPOSURE_EXCEEDED" not in reason_codes:
+                    add_veto(
+                        "MAX_NET_EXPOSURE_EXCEEDED",
+                        (
+                            f"Projected net exposure ${projected_net_exposure_usd:,.2f} "
+                            f"(|${base_net_exposure_usd:,.2f}| + ${order_notional_usd:,.2f}) "
+                            f"exceeds max_net_exposure_usd ${policy.max_net_exposure_usd:,.2f}"
+                        ),
+                    )
+
         # 8c. Single-position concentration cap (allow risk-reducing closes; no double-count on flips)
         if not reduces_exposure:
             projected_concentration_pct = (
@@ -1071,6 +1294,7 @@ def evaluate_proposal(
 
         # 9. Stop-loss validation & stop-distance risk computation
         is_pm = _is_prediction_market(proposal)
+        is_payment = _is_payment_venue(proposal)
         stop_distance: Optional[float] = None
         risk_anchor_price = sizing_price if (is_market_order and proposal.side == Side.BUY) else entry_price
 
@@ -1087,7 +1311,7 @@ def evaluate_proposal(
                 )
             else:
                 stop_distance = abs(risk_anchor_price - proposal.stop_price)
-        elif eff_require_stop and not is_pm and not reduces_exposure:
+        elif eff_require_stop and not is_pm and not is_payment and not reduces_exposure:
             add_veto(
                 "MISSING_STOP_LOSS",
                 f"Policy requires a protective stop_price on all new non-prediction-market orders (sleeve={sleeve_name})",
@@ -1589,6 +1813,69 @@ class RiskFirewall:
             )
         return caller_portfolio, None, meta
 
+    def sync_equity_snapshot(
+        self,
+        *,
+        current_equity_usd: float,
+        net_exposure_usd: Optional[float] = None,
+        day_start_equity_usd: Optional[float] = None,
+        account_id: str = "default",
+        trading_date: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> EquitySnapshotRecord:
+        """Persist a live broker equity & net exposure snapshot into SQLite WAL storage."""
+        eval_now = (now or self.now()).astimezone(timezone.utc)
+        with self._lock:
+            return self._state_store.upsert_equity_snapshot(
+                current_equity_usd=current_equity_usd,
+                net_exposure_usd=net_exposure_usd,
+                day_start_equity_usd=day_start_equity_usd,
+                account_key=account_id,
+                trading_date=trading_date,
+                now=eval_now,
+            )
+
+    def get_equity_snapshot(
+        self,
+        *,
+        account_id: str = "default",
+        trading_date: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Optional[EquitySnapshotRecord]:
+        """Read the persisted equity snapshot for the current (or specified) trading date."""
+        eval_now = (now or self.now()).astimezone(timezone.utc)
+        with self._lock:
+            return self._state_store.get_equity_snapshot(
+                account_key=account_id,
+                trading_date=trading_date,
+                now=eval_now,
+            )
+
+    def _merge_equity_snapshot(
+        self,
+        portfolio: PortfolioSnapshot,
+        eq_snap: Optional[EquitySnapshotRecord],
+    ) -> PortfolioSnapshot:
+        if eq_snap is None:
+            return portfolio
+        updates: dict[str, Any] = {}
+        snap_dt = eq_snap.updated_at_dt
+        use_store_equity = portfolio.synced_equity_usd is None or portfolio.equity_snapshot_updated_at is None
+        if not use_store_equity and portfolio.equity_snapshot_updated_at is not None:
+            p_dt = portfolio.equity_snapshot_updated_at
+            p_utc = p_dt.replace(tzinfo=timezone.utc) if p_dt.tzinfo is None else p_dt.astimezone(timezone.utc)
+            if snap_dt >= p_utc:
+                use_store_equity = True
+        if use_store_equity:
+            updates["synced_equity_usd"] = eq_snap.current_equity_usd
+            updates["day_high_water_mark_usd"] = eq_snap.day_high_water_mark_usd
+            updates["equity_snapshot_updated_at"] = snap_dt
+            if portfolio.day_start_equity_usd is None:
+                updates["day_start_equity_usd"] = eq_snap.day_start_equity_usd
+        if portfolio.synced_net_exposure_usd is None:
+            updates["synced_net_exposure_usd"] = eq_snap.net_exposure_usd
+        return portfolio.model_copy(update=updates) if updates else portfolio
+
     def evaluate_proposal(
         self,
         proposal: TradeProposal,
@@ -1638,6 +1925,12 @@ class RiskFirewall:
             cum_notional = quota.daily_notional_usd + quota.reserved_daily_notional_usd
             recent_count = quota.recent_order_count_1m + quota.reserved_count_1m
             eval_portfolio = _merge_quota_into_snapshot(resolved_portfolio, quota)
+            eq_snap = self._state_store.get_equity_snapshot(
+                account_key="default",
+                trading_date=day_key,
+                now=eval_now,
+            )
+            eval_portfolio = self._merge_equity_snapshot(eval_portfolio, eq_snap)
 
             hb: Optional[MonitorHeartbeat] = None
             hb_err: Optional[str] = None

@@ -700,7 +700,7 @@ def handle_jsonrpc_request(
                 "capabilities": {"tools": {}},
                 "serverInfo": {
                     "name": "clearfills-trading-os" if cloud_client else "clearfills-risk-firewall",
-                    "version": "0.9.14",
+                    "version": "0.9.15",
                 },
             },
         )

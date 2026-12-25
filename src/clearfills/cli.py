@@ -1,4 +1,4 @@
-"""Unified CLI for ClearFills (`clearfills init|link-desk|doctor|mcp|proxy|wrap|unwrap|watch|watchdog|sync|validate|redteam|benchmark|compile-policy|schema|prove|validate-adapter|serve|verify-proof`)."""
+"""Unified CLI for ClearFills (`clearfills init|link-desk|doctor|mcp|proxy|wrap|unwrap|watch|watchdog|sync|sync-equity|validate|redteam|benchmark|compile-policy|schema|prove|validate-adapter|serve|verify-proof`)."""
 
 from __future__ import annotations
 
@@ -1964,10 +1964,62 @@ def _cmd_schema(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_sync_equity(args: argparse.Namespace) -> int:
+    from clearfills.proxy.engine import default_global_proxy_state_dir
+    from clearfills_firewall import SQLiteFirewallStateStore
+
+    state_dir: Path = (
+        args.state_dir
+        if args.state_dir is not None
+        else Path(os.environ.get("CLEARFILLS_DATA_DIR") or default_global_proxy_state_dir())
+    )
+    store = SQLiteFirewallStateStore(state_dir / "firewall_state.sqlite3")
+    try:
+        rec = store.upsert_equity_snapshot(
+            current_equity_usd=args.equity,
+            net_exposure_usd=args.net_exposure,
+            day_start_equity_usd=args.day_start_equity,
+            account_key=args.account,
+            trading_date=args.trading_date,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    finally:
+        store.close()
+
+    payload = {
+        "ok": True,
+        "state_dir": str(state_dir),
+        "db_path": str(state_dir / "firewall_state.sqlite3"),
+        "trading_date": rec.trading_date,
+        "account_key": rec.account_key,
+        "day_start_equity_usd": rec.day_start_equity_usd,
+        "day_high_water_mark_usd": rec.day_high_water_mark_usd,
+        "current_equity_usd": rec.current_equity_usd,
+        "net_exposure_usd": rec.net_exposure_usd,
+        "daily_drawdown_usd": round(rec.drawdown_usd, 4),
+        "daily_drawdown_pct": round(rec.drawdown_pct, 4),
+        "updated_at_utc": rec.updated_at_utc,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(f"ClearFills Equity Snapshot Synced ({rec.trading_date} / {rec.account_key})")
+        print(
+            f"  Equity: ${rec.current_equity_usd:,.2f} | Day Start: ${rec.day_start_equity_usd:,.2f} | "
+            f"HWM: ${rec.day_high_water_mark_usd:,.2f} | Drawdown: ${rec.drawdown_usd:,.2f} ({rec.drawdown_pct:.2f}%)"
+        )
+        print(f"  Net Exposure: ${rec.net_exposure_usd:,.2f} | Updated: {rec.updated_at_utc}")
+        print(f"  Store: {state_dir / 'firewall_state.sqlite3'}")
+    return 0
+
+
 def _cmd_validate_adapter(args: argparse.Namespace) -> int:
     from clearfills.schema_tools import validate_adapter_spec
 
-    res = validate_adapter_spec(args.adapter_path)
+    target = str(args.adapter_path)
+    res = validate_adapter_spec(Path(target) if Path(target).is_file() else target)
     if args.json:
         print(json.dumps(res, indent=2, default=str))
         return 0 if res.get("valid") else 1
@@ -2320,9 +2372,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_proxy.add_argument(
         "--adapter",
-        choices=["alpaca", "auto", "config"],
+        choices=["alpaca", "auto", "config", "polymarket", "hyperliquid", "robinhood", "coinbase", "x402"],
         default="alpaca",
-        help="Upstream MCP tool schema adapter (default: alpaca; use 'config' with --adapter-config).",
+        help="Upstream MCP tool schema adapter (default: alpaca; built-ins: alpaca, polymarket, hyperliquid, robinhood, coinbase, x402; or 'config' with --adapter-config).",
     )
     p_proxy.add_argument(
         "--adapter-config",
@@ -2508,6 +2560,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync = sub.add_parser("sync", help="Sync IBKR, EVM wallet, or local snapshot to ClearFills Cloud.")
     p_sync.add_argument("source", choices=["ibkr", "evm", "file"], help="Snapshot source to sync.")
 
+    # sync-equity
+    p_sync_eq = sub.add_parser(
+        "sync-equity",
+        help="Push a live broker account equity & net exposure snapshot into the local SQLite WAL firewall state store.",
+    )
+    p_sync_eq.add_argument("--equity", type=float, required=True, metavar="USD", help="Current live broker account equity in USD.")
+    p_sync_eq.add_argument("--net-exposure", type=float, default=None, metavar="USD", help="Current signed net exposure in USD.")
+    p_sync_eq.add_argument("--day-start-equity", type=float, default=None, metavar="USD", help="Optional day-start equity baseline in USD.")
+    p_sync_eq.add_argument("--account", default="default", help="Account/session key in equity_snapshots (default: default).")
+    p_sync_eq.add_argument("--trading-date", default=None, metavar="YYYY-MM-DD", help="Optional ISO trading date (default: current UTC date).")
+    p_sync_eq.add_argument(
+        "--state-dir",
+        type=Path,
+        default=None,
+        help="State directory containing firewall_state.sqlite3 (default: ~/.clearfills/proxy-state or CLEARFILLS_DATA_DIR).",
+    )
+    p_sync_eq.add_argument("--json", action="store_true", help="Output synced snapshot record as JSON.")
+
     # validate
     p_val = sub.add_parser(
         "validate",
@@ -2583,9 +2653,13 @@ def build_parser() -> argparse.ArgumentParser:
     # validate-adapter
     p_val_adp = sub.add_parser(
         "validate-adapter",
-        help="Strictly validate a BrokerAdapterSpec YAML and run dry-run adversarial smuggling checks.",
+        help="Strictly validate a BrokerAdapterSpec YAML or built-in adapter name (polymarket, hyperliquid, robinhood, coinbase, x402, alpaca) with adversarial dry-run checks.",
     )
-    p_val_adp.add_argument("adapter_path", type=Path, help="Path to declarative adapter YAML.")
+    p_val_adp.add_argument(
+        "adapter_path",
+        type=str,
+        help="Path to declarative adapter YAML, or built-in adapter name (alpaca|polymarket|hyperliquid|robinhood|coinbase|x402).",
+    )
     p_val_adp.add_argument("--json", action="store_true", help="Output structured JSON verification proof.")
 
     # watchdog
@@ -2714,6 +2788,8 @@ def main(argv: list[str] | None = None) -> int:
         return _cmd_watch(args)
     if args.command == "sync":
         return _cmd_sync(args, extra)
+    if args.command == "sync-equity":
+        return _cmd_sync_equity(args)
     if args.command == "validate":
         return _cmd_validate(args)
     if args.command == "redteam":

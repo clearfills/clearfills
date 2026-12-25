@@ -2,14 +2,46 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sqlite3
 import threading
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Literal, Optional
+
+
+@dataclass(frozen=True)
+class EquitySnapshotRecord:
+    """Broker-synced intraday equity & net exposure snapshot persisted in SQLite WAL."""
+
+    trading_date: str
+    account_key: str
+    day_start_equity_usd: float
+    day_high_water_mark_usd: float
+    current_equity_usd: float
+    net_exposure_usd: float
+    updated_at_utc: str
+
+    @property
+    def updated_at_dt(self) -> datetime:
+        parsed = datetime.fromisoformat(self.updated_at_utc)
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+    @property
+    def drawdown_usd(self) -> float:
+        hwm = max(self.day_high_water_mark_usd, self.day_start_equity_usd, self.current_equity_usd)
+        return max(0.0, hwm - self.current_equity_usd)
+
+    @property
+    def drawdown_pct(self) -> float:
+        hwm = max(self.day_high_water_mark_usd, self.day_start_equity_usd, self.current_equity_usd)
+        if hwm <= 0.0:
+            return 0.0
+        return (max(0.0, hwm - self.current_equity_usd) / hwm) * 100.0
 
 
 @dataclass(frozen=True)
@@ -96,6 +128,17 @@ class SQLiteFirewallStateStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_res_acct
                     ON pending_reservations (account_key, status, expires_at_ts);
+
+                CREATE TABLE IF NOT EXISTS equity_snapshots (
+                    trading_date TEXT NOT NULL,
+                    account_key TEXT NOT NULL,
+                    day_start_equity_usd REAL NOT NULL,
+                    day_high_water_mark_usd REAL NOT NULL,
+                    current_equity_usd REAL NOT NULL,
+                    net_exposure_usd REAL NOT NULL DEFAULT 0.0,
+                    updated_at_utc TEXT NOT NULL,
+                    PRIMARY KEY (trading_date, account_key)
+                );
                 """
             )
 
@@ -373,9 +416,120 @@ class SQLiteFirewallStateStore:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    def upsert_equity_snapshot(
+        self,
+        *,
+        current_equity_usd: float,
+        net_exposure_usd: Optional[float] = None,
+        day_start_equity_usd: Optional[float] = None,
+        account_key: str = "default",
+        trading_date: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> EquitySnapshotRecord:
+        """Persist or update a broker-synced equity snapshot in SQLite WAL (tracks intraday high-water mark)."""
+        if isinstance(current_equity_usd, bool) or not math.isfinite(float(current_equity_usd)) or float(current_equity_usd) <= 0.0:
+            raise ValueError(f"current_equity_usd must be a positive finite number (got {current_equity_usd!r})")
+        cur_eq = float(current_equity_usd)
+        if day_start_equity_usd is not None:
+            if isinstance(day_start_equity_usd, bool) or not math.isfinite(float(day_start_equity_usd)) or float(day_start_equity_usd) <= 0.0:
+                raise ValueError(f"day_start_equity_usd must be a positive finite number (got {day_start_equity_usd!r})")
+        if net_exposure_usd is not None:
+            if isinstance(net_exposure_usd, bool) or not math.isfinite(float(net_exposure_usd)):
+                raise ValueError(f"net_exposure_usd must be a finite number (got {net_exposure_usd!r})")
+
+        eval_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        t_date = (trading_date or eval_now.date().isoformat()).strip()
+        acct = (account_key or "default").strip() or "default"
+        updated_iso = eval_now.isoformat()
+
+        with self.transaction():
+            existing = self._conn.execute(
+                """
+                SELECT day_start_equity_usd, day_high_water_mark_usd, net_exposure_usd
+                FROM equity_snapshots
+                WHERE trading_date = ? AND account_key = ?
+                """,
+                (t_date, acct),
+            ).fetchone()
+
+            if existing is not None:
+                eff_day_start = (
+                    float(day_start_equity_usd)
+                    if day_start_equity_usd is not None
+                    else float(existing["day_start_equity_usd"])
+                )
+                eff_hwm = max(float(existing["day_high_water_mark_usd"]), eff_day_start, cur_eq)
+                eff_net = (
+                    float(net_exposure_usd)
+                    if net_exposure_usd is not None
+                    else float(existing["net_exposure_usd"])
+                )
+            else:
+                eff_day_start = float(day_start_equity_usd) if day_start_equity_usd is not None else cur_eq
+                eff_hwm = max(eff_day_start, cur_eq)
+                eff_net = float(net_exposure_usd) if net_exposure_usd is not None else 0.0
+
+            self._conn.execute(
+                """
+                INSERT INTO equity_snapshots (
+                    trading_date, account_key, day_start_equity_usd,
+                    day_high_water_mark_usd, current_equity_usd, net_exposure_usd, updated_at_utc
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(trading_date, account_key) DO UPDATE SET
+                    day_start_equity_usd = excluded.day_start_equity_usd,
+                    day_high_water_mark_usd = excluded.day_high_water_mark_usd,
+                    current_equity_usd = excluded.current_equity_usd,
+                    net_exposure_usd = excluded.net_exposure_usd,
+                    updated_at_utc = excluded.updated_at_utc
+                """,
+                (t_date, acct, eff_day_start, eff_hwm, cur_eq, eff_net, updated_iso),
+            )
+            return EquitySnapshotRecord(
+                trading_date=t_date,
+                account_key=acct,
+                day_start_equity_usd=eff_day_start,
+                day_high_water_mark_usd=eff_hwm,
+                current_equity_usd=cur_eq,
+                net_exposure_usd=eff_net,
+                updated_at_utc=updated_iso,
+            )
+
+    def get_equity_snapshot(
+        self,
+        *,
+        account_key: str = "default",
+        trading_date: Optional[str] = None,
+        now: Optional[datetime] = None,
+    ) -> Optional[EquitySnapshotRecord]:
+        """Fetch the persisted equity snapshot for `(trading_date, account_key)`, or None if absent."""
+        eval_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
+        t_date = (trading_date or eval_now.date().isoformat()).strip()
+        acct = (account_key or "default").strip() or "default"
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT trading_date, account_key, day_start_equity_usd,
+                       day_high_water_mark_usd, current_equity_usd, net_exposure_usd, updated_at_utc
+                FROM equity_snapshots
+                WHERE trading_date = ? AND account_key = ?
+                """,
+                (t_date, acct),
+            ).fetchone()
+            if row is None:
+                return None
+            return EquitySnapshotRecord(
+                trading_date=str(row["trading_date"]),
+                account_key=str(row["account_key"]),
+                day_start_equity_usd=float(row["day_start_equity_usd"]),
+                day_high_water_mark_usd=float(row["day_high_water_mark_usd"]),
+                current_equity_usd=float(row["current_equity_usd"]),
+                net_exposure_usd=float(row["net_exposure_usd"]),
+                updated_at_utc=str(row["updated_at_utc"]),
+            )
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()
 
 
-__all__ = ["FirewallQuotaState", "SQLiteFirewallStateStore"]
+__all__ = ["EquitySnapshotRecord", "FirewallQuotaState", "SQLiteFirewallStateStore"]

@@ -217,6 +217,19 @@ def register_adapter(name: str, adapter_cls: type[UpstreamMCPAdapter]) -> None:
     _ADAPTER_REGISTRY[key] = adapter_cls
 
 
+def _ensure_builtin_adapters_loaded() -> None:
+    if "alpaca" not in _ADAPTER_REGISTRY:
+        from . import alpaca as _alpaca  # noqa: F401
+    if "polymarket" not in _ADAPTER_REGISTRY:
+        from . import builtin_adapters as _builtin_adapters  # noqa: F401
+
+
+def list_builtin_adapters() -> list[str]:
+    """Return sorted canonical built-in adapter names (excluding the 'auto' alias)."""
+    _ensure_builtin_adapters_loaded()
+    return sorted(k for k in _ADAPTER_REGISTRY if k != "auto")
+
+
 def get_adapter(name: str, *, adapter_config: Optional[str | Path] = None) -> UpstreamMCPAdapter:
     """Instantiate a registered upstream MCP adapter by name (or `config` from YAML)."""
     key = name.strip().lower()
@@ -226,6 +239,7 @@ def get_adapter(name: str, *, adapter_config: Optional[str | Path] = None) -> Up
         from .config_adapter import ConfigMCPAdapter
 
         return ConfigMCPAdapter.from_yaml(adapter_config)
+    _ensure_builtin_adapters_loaded()
     if key not in _ADAPTER_REGISTRY:
         available = ", ".join(sorted([*_ADAPTER_REGISTRY, "config"])) or "(none)"
         raise ValueError(f"Unknown proxy adapter {name!r}. Available adapters: {available}")

@@ -2,6 +2,25 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.15 (2026-12-25)
+
+### Added
+- **Five First-Class Built-In Venue & Payment Adapters (`proxy/builtin_adapters.py`, `proxy/adapters.py`, `proxy/wrap.py`, `schema_tools.py`, `cli.py`):**
+  - `polymarket` (`PolymarketMCPAdapter`): Polymarket CLOB tools (`create_order`, `place_order`, `submit_order`, `buy_shares`, `sell_shares`) with `(0, 1]` probability validation, `neg_risk` tracking, and binary USD collateral notional calculation (`size * price` for BUY, `size * (1 - price)` for SELL).
+  - `hyperliquid` (`HyperliquidMCPAdapter`): Hyperliquid Perps tools (`place_order`, `order`, `open_position`, `submit_order`) with `coin`/`is_buy`/`sz`/`limit_px`/`trigger_px`/`reduce_only`/`leverage`, `sz * limit_px` notional calculation, `reduce_only` propagation, and `allow_margin` leverage guard.
+  - `robinhood` (`RobinhoodMCPAdapter`): Robinhood equities and options tools (`place_order`, `submit_order`, `buy_stock`, `sell_stock`, `place_option_order`) with deterministic `100x` contract multiplier detection for options (`place_option_order`, OCC symbols, `instrument_type == "option"`, `option_symbol`, `contracts`).
+  - `coinbase` (`CoinbaseMCPAdapter`): Coinbase Advanced Trade tools (`create_order`, `place_order`, `buy_crypto`, `sell_crypto`) supporting both flat arguments and nested `order_configuration` (`limit_limit_gtc`, `market_market_ioc`, `stop_limit_stop_limit_gtc`, `trigger_bracket_gtc`) with `base_size`/`quote_size` normalization.
+  - `x402` (`X402MCPAdapter`): HTTP `x402` agent payment / spend-guard tools (`pay_x402`, `x402_pay`, `send_payment`, `authorize_payment`, `http_pay`) supporting both decimal USD (`amount_usdc`/`max_amount_usdc`/`amount`) and atomic 6-decimal USDC micro-units (`max_amount_required`), enforcing per-payment notional caps, daily cumulative spend caps, and optional counterparty allowlists (`allowed_symbols`).
+  - Updated `clearfills proxy --adapter`, `clearfills wrap`, `clearfills validate-adapter <name|path>`, and `clearfills schema adapter` (`x-builtin-adapters`) to recognize all built-in adapters seamlessly.
+- **Real-Time Broker-Synced Drawdown, Net Exposure & Stale-Quote Circuit Breakers (`models.py`, `state_store.py`, `policy.py`, `policy_bounds.py`, `smt_prover.py`, `cli.py`):**
+  - Added four backwards-compatible optional `RiskPolicy` fields (default `None`): `max_daily_drawdown_pct`, `max_daily_drawdown_usd`, `max_quote_age_seconds`, and `max_net_exposure_usd`.
+  - Fail-closed reason codes: `DAILY_DRAWDOWN_LIMIT_EXCEEDED`, `STALE_EQUITY_SNAPSHOT` (exempting reducing exits when `allow_reducing_exits_when_kill_switch_tripped=True`), `STALE_MARKET_DATA`, and `MAX_NET_EXPOSURE_EXCEEDED` (reducing exits exempt).
+  - Added SQLite WAL `equity_snapshots` table (`EquitySnapshotRecord`) tracking `day_start_equity_usd`, `day_high_water_mark_usd`, `current_equity_usd`, `net_exposure_usd`, and `updated_at_utc` across process restarts.
+  - Added `clearfills sync-equity --equity <USD> [--net-exposure <USD>] [--day-start-equity <USD>] [--state-dir <DIR>]` CLI command.
+  - Added full analytical (`policy_bounds.py`) and Z3 SMT (`smt_prover.py`) tighten-only verification parity (`Direction.OPTIONAL_LOWER`) for all four new fields.
+- **Self-Healing Execution Enclave Kit (`deploy/execution-enclave/`):**
+  - Added `docker-compose.yml` (isolated UID `10001` `clearfills-proxy`, `health-watchdog`, optional `ib-gateway` bridge on an `internal: true` enclave network), executable `health-watchdog.sh` (auto-`SIGKILL` after 20s `SIGTERM` grace, stale equity detection, `clearfills sync-equity` and `clearfills watchdog --halt-on-orphan` hooks), and `README.md`.
+
 ## 0.9.14 (2026-12-25)
 
 ### Added & Fixed

@@ -20,6 +20,10 @@ risk:
   max_open_positions: 5
   max_total_heat_pct: 5.0
   max_daily_loss_pct: 2.0
+  max_daily_drawdown_pct: null
+  max_daily_drawdown_usd: null
+  max_quote_age_seconds: null
+  max_net_exposure_usd: null
   require_stop_loss: true
   max_order_notional_usd: 25000.0
   max_marketable_deviation_bps: 500.0

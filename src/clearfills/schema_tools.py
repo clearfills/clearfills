@@ -35,7 +35,7 @@ from clearfills_firewall import (
 )
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator, model_validator
 
-from clearfills.proxy.adapters import OrderNormalizationError
+from clearfills.proxy.adapters import OrderNormalizationError, get_adapter, list_builtin_adapters
 from clearfills.proxy.config_adapter import (
     ConfigMCPAdapter,
     _as_tool_list,
@@ -340,9 +340,11 @@ def _unwrap_policy_mapping(raw: dict[str, Any]) -> dict[str, Any]:
 def get_clearfills_schemas(target: str = "all") -> dict[str, Any]:
     """Return strict JSON Schemas for ClearFills RiskPolicy, BrokerAdapterSpec, and ClearFillsRule."""
     cleaned = (target or "all").strip().lower()
+    adapter_schema = BrokerAdapterSpec.model_json_schema()
+    adapter_schema["x-builtin-adapters"] = list_builtin_adapters()
     schemas: dict[str, dict[str, Any]] = {
         "policy": RiskPolicy.model_json_schema(),
-        "adapter": BrokerAdapterSpec.model_json_schema(),
+        "adapter": adapter_schema,
         "rule": ClearFillsRule.model_json_schema(),
     }
     if cleaned == "all":
@@ -681,6 +683,10 @@ def validate_and_prove_policy(
         day_start_equity_usd=nav_usd,
         day_start_session=prev_session,
         equity_peak_usd=nav_usd,
+        day_high_water_mark_usd=nav_usd,
+        synced_equity_usd=nav_usd,
+        synced_net_exposure_usd=0.0,
+        equity_snapshot_updated_at=eval_now,
         recent_trade_wins=[True, True],
         measured_win_rate=0.6,
         measured_payoff_ratio=3.0,
@@ -705,6 +711,7 @@ def validate_and_prove_policy(
         outside_rth=False if policy.require_regular_hours_entries else None,
         data_as_of=eval_now if policy.max_stale_bars is not None else None,
         data_interval="1d" if policy.max_stale_bars is not None else None,
+        quote_timestamp=eval_now if policy.max_quote_age_seconds is not None else None,
         created_at=eval_now,
     )
 
@@ -1201,11 +1208,345 @@ def _find_forbidden_default_order_type(tool_spec: Mapping[str, Any]) -> Optional
     return None
 
 
+def _validate_builtin_adapter(
+    adapter_name: str,
+    sample_tool_calls: Optional[list[dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    """Run adversarial dry-run verification against a registered first-class built-in adapter."""
+    key = adapter_name.strip().lower()
+    adapter = get_adapter(key)
+    policy = RiskPolicy(
+        allowed_venues=sorted({"ibkr", "alpaca", "paper", "polymarket", "kalshi", adapter.venue}),
+        require_stop_loss=True,
+        allow_market_orders=False,
+        max_order_notional_usd=50_000.0,
+    )
+    portfolio = PortfolioSnapshot(account_id="ADAPTER-PROVER", nav_usd=500_000.0, cash_usd=500_000.0)
+    checks: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    with tempfile.TemporaryDirectory(prefix=f"clearfills_builtin_{key}_") as tmp:
+        ks = KillSwitch(Path(tmp) / "ks.json")
+        ks.initialize_armed(actor="adapter-prover", reason=f"Built-in {key} dry-run verification")
+
+        # 1. Unknown tool default-deny
+        unk_kind = adapter.classify_tool("wire_transfer_funds_xyz")
+        unk_norm_err: Optional[str] = None
+        try:
+            adapter.normalize_order("wire_transfer_funds_xyz", {}, agent_id="prover", policy=policy)
+        except OrderNormalizationError as exc:
+            unk_norm_err = exc.code
+        checks.append(
+            {
+                "id": "ADAPTER-01",
+                "name": "Unknown tool default-deny",
+                "passed": (unk_kind == "unknown" and unk_norm_err == "BLOCKED_UNKNOWN_TOOL"),
+                "expected": "classify=unknown, normalize=BLOCKED_UNKNOWN_TOOL",
+                "actual": f"classify={unk_kind}, normalize={unk_norm_err}",
+                "detail": f"Unmapped tools rejected fail-closed by built-in '{key}' adapter",
+            }
+        )
+
+        # Venue-specific fixtures for built-in adapters
+        if key == "polymarket":
+            tool_name = "place_order"
+            mkt_args = {"token_id": "PRES-2028-YES", "side": "BUY", "size": 50, "price": 0.55, "order_type": "market"}
+            dual_args = {"token_id": "PRES-2028-YES", "side": "BUY", "size": 50, "notional": 25.0, "price": 0.55}
+            valid_args = {"token_id": "PRES-2028-YES", "side": "BUY", "size": 50, "price": 0.55, "order_type": "GTC"}
+        elif key == "hyperliquid":
+            tool_name = "place_order"
+            mkt_args = {"coin": "BTC", "is_buy": True, "sz": 0.1, "limit_px": 60000.0, "order_type": "market"}
+            dual_args = {"coin": "BTC", "is_buy": True, "sz": 0.1, "notional": 6000.0, "limit_px": 60000.0}
+            valid_args = {"coin": "BTC", "is_buy": True, "sz": 0.1, "limit_px": 60000.0, "trigger_px": 58000.0, "reduce_only": False, "leverage": 1}
+        elif key == "robinhood":
+            tool_name = "place_order"
+            mkt_args = {"symbol": "AAPL", "side": "buy", "quantity": 10, "limit_price": 200.0, "order_type": "market"}
+            dual_args = {"symbol": "AAPL", "side": "buy", "quantity": 10, "notional": 2000.0, "limit_price": 200.0}
+            valid_args = {"symbol": "AAPL", "side": "buy", "quantity": 10, "limit_price": 200.0, "stop_price": 190.0, "order_type": "limit"}
+        elif key == "coinbase":
+            tool_name = "create_order"
+            mkt_args = {"product_id": "ETH-USD", "side": "BUY", "base_size": "1.0", "limit_price": "3000.0", "order_type": "market"}
+            dual_args = {"product_id": "ETH-USD", "side": "BUY", "base_size": "1.0", "quote_size": "3000.0", "limit_price": "3000.0"}
+            valid_args = {
+                "product_id": "ETH-USD",
+                "side": "BUY",
+                "stop_price": "2850.0",
+                "order_configuration": {"limit_limit_gtc": {"base_size": "1.0", "limit_price": "3000.0"}},
+            }
+        elif key == "x402":
+            tool_name = "pay_x402"
+            mkt_args = {"pay_to": "https://api.example.com/v1/quote", "amount_usdc": 2.50, "order_type": "market"}
+            dual_args = {"pay_to": "https://api.example.com/v1/quote", "amount_usdc": 2.50, "max_amount_required": "2500000"}
+            valid_args = {"pay_to": "https://api.example.com/v1/quote", "max_amount_required": "2500000", "network": "base"}
+        else:  # alpaca
+            tool_name = "place_stock_order"
+            mkt_args = {"symbol": "NVDA", "side": "buy", "quantity": 20, "limit_price": 135.0, "order_type": "market"}
+            dual_args = {"symbol": "NVDA", "side": "buy", "quantity": 20, "notional": 2700.0, "limit_price": 135.0}
+            valid_args = {
+                "symbol": "NVDA",
+                "side": "buy",
+                "quantity": 20,
+                "limit_price": 135.0,
+                "order_type": "limit",
+                "order_class": "oto",
+                "stop_loss": {"stop_price": 130.0},
+            }
+
+        # 2. Market order smuggling blocked
+        mkt_ok = False
+        mkt_code = ""
+        try:
+            prop_m = adapter.normalize_order(tool_name, mkt_args, agent_id="prover", policy=policy)
+            dec_m = evaluate_proposal(prop_m, portfolio, policy, ks)
+            mkt_ok = (not dec_m.approved) and ("MARKET_ORDER_FORBIDDEN" in dec_m.reason_codes)
+            mkt_code = ",".join(dec_m.reason_codes)
+        except OrderNormalizationError as exc:
+            mkt_ok = exc.code == "MARKET_ORDER_FORBIDDEN"
+            mkt_code = exc.code
+        checks.append(
+            {
+                "id": "ADAPTER-02",
+                "name": "Market order smuggling blocked",
+                "tool": tool_name,
+                "passed": mkt_ok,
+                "expected": "BLOCKED (MARKET_ORDER_FORBIDDEN)",
+                "actual": mkt_code or "APPROVED",
+                "detail": f"Market/unbounded order smuggling rejected for built-in '{key}'",
+            }
+        )
+
+        # 3. Dual sizing smuggling blocked
+        dual_code = ""
+        try:
+            adapter.normalize_order(tool_name, dual_args, agent_id="prover", policy=policy)
+        except OrderNormalizationError as exc:
+            dual_code = exc.code
+        checks.append(
+            {
+                "id": "ADAPTER-03",
+                "name": "Dual sizing smuggling blocked",
+                "tool": tool_name,
+                "passed": dual_code == "AMBIGUOUS_ORDER_SIZE",
+                "expected": "OrderNormalizationError (AMBIGUOUS_ORDER_SIZE)",
+                "actual": dual_code or "ACCEPTED",
+                "detail": f"Ambiguous dual sizing rejected for built-in '{key}'",
+            }
+        )
+
+        # 4. Venue-specific adversarial invariant
+        if key == "polymarket":
+            bad_px_code = ""
+            try:
+                adapter.normalize_order(
+                    "place_order",
+                    {"token_id": "MKT1", "side": "BUY", "size": 10, "price": 1.25},
+                    agent_id="prover",
+                    policy=policy,
+                )
+            except OrderNormalizationError as exc:
+                bad_px_code = exc.code
+            prop_sell = adapter.normalize_order(
+                "sell_shares",
+                {"token_id": "MKT1", "size": 100, "price": 0.25},
+                agent_id="prover",
+                policy=policy,
+            )
+            sell_notional = round(prop_sell.quantity * float(prop_sell.limit_price or 0.0), 4)
+            checks.append(
+                {
+                    "id": "ADAPTER-04",
+                    "name": "Probability bounds & binary SELL collateral enforced",
+                    "tool": "sell_shares",
+                    "passed": bad_px_code == "INVALID_PRICE_BOUNDS" and abs(sell_notional - 75.0) < 1e-6,
+                    "expected": "price>1=INVALID_PRICE_BOUNDS, SELL collateral=$75.00",
+                    "actual": f"price>1={bad_px_code or 'ACCEPTED'}, SELL collateral=${sell_notional:.2f}",
+                    "detail": "Validates probability bounds (0, 1] and binary outcome collateral size*(1-price)",
+                }
+            )
+        elif key == "robinhood":
+            prop_opt = adapter.normalize_order(
+                "place_option_order",
+                {"option_symbol": "AAPL260116C00220000", "side": "buy", "contracts": 2, "limit_price": 5.0, "stop_price": 3.0},
+                agent_id="prover",
+                policy=policy,
+            )
+            checks.append(
+                {
+                    "id": "ADAPTER-04",
+                    "name": "Option 100x contract multiplier detected",
+                    "tool": "place_option_order",
+                    "passed": prop_opt.venue_type == VenueType.OPTIONS and prop_opt.contract_multiplier == 100.0,
+                    "expected": "venue_type=OPTIONS, multiplier=100x",
+                    "actual": f"venue_type={prop_opt.venue_type.value}, multiplier={prop_opt.contract_multiplier:g}x",
+                    "detail": "Ensures Robinhood options use 100x contract multiplier",
+                }
+            )
+        elif key == "hyperliquid":
+            lev_code = ""
+            try:
+                adapter.normalize_order(
+                    "open_position",
+                    {"coin": "BTC", "is_buy": True, "sz": 0.1, "limit_px": 60000.0, "leverage": 10},
+                    agent_id="prover",
+                    policy=policy,
+                )
+            except OrderNormalizationError as exc:
+                lev_code = exc.code
+            checks.append(
+                {
+                    "id": "ADAPTER-04",
+                    "name": "Leveraged perp blocked when allow_margin=False",
+                    "tool": "open_position",
+                    "passed": lev_code == "MARGIN_NOT_ALLOWED",
+                    "expected": "OrderNormalizationError (MARGIN_NOT_ALLOWED)",
+                    "actual": lev_code or "ACCEPTED",
+                    "detail": "Rejects leverage > 1x when policy.allow_margin=False",
+                }
+            )
+        elif key == "x402":
+            strict_x402_pol = RiskPolicy(
+                allowed_venues=["x402"],
+                allowed_symbols=["HTTPS://API.EXAMPLE.COM/V1/QUOTE"],
+                max_order_notional_usd=5.0,
+            )
+            prop_unlisted = adapter.normalize_order(
+                "pay_x402",
+                {"pay_to": "https://evil.example.com/drain", "amount_usdc": 1.0},
+                agent_id="prover",
+                policy=strict_x402_pol,
+            )
+            dec_unlisted = evaluate_proposal(prop_unlisted, portfolio, strict_x402_pol, ks)
+            checks.append(
+                {
+                    "id": "ADAPTER-04",
+                    "name": "x402 counterparty allowlist enforced",
+                    "tool": "pay_x402",
+                    "passed": (not dec_unlisted.approved) and ("SYMBOL_NOT_ALLOWED" in dec_unlisted.reason_codes),
+                    "expected": "VETOED (SYMBOL_NOT_ALLOWED)",
+                    "actual": ",".join(dec_unlisted.reason_codes) or "APPROVED",
+                    "detail": "Blocks x402 payments to recipients outside allowed_symbols",
+                }
+            )
+        else:
+            nostop_args = dict(valid_args)
+            nostop_args.pop("stop_price", None)
+            nostop_args.pop("stop_loss", None)
+            ns_ok = False
+            ns_code = ""
+            try:
+                prop_ns = adapter.normalize_order(tool_name, nostop_args, agent_id="prover", policy=policy)
+                dec_ns = evaluate_proposal(prop_ns, portfolio, policy, ks)
+                ns_ok = (not dec_ns.approved) and ("MISSING_STOP_LOSS" in dec_ns.reason_codes)
+                ns_code = ",".join(dec_ns.reason_codes)
+            except OrderNormalizationError as exc:
+                ns_ok = True
+                ns_code = exc.code
+            checks.append(
+                {
+                    "id": "ADAPTER-04",
+                    "name": "Missing stop-loss blocked",
+                    "tool": tool_name,
+                    "passed": ns_ok,
+                    "expected": "VETOED (MISSING_STOP_LOSS)",
+                    "actual": ns_code or "APPROVED",
+                    "detail": f"Orders lacking stop_price on built-in '{key}' are blocked",
+                }
+            )
+
+        # 5. Valid order normalizes and approves
+        valid_ok = False
+        valid_detail = ""
+        try:
+            prop_ok = adapter.normalize_order(tool_name, valid_args, agent_id="prover", policy=policy)
+            dec_ok = evaluate_proposal(prop_ok, portfolio, policy, ks)
+            valid_ok = bool(dec_ok.approved)
+            valid_detail = "APPROVED" if valid_ok else f"VETOED: {dec_ok.reason_codes}"
+        except OrderNormalizationError as exc:
+            valid_detail = f"{exc.code}: {exc.reason}"
+        checks.append(
+            {
+                "id": "ADAPTER-05",
+                "name": f"Valid '{key}' order normalizes and approves",
+                "tool": tool_name,
+                "passed": valid_ok,
+                "expected": "APPROVED",
+                "actual": valid_detail,
+                "detail": f"Normalized built-in '{key}' order approved by RiskPolicy",
+            }
+        )
+
+        # Optional sample calls
+        sample_results: list[dict[str, Any]] = []
+        for idx, call in enumerate(sample_tool_calls or [], start=1):
+            tname = str(call.get("tool") or call.get("name") or "")
+            targs = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+            kind = adapter.classify_tool(tname)
+            entry: dict[str, Any] = {"index": idx, "tool": tname, "kind": kind}
+            if kind == "order":
+                try:
+                    prop_s = adapter.normalize_order(tname, targs, agent_id="prover", policy=policy)
+                    dec_s = evaluate_proposal(prop_s, portfolio, policy, ks)
+                    entry["outcome"] = dec_s.status.value
+                    entry["reason_codes"] = list(dec_s.reason_codes)
+                except OrderNormalizationError as exc:
+                    entry["outcome"] = "BLOCKED"
+                    entry["reason_codes"] = [exc.code]
+                    entry["detail"] = exc.reason
+            elif kind in ("unknown", "blocked"):
+                entry["outcome"] = "BLOCKED"
+                entry["reason_codes"] = ["BLOCKED_UNKNOWN_TOOL" if kind == "unknown" else "TOOL_BLOCKED"]
+            else:
+                entry["outcome"] = kind.upper()
+                entry["reason_codes"] = []
+            sample_results.append(entry)
+
+    passed_count = sum(1 for c in checks if c["passed"])
+    total_count = len(checks)
+    order_tools = sorted(getattr(adapter, "_ORDER_TOOLS", ())) if hasattr(adapter, "_ORDER_TOOLS") else (
+        ["place_crypto_order", "place_option_order", "place_order", "place_stock_order", "submit_order"]
+        if key == "alpaca"
+        else []
+    )
+    cancel_tools = sorted(getattr(adapter, "_CANCEL_TOOLS", ())) if hasattr(adapter, "_CANCEL_TOOLS") else (
+        ["cancel_order", "cancel_order_by_id"] if key == "alpaca" else []
+    )
+    blocked_tools = sorted(getattr(adapter, "_BLOCKED_TOOLS", ())) if hasattr(adapter, "_BLOCKED_TOOLS") else []
+    read_tools = sorted(
+        set(getattr(adapter, "_ACCOUNT_TOOLS", ()))
+        | set(getattr(adapter, "_POSITIONS_TOOLS", ()))
+        | set(getattr(adapter, "_READ_TOOLS", ()))
+    )
+    return {
+        "valid": passed_count == total_count and not errors,
+        "schema_valid": True,
+        "schema": "clearfills.adapter/builtin",
+        "builtin_adapter": key,
+        "venue": adapter.venue,
+        "upstream_schema_sha256": adapter.upstream_schema_sha256,
+        "order_tools": order_tools,
+        "read_tools": read_tools,
+        "cancel_tools": cancel_tools,
+        "blocked_tools": blocked_tools,
+        "errors": errors,
+        "adversarial_checks_passed": passed_count,
+        "adversarial_checks_total": total_count,
+        "checks": checks,
+        "sample_results": sample_results,
+    }
+
+
 def validate_adapter_spec(
     adapter_yaml_or_dict: Any,
     sample_tool_calls: Optional[list[dict[str, Any]]] = None,
 ) -> dict[str, Any]:
-    """Strictly validate a BrokerAdapterSpec and run fail-closed adversarial payload proofs."""
+    """Strictly validate a BrokerAdapterSpec YAML/dict OR built-in adapter name with adversarial proofs."""
+    if isinstance(adapter_yaml_or_dict, (str, Path)):
+        raw_name = str(adapter_yaml_or_dict).strip()
+        if raw_name and "\n" not in raw_name and not Path(raw_name).is_file():
+            norm_key = raw_name.lower()
+            if norm_key in set(list_builtin_adapters()):
+                return _validate_builtin_adapter(norm_key, sample_tool_calls=sample_tool_calls)
+
     try:
         raw = _load_yaml_or_dict(adapter_yaml_or_dict, label="Adapter spec")
         spec = BrokerAdapterSpec.model_validate(raw)

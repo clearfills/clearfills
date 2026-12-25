@@ -25,6 +25,7 @@ from .policy import (
     _ET,
     _compute_effective_portfolio_heat_pct,
     _position_risk_usd,
+    _resolve_quote_timestamp,
     RiskPolicy,
     SleevePolicy,
 )
@@ -193,6 +194,14 @@ class _SymbolicState:
     outside_rth: Any
     has_equity_peak: Any
     equity_peak_usd: Any
+    has_equity_snapshot: Any
+    equity_snapshot_age_seconds: Any
+    synced_equity_usd: Any
+    day_hwm_equity_usd: Any
+    has_quote_timestamp: Any
+    quote_age_seconds: Any
+    has_synced_net_exposure: Any
+    synced_net_exposure_usd: Any
     has_recent_trade_wins: Any
     consecutive_losses: Any
     has_data_as_of: Any
@@ -437,6 +446,14 @@ def _build_symbolic_state(
     outside_rth = z3.Bool("order_outside_rth")
     has_equity_peak = z3.Bool("pf_has_equity_peak")
     equity_peak_usd = z3.Real("pf_equity_peak_usd")
+    has_equity_snapshot = z3.Bool("pf_has_equity_snapshot")
+    equity_snapshot_age_seconds = z3.Real("pf_equity_snapshot_age_seconds")
+    synced_equity_usd = z3.Real("pf_synced_equity_usd")
+    day_hwm_equity_usd = z3.Real("pf_day_hwm_equity_usd")
+    has_quote_timestamp = z3.Bool("order_has_quote_timestamp")
+    quote_age_seconds = z3.Real("order_quote_age_seconds")
+    has_synced_net_exposure = z3.Bool("pf_has_synced_net_exposure")
+    synced_net_exposure_usd = z3.Real("pf_synced_net_exposure_usd")
     has_recent_trade_wins = z3.Bool("pf_has_recent_trade_wins")
     consecutive_losses = z3.Int("pf_consecutive_losses")
     has_data_as_of = z3.Bool("order_has_data_as_of")
@@ -599,6 +616,7 @@ def _build_symbolic_state(
         mins_before_early_close >= -720,
         mins_before_early_close <= 720,
         z3.Implies(has_equity_peak, equity_peak_usd > 0),
+        z3.Implies(has_equity_snapshot, z3.And(synced_equity_usd > 0, day_hwm_equity_usd > 0)),
         consecutive_losses >= 0,
         stale_bars_age >= 0,
         sector_positions >= 0,
@@ -699,6 +717,14 @@ def _build_symbolic_state(
         outside_rth=outside_rth,
         has_equity_peak=has_equity_peak,
         equity_peak_usd=equity_peak_usd,
+        has_equity_snapshot=has_equity_snapshot,
+        equity_snapshot_age_seconds=equity_snapshot_age_seconds,
+        synced_equity_usd=synced_equity_usd,
+        day_hwm_equity_usd=day_hwm_equity_usd,
+        has_quote_timestamp=has_quote_timestamp,
+        quote_age_seconds=quote_age_seconds,
+        has_synced_net_exposure=has_synced_net_exposure,
+        synced_net_exposure_usd=synced_net_exposure_usd,
         has_recent_trade_wins=has_recent_trade_wins,
         consecutive_losses=consecutive_losses,
         has_data_as_of=has_data_as_of,
@@ -1034,6 +1060,57 @@ def encode_policy_verdict(
             )
         )
 
+    # 5b. Real-time broker-synced intraday drawdown circuit breaker (pct & USD)
+    if policy.max_daily_drawdown_pct is not None or policy.max_daily_drawdown_usd is not None:
+        eff_eq_max_age = (
+            min(policy.max_snapshot_age_seconds, policy.max_quote_age_seconds)
+            if policy.max_quote_age_seconds is not None
+            else policy.max_snapshot_age_seconds
+        )
+        eq_fresh = z3.And(
+            state.has_equity_snapshot,
+            state.equity_snapshot_age_seconds >= _real(z3, -5.0),
+            state.equity_snapshot_age_seconds <= _real(z3, eff_eq_max_age),
+        )
+        if policy.allow_reducing_exits_when_kill_switch_tripped:
+            conjuncts.append(z3.Implies(z3.Not(reduces_exposure), eq_fresh))
+        else:
+            conjuncts.append(eq_fresh)
+
+        hwm_base = z3.If(
+            z3.And(state.has_day_start_equity, state.day_start_equity_usd > state.day_hwm_equity_usd),
+            state.day_start_equity_usd,
+            state.day_hwm_equity_usd,
+        )
+        hwm_eff = z3.If(state.synced_equity_usd > hwm_base, state.synced_equity_usd, hwm_base)
+        if policy.max_daily_drawdown_pct is not None:
+            conjuncts.append(
+                z3.Implies(
+                    z3.And(z3.Not(reduces_exposure), eq_fresh),
+                    (hwm_eff - state.synced_equity_usd) * 100 <= _real(z3, policy.max_daily_drawdown_pct) * hwm_eff,
+                )
+            )
+        if policy.max_daily_drawdown_usd is not None:
+            conjuncts.append(
+                z3.Implies(
+                    z3.And(z3.Not(reduces_exposure), eq_fresh),
+                    (hwm_eff - state.synced_equity_usd) <= _real(z3, policy.max_daily_drawdown_usd),
+                )
+            )
+
+    # 5c. Stale quote / market data circuit breaker
+    if policy.max_quote_age_seconds is not None:
+        conjuncts.append(
+            z3.Implies(
+                z3.Not(reduces_exposure),
+                z3.And(
+                    state.has_quote_timestamp,
+                    state.quote_age_seconds >= _real(z3, -5.0),
+                    state.quote_age_seconds <= _real(z3, policy.max_quote_age_seconds),
+                ),
+            )
+        )
+
     # 6. Max open positions
     conjuncts.append(z3.Implies(state.held_qty == 0, state.open_position_count < policy.max_open_positions))
 
@@ -1201,6 +1278,17 @@ def encode_policy_verdict(
             )
         )
 
+    # 8b''. Max absolute USD net exposure cap
+    if policy.max_net_exposure_usd is not None:
+        base_net = z3.If(state.has_synced_net_exposure, state.synced_net_exposure_usd, state.signed_mv_usd)
+        abs_base_net = z3.If(base_net >= 0, base_net, -base_net)
+        conjuncts.append(
+            z3.Implies(
+                z3.Not(reduces_exposure),
+                abs_base_net + order_notional <= _real(z3, policy.max_net_exposure_usd),
+            )
+        )
+
     # 8c. Position concentration cap (with flip deduplication + pending symbol notional)
     conjuncts.append(
         z3.Implies(
@@ -1231,6 +1319,7 @@ def encode_policy_verdict(
         state.venue == "kalshi",
         state.venue == "polymarket",
     )
+    is_payment = state.venue == z3.StringVal("x402")
     risk_anchor_price = z3.If(z3.And(is_mkt, state.side == "BUY"), sizing_price, entry_price)
     valid_stop_dir = z3.If(
         state.side == "BUY",
@@ -1240,7 +1329,7 @@ def encode_policy_verdict(
     conjuncts.append(z3.Implies(state.has_stop_price, valid_stop_dir))
     conjuncts.append(
         z3.Implies(
-            z3.And(eff_require_stop, z3.Not(is_pm), z3.Not(reduces_exposure)),
+            z3.And(eff_require_stop, z3.Not(is_pm), z3.Not(is_payment), z3.Not(reduces_exposure)),
             state.has_stop_price,
         )
     )
@@ -1767,6 +1856,24 @@ def evaluate_policy_z3_ground(
     ctx_ccy_str = _norm_upper(ctx_ccy)
     tif_str = _norm_upper(proposal.time_in_force)
 
+    has_eq_snap = portfolio.synced_equity_usd is not None and portfolio.equity_snapshot_updated_at is not None
+    eq_snap_age = 0.0
+    if has_eq_snap and portfolio.equity_snapshot_updated_at is not None:
+        eq_u = portfolio.equity_snapshot_updated_at
+        eq_u_utc = eq_u.replace(tzinfo=timezone.utc) if eq_u.tzinfo is None else eq_u.astimezone(timezone.utc)
+        eq_snap_age = (eval_dt - eq_u_utc).total_seconds()
+    synced_eq_val = float(portfolio.synced_equity_usd) if portfolio.synced_equity_usd is not None else portfolio.nav_usd
+    day_hwm_val = (
+        float(portfolio.day_high_water_mark_usd)
+        if portfolio.day_high_water_mark_usd is not None
+        else synced_eq_val
+    )
+    resolved_qts = _resolve_quote_timestamp(proposal, portfolio, rule_context)
+    has_qts = resolved_qts is not None
+    q_age_val = (eval_dt - resolved_qts.astimezone(timezone.utc)).total_seconds() if resolved_qts is not None else 0.0
+    has_synced_net = portfolio.synced_net_exposure_usd is not None
+    synced_net_val = float(portfolio.synced_net_exposure_usd) if has_synced_net else 0.0
+
     base_eqs = [
         state.symbol == z3.StringVal(sym),
         state.side == z3.StringVal(proposal.side.value),
@@ -1835,6 +1942,14 @@ def evaluate_policy_z3_ground(
         state.outside_rth == z3.BoolVal(bool(proposal.outside_rth) if proposal.outside_rth is not None else True),
         state.has_equity_peak == z3.BoolVal(portfolio.equity_peak_usd is not None),
         state.equity_peak_usd == _real(z3, portfolio.equity_peak_usd if portfolio.equity_peak_usd is not None else portfolio.nav_usd),
+        state.has_equity_snapshot == z3.BoolVal(has_eq_snap),
+        state.equity_snapshot_age_seconds == _real(z3, eq_snap_age),
+        state.synced_equity_usd == _real(z3, synced_eq_val),
+        state.day_hwm_equity_usd == _real(z3, day_hwm_val),
+        state.has_quote_timestamp == z3.BoolVal(has_qts),
+        state.quote_age_seconds == _real(z3, q_age_val),
+        state.has_synced_net_exposure == z3.BoolVal(has_synced_net),
+        state.synced_net_exposure_usd == _real(z3, synced_net_val),
         state.has_recent_trade_wins == z3.BoolVal(portfolio.recent_trade_wins is not None),
         state.consecutive_losses == z3.IntVal(consec_losses),
         state.has_data_as_of == z3.BoolVal(proposal.data_as_of is not None),

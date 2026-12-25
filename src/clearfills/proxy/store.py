@@ -20,9 +20,11 @@ except ImportError:  # pragma: no cover (Windows fallback)
     fcntl = None  # type: ignore[assignment]
 
 from clearfills_firewall import (
+    EquitySnapshotRecord,
     PortfolioProvider,
     PortfolioSnapshot,
     Position,
+    SQLiteFirewallStateStore,
     TradeProposal,
     VenueType,
     canonical_order_hash,
@@ -43,6 +45,7 @@ class PassivePortfolioProvider(PortfolioProvider):
         self._positions_hydrated: bool = False
         self._dirty: bool = True
         self._reference_prices: dict[str, float] = {}
+        self._quote_timestamps: dict[str, datetime] = {}
         self._pending_buy_notional_usd: Optional[float] = None
         self._pending_open_notional_by_symbol: Optional[dict[str, float]] = None
         self._pending_gross_exposure_usd: Optional[float] = None
@@ -57,6 +60,12 @@ class PassivePortfolioProvider(PortfolioProvider):
         merged_refs.update(self._reference_prices)
         if merged_refs:
             updates["reference_prices"] = merged_refs
+        merged_qts: dict[str, datetime] = {}
+        if snap.quote_timestamps:
+            merged_qts.update(snap.quote_timestamps)
+        merged_qts.update(self._quote_timestamps)
+        if merged_qts:
+            updates["quote_timestamps"] = merged_qts
         if self._pending_buy_notional_usd is not None and self._pending_buy_notional_usd > 0:
             updates["pending_buy_notional_usd"] = round(self._pending_buy_notional_usd, 4)
         else:
@@ -117,13 +126,22 @@ class PassivePortfolioProvider(PortfolioProvider):
                 self._pending_positions = copied
             self._dirty = not (self._account_hydrated and self._positions_hydrated)
 
-    def update_reference_price(self, symbol: str, price: float) -> None:
-        """Record a trusted live quote/reference price for `symbol`."""
+    def update_reference_price(
+        self,
+        symbol: str,
+        price: float,
+        *,
+        timestamp: Optional[datetime] = None,
+    ) -> None:
+        """Record a trusted live quote/reference price (and optional UTC quote timestamp) for `symbol`."""
         sym = symbol.strip().upper()
         if not sym or price <= 0:
             return
         with self._lock:
             self._reference_prices[sym] = float(price)
+            if timestamp is not None:
+                ts_utc = timestamp if timestamp.tzinfo is not None else timestamp.replace(tzinfo=timezone.utc)
+                self._quote_timestamps[sym] = ts_utc
             if self._snapshot is not None:
                 self._snapshot = self._with_overlay_locked(self._snapshot)
 

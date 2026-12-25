@@ -595,6 +595,11 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
                 "MULTI_LEG_ORDER_FORBIDDEN",
                 "Multi-leg option orders ('place_multi_leg_option_order') are rejected; only single-leg orders are inspected.",
             )
+        if cleaned_tool not in _ORDER_TOOLS:
+            raise OrderNormalizationError(
+                "BLOCKED_UNKNOWN_TOOL",
+                f"Tool {tool_name!r} is not a recognized Alpaca order tool.",
+            )
 
         order_class = str(arguments.get("order_class") or "").strip().lower()
         if order_class == "mleg":

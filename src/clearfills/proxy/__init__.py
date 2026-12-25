@@ -6,9 +6,17 @@ from .adapters import (
     UpstreamMCPAdapter,
     extract_mcp_payload,
     get_adapter,
+    list_builtin_adapters,
     register_adapter,
 )
 from .alpaca import AlpacaMCPAdapter
+from .builtin_adapters import (
+    CoinbaseMCPAdapter,
+    HyperliquidMCPAdapter,
+    PolymarketMCPAdapter,
+    RobinhoodMCPAdapter,
+    X402MCPAdapter,
+)
 from .config_adapter import (
     ConfigMCPAdapter,
     compute_upstream_schema_sha256,
@@ -39,17 +47,21 @@ from .engine import (
     run_stdio_proxy,
 )
 from .store import (
+    EquitySnapshotRecord,
     HeldOrder,
     HeldOrderStore,
     PassivePortfolioProvider,
+    SQLiteFirewallStateStore,
     compute_arguments_hash,
     verify_held_order_integrity,
 )
 from .wrap import (
+    BUILTIN_ADAPTER_KEYWORDS,
     TRADING_SERVER_KEYWORDS,
     WrapReport,
     WrapServerAction,
     default_mcp_config_candidates,
+    detect_builtin_adapter,
     discover_mcp_configs,
     format_wrap_report,
     is_trading_mcp_server,
@@ -61,16 +73,23 @@ from .wrap import (
 
 __all__ = [
     "AlpacaMCPAdapter",
+    "BUILTIN_ADAPTER_KEYWORDS",
     "CloudBridgeHTTPError",
+    "CoinbaseMCPAdapter",
     "ConfigMCPAdapter",
     "DEFAULT_CLOUD_API_URL",
     "DemoBrokerUpstream",
+    "EquitySnapshotRecord",
     "HeldOrder",
     "HeldOrderStore",
+    "HyperliquidMCPAdapter",
     "MCPProxyEngine",
     "OrderNormalizationError",
     "PassivePortfolioProvider",
+    "PolymarketMCPAdapter",
     "ProxyPolicyConfig",
+    "RobinhoodMCPAdapter",
+    "SQLiteFirewallStateStore",
     "StreamableHTTPMCPClient",
     "SubprocessMCPClient",
     "TRADING_SERVER_KEYWORDS",
@@ -79,6 +98,7 @@ __all__ = [
     "UpstreamTransport",
     "WrapReport",
     "WrapServerAction",
+    "X402MCPAdapter",
     "apply_adapter_default_venues",
     "build_proxy_report",
     "compute_arguments_hash",
@@ -87,6 +107,7 @@ __all__ = [
     "default_global_proxy_state_dir",
     "default_mcp_config_candidates",
     "default_proxy_state_dir",
+    "detect_builtin_adapter",
     "discover_mcp_configs",
     "extract_mcp_payload",
     "format_demo_output",
@@ -97,6 +118,7 @@ __all__ = [
     "inspect_upstream_mcp",
     "is_http_mcp_url",
     "is_trading_mcp_server",
+    "list_builtin_adapters",
     "load_proxy_policy",
     "parse_upstream_headers",
     "parse_wrapped_entry",

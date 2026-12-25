@@ -269,9 +269,10 @@ def apply_adapter_default_venues(
     *,
     adapter_name: str,
 ) -> RiskPolicy:
-    """Include `--adapter config` declared venue(s) when no explicit allowed_venues restriction was configured."""
+    """Include the selected adapter's declared venue(s) when no explicit allowed_venues restriction was configured."""
+    del adapter_name
     policy = policy_cfg.policy
-    if adapter_name.strip().lower() != "config" or policy_cfg.explicit_allowed_venues:
+    if policy_cfg.explicit_allowed_venues:
         return policy
 
     candidates: set[str] = set()
@@ -1166,6 +1167,8 @@ class MCPProxyEngine:
                 )
                 if snap is not None:
                     self.portfolio_provider.update_account(snap)
+                    if getattr(self.adapter, "account_includes_positions", False):
+                        self.portfolio_provider.update_positions(list(snap.open_positions))
 
         pos_tool = self.adapter.preferred_positions_tool(self._available_tools)
         if pos_tool:
@@ -1223,14 +1226,21 @@ class MCPProxyEngine:
         )
         has_explicit_quote_cfg = bool(getattr(self.adapter, "_quote_tools", None))
         has_auto_quote_lookup = bool(getattr(self.adapter, "auto_quote_lookup", False))
+        need_quote_ts = (
+            self.service.policy.max_quote_age_seconds is not None
+            and proposal.quote_timestamp is None
+            and (snap is None or snap.quote_timestamp_for(sym) is None)
+        )
         need_quote_call = (
             self.upstream is not None
             and (
                 has_explicit_quote_cfg
+                or need_quote_ts
                 or (ref_px is None and has_auto_quote_lookup)
                 or (ref_px is None and proposal.order_type == OrderType.MARKET and eff_allow_market)
             )
         )
+        quote_ts = None
         if need_quote_call and hasattr(self.adapter, "preferred_quote_tool"):
             try:
                 self._discover_tools_if_needed()
@@ -1244,6 +1254,17 @@ class MCPProxyEngine:
                     q_resp = self._call_upstream_tool(quote_tool, {sym_arg: sym})
                     q_res = q_resp.get("result")
                     if isinstance(q_res, dict) and not q_res.get("isError") and "error" not in q_resp:
+                        from clearfills_firewall.policy import _parse_context_timestamp
+
+                        q_payload = extract_mcp_payload(q_res)
+                        if isinstance(q_payload, dict):
+                            for ts_key in ("timestamp", "quote_timestamp", "t", "updated_at", "as_of"):
+                                parsed_ts = _parse_context_timestamp(q_payload.get(ts_key))
+                                if parsed_ts is not None:
+                                    quote_ts = parsed_ts
+                                    break
+                        if quote_ts is None:
+                            quote_ts = self.service.now()
                         parsed_px = (
                             self.adapter.parse_quote_response(quote_tool, q_res, sym)
                             if hasattr(self.adapter, "parse_quote_response")
@@ -1260,9 +1281,14 @@ class MCPProxyEngine:
 
         if ref_px is not None and ref_px > 0:
             self._last_seen_prices[sym] = ref_px
-            self.portfolio_provider.update_reference_price(sym, ref_px)
+            self.portfolio_provider.update_reference_price(sym, ref_px, timestamp=quote_ts)
+            updates: dict[str, Any] = {}
             if proposal.reference_price_usd != ref_px:
-                return proposal.model_copy(update={"reference_price_usd": ref_px})
+                updates["reference_price_usd"] = ref_px
+            if quote_ts is not None and proposal.quote_timestamp is None:
+                updates["quote_timestamp"] = quote_ts
+            if updates:
+                return proposal.model_copy(update=updates)
         return proposal
 
     def _evaluate_propose_no_record(
@@ -1565,6 +1591,8 @@ class MCPProxyEngine:
                 )
                 if snap is not None:
                     self.portfolio_provider.update_account(snap)
+                    if getattr(self.adapter, "account_includes_positions", False):
+                        self.portfolio_provider.update_positions(list(snap.open_positions))
             elif kind == "positions_read":
                 positions = self.adapter.parse_positions_response(
                     tool_name,

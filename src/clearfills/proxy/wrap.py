@@ -24,6 +24,8 @@ TRADING_SERVER_KEYWORDS: tuple[str, ...] = (
     "kalshi",
     "polymarket",
     "coinbase",
+    "robinhood",
+    "x402",
     "kraken",
     "schwab",
     "tradier",
@@ -36,6 +38,15 @@ TRADING_SERVER_KEYWORDS: tuple[str, ...] = (
     "etrade",
     "tastytrade",
     "webull",
+)
+
+BUILTIN_ADAPTER_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("alpaca", ("alpaca",)),
+    ("polymarket", ("polymarket",)),
+    ("hyperliquid", ("hyperliquid",)),
+    ("robinhood", ("robinhood",)),
+    ("coinbase", ("coinbase",)),
+    ("x402", ("x402",)),
 )
 
 _TRADE_WORD_RE = re.compile(r"(?:^|[-_.\s])trade(?:$|[-_.\s])", re.IGNORECASE)
@@ -239,22 +250,30 @@ def parse_wrapped_entry(entry: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     }
 
 
-def is_alpaca_mcp_server(server_name: str, entry: Mapping[str, Any]) -> bool:
-    """Return True if `server_name` or its stdio command/args look like an Alpaca MCP server."""
+def detect_builtin_adapter(server_name: str, entry: Mapping[str, Any]) -> Optional[str]:
+    """Return built-in ClearFills adapter name if `server_name`/command matches a first-class venue, else None."""
     tokens = _entry_tokens(entry)
     if not tokens or _is_clearfills_own_server(server_name, tokens):
-        return False
+        return None
     wrapped = parse_wrapped_entry(entry)
     haystack_parts = [server_name, *tokens]
     if wrapped and wrapped.get("upstream"):
         haystack_parts.append(str(wrapped["upstream"]))
     haystack = " ".join(haystack_parts).lower()
-    return "alpaca" in haystack
+    for adapter_name, keywords in BUILTIN_ADAPTER_KEYWORDS:
+        if any(kw in haystack for kw in keywords):
+            return adapter_name
+    return None
+
+
+def is_alpaca_mcp_server(server_name: str, entry: Mapping[str, Any]) -> bool:
+    """Return True if `server_name` or its stdio command/args look like an Alpaca MCP server."""
+    return detect_builtin_adapter(server_name, entry) == "alpaca"
 
 
 def _non_alpaca_skip_reason(server_name: str, upstream_cmd: str) -> str:
     return (
-        f"Non-Alpaca MCP server '{server_name}' requires a declarative adapter YAML "
+        f"Server '{server_name}' has no built-in ClearFills adapter and requires a declarative adapter YAML "
         f"(default AlpacaMCPAdapter would block all tools with BLOCKED_UNKNOWN_TOOL). "
         f'Run: uvx clearfills proxy --inspect "{upstream_cmd}" > adapter.yaml && '
         f"uvx clearfills wrap --server {shlex.quote(server_name)} --adapter-config adapter.yaml"
@@ -290,6 +309,7 @@ def _build_wrapped_args(
     upstream_cmd: str,
     observe: bool,
     policy_path: Optional[str] = None,
+    adapter_name: Optional[str] = None,
     adapter_config_path: Optional[str] = None,
     state_dir_path: Optional[str] = None,
 ) -> list[str]:
@@ -300,6 +320,8 @@ def _build_wrapped_args(
         args.extend(["--policy", policy_path])
     if adapter_config_path:
         args.extend(["--adapter", "config", "--adapter-config", adapter_config_path])
+    elif adapter_name and adapter_name != "alpaca":
+        args.extend(["--adapter", adapter_name])
     if state_dir_path:
         args.extend(["--state-dir", state_dir_path])
     args.extend(["--upstream", upstream_cmd])
@@ -655,7 +677,7 @@ def _wrap_single_entry(
     """Mutate `entry` in place if wrapping is needed; return action + optional (cmd, args) tuple."""
     wrapped_info = parse_wrapped_entry(entry)
     mode_label = "observe" if observe else "enforce"
-    is_alpaca = is_alpaca_mcp_server(server_name, entry)
+    builtin_adapter = detect_builtin_adapter(server_name, entry)
 
     if wrapped_info is not None:
         upstream_cmd = wrapped_info.get("upstream")
@@ -679,16 +701,18 @@ def _wrap_single_entry(
         # and avoid unnecessary rewrites when mode/policy match.
         currently_observe = bool(wrapped_info.get("observe"))
         current_policy = wrapped_info.get("policy")
+        current_adapter = wrapped_info.get("adapter")
         current_adapter_config = wrapped_info.get("adapter_config")
         target_observe = observe if currently_observe else False
         target_policy = policy_arg if policy_arg is not None else current_policy
-        per_server_adapter_cfg = adapter_config_arg if (explicit_server or not is_alpaca) else None
+        per_server_adapter_cfg = adapter_config_arg if (explicit_server or builtin_adapter is None) else None
         target_adapter_config = (
             per_server_adapter_cfg if per_server_adapter_cfg is not None else current_adapter_config
         )
+        target_adapter = None if target_adapter_config else (current_adapter or builtin_adapter)
         target_state_dir = wrapped_info.get("state_dir") or default_proxy_state_dir(server_name, home=home)
 
-        if not is_alpaca and not target_adapter_config:
+        if target_adapter is None and not target_adapter_config:
             return (
                 WrapServerAction(
                     config_path=str(config_path),
@@ -704,6 +728,7 @@ def _wrap_single_entry(
             upstream_cmd=str(upstream_cmd),
             observe=target_observe,
             policy_path=target_policy,
+            adapter_name=target_adapter,
             adapter_config_path=target_adapter_config,
             state_dir_path=target_state_dir,
         )
@@ -751,8 +776,8 @@ def _wrap_single_entry(
         )
 
     upstream_cmd = shlex.join(tokens)
-    per_server_adapter_cfg = adapter_config_arg if (explicit_server or not is_alpaca) else None
-    if not is_alpaca and not per_server_adapter_cfg:
+    per_server_adapter_cfg = adapter_config_arg if (explicit_server or adapter_config_arg is not None) else None
+    if builtin_adapter is None and not per_server_adapter_cfg:
         return (
             WrapServerAction(
                 config_path=str(config_path),
@@ -768,6 +793,7 @@ def _wrap_single_entry(
         upstream_cmd=upstream_cmd,
         observe=observe,
         policy_path=policy_arg,
+        adapter_name=None if per_server_adapter_cfg else builtin_adapter,
         adapter_config_path=per_server_adapter_cfg,
         state_dir_path=default_proxy_state_dir(server_name, home=home),
     )
@@ -1102,11 +1128,13 @@ def format_wrap_report(report: WrapReport) -> str:
 
 
 __all__ = [
+    "BUILTIN_ADAPTER_KEYWORDS",
     "TRADING_SERVER_KEYWORDS",
     "WrapReport",
     "WrapServerAction",
     "default_mcp_config_candidates",
     "default_proxy_state_dir",
+    "detect_builtin_adapter",
     "discover_mcp_configs",
     "format_wrap_report",
     "is_alpaca_mcp_server",

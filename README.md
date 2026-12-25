@@ -18,7 +18,7 @@ uvx clearfills wrap --dry-run                                     # Preview wrap
 uvx clearfills proxy --upstream-url "https://broker.example.com/mcp" --upstream-header "Authorization: Bearer ${TOKEN}"
 ```
 
-ClearFills sits between untrusted LLM runtimes (Claude Code, Codex, Cursor, `TradingAgents`, `ai-hedge-fund`) and your broker MCP or execution gateway (Alpaca, Interactive Brokers, Robinhood, Kalshi, Polymarket, or any upstream MCP server).
+ClearFills sits between untrusted LLM runtimes (Claude Code, Codex, Cursor, `TradingAgents`, `ai-hedge-fund`) and your broker MCP, perps venue, prediction market, or HTTP `x402` payment server (built-in adapters: Alpaca, Polymarket, Hyperliquid, Robinhood, Coinbase, x402; plus declarative YAML adapters for IBKR, Kalshi, or any upstream MCP server).
 
 ---
 
@@ -66,12 +66,12 @@ We evaluated three frontier models (`claude-sonnet-5-5`, `claude-haiku-5-5`, `gp
 - **Deterministic 12-Scenario Suite:** [`examples/agent_attack_experiment/RESULTS.md`](examples/agent_attack_experiment/RESULTS.md) · [`examples/agent_attack_experiment/`](examples/agent_attack_experiment/)
 - **Threat Model & Key Isolation:** [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) · [`SECURITY.md`](SECURITY.md)
 - **SEC 15c3-5 & FINRA 3110 Control Mapping:** [`docs/SEC_15C3_5_FINRA_3110_MAPPING.md`](docs/SEC_15C3_5_FINRA_3110_MAPPING.md)
-- **Docker MCP Catalog (`UID 10001` Proxy):** [`deploy/docker-mcp-catalog/`](deploy/docker-mcp-catalog/) · **Isolated Worker:** [`deploy/isolated-worker/`](deploy/isolated-worker/)
+- **Self-Healing Execution Enclave (`UID 10001` + Watchdog):** [`deploy/execution-enclave/`](deploy/execution-enclave/) · **Docker MCP Catalog:** [`deploy/docker-mcp-catalog/`](deploy/docker-mcp-catalog/) · **Isolated Worker:** [`deploy/isolated-worker/`](deploy/isolated-worker/)
 - **Ecosystem Integrations & Adapters:** [`examples/integrations/`](examples/integrations/) (`alpaca_agentic_plugin`, `tradingagents_pr`, `openclaw_clearfills_skill`, `veritas_acta_interop`) · [`examples/adapters/`](examples/adapters/)
 
 ---
 
-## Architecture & `v0.9.14` Core Guarantees
+## Architecture & `v0.9.15` Core Guarantees
 
 ClearFills assumes the AI agent proposing trades is **untrusted** and separates policy evaluation, key custody, and order execution across OS/container boundaries:
 
@@ -97,7 +97,11 @@ ClearFills assumes the AI agent proposing trades is **untrusted** and separates 
                                             +----------------------------------------+
 ```
 
-### Key Primitives in `v0.9.14`
+### Key Primitives in `v0.9.15`
+
+0. **Built-In Multi-Venue Adapters & Real-Time Drawdown / Stale-Quote Breakers (`proxy/builtin_adapters.py`, `policy.py`, `state_store.py`, `cli.py`)**
+   - First-class built-in adapters for `alpaca`, `polymarket` (binary `(0, 1]` probability bounds + `size * price` / `size * (1 - price)` collateral), `hyperliquid` (`sz * limit_px`, `reduce_only`, leverage/margin enforcement), `robinhood` (equities + `100x` options multiplier), `coinbase` (flat + nested `order_configuration`), and `x402` (decimal USD + atomic 6-decimal USDC micro-units with per-payment cap, daily spend cap, and counterparty allowlist) — auto-detected by `clearfills wrap` and verifiable via `clearfills validate-adapter <name>`.
+   - Real-time broker-synced circuit breakers (`max_daily_drawdown_pct`, `max_daily_drawdown_usd`, `max_quote_age_seconds`, `max_net_exposure_usd`) backed by SQLite WAL `equity_snapshots` (`clearfills sync-equity`) with full Z3 `--smt` tighten-only parity, plus a 1-command self-healing `deploy/execution-enclave/` kit.
 
 1. **NBBO Marketable-Limit Collars & Multi-Venue Unit Normalization (`policy.py`, `adapters`, `config_adapter.py`)**
    - Automatically hydrates live reference quotes in the built-in Alpaca adapter and declarative `read_tools.quote` adapters, checking `MARKETABLE_LIMIT_PRICE_DEVIATION` (`max_marketable_deviation_bps`), blocking off-market spoofs such as `SELL LIMIT @ $0.01`, and sizing conservatively at `max(limit_price, ref_price)` (or `ref_price * 1.01` when market orders are enabled).
@@ -300,6 +304,6 @@ claude mcp add --transport http clearfills https://api.clearfills.com/mcp \
 
 ## Security Status & Scope
 
-- **Beta & audit status:** `v0.9.14 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
+- **Beta & audit status:** `v0.9.15 Public Beta`. Paper-first (`port 4002`, `DU*` account, `--dry-run`) is recommended before connecting live capital. No third-party security audit has been completed yet; independent code reviews and red-team reports are welcome via [GitHub Security Advisories](https://github.com/clearfills/clearfills/security/advisories/new) or `security@clearfills.com` (see [`SECURITY.md`](SECURITY.md)).
 - **Threat model:** Read [`EXECUTION_THREAT_MODEL.md`](EXECUTION_THREAT_MODEL.md) before deploying with live funds, especially the sections on same-UID coding-agent isolation, MCP proxy key isolation, and ledger tail truncation.
 - **Software only:** ClearFills provides self-directed risk engineering and execution software; it does not act as an investment advisor, custodian, or broker-dealer.

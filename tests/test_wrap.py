@@ -110,23 +110,24 @@ def test_wrap_discover_json_and_toml_idempotent_and_unwrap_roundtrip(tmp_path: P
     discovered = discover_mcp_configs(home=tmp_path)
     assert discovered == [claude_json, claude_desktop, cursor_json, codex_toml]
 
-    # 1. Dry-run auto-wrap (without --adapter-config) wraps ONLY Alpaca servers and skips non-Alpaca cleanly
+    # 1. Dry-run auto-wrap (without --adapter-config) wraps built-in adapters (alpaca, coinbase)
+    #    and skips non-built-in servers (ibkr-broker, kalshi) cleanly
     dry_rep = wrap_mcp_configs(home=tmp_path, dry_run=True)
-    assert dry_rep.modified_configs == [str(claude_json)]
+    assert set(dry_rep.modified_configs) == {str(claude_json), str(cursor_json)}
     assert dry_rep.backups == {}
     assert list(tmp_path.rglob("*.bak")) == []
     assert json.loads(claude_desktop.read_text())["mcpServers"]["ibkr-broker"]["command"] == "python"
     skipped_dry = {a.server_name: a for a in dry_rep.actions if a.action == "skipped"}
-    assert set(skipped_dry.keys()) == {"ibkr-broker", "coinbase", "kalshi"}
+    assert set(skipped_dry.keys()) == {"ibkr-broker", "kalshi"}
     for srv_name, action in skipped_dry.items():
         assert action.reason is not None
         assert "clearfills proxy --inspect" in action.reason
         assert f"--server {srv_name} --adapter-config adapter.yaml" in action.reason
 
-    # 2. Auto-wrap in default --observe mode wraps Alpaca, skips non-Alpaca with actionable tips
+    # 2. Auto-wrap in default --observe mode wraps Alpaca + Coinbase, skips non-built-in with actionable tips
     rep1 = wrap_mcp_configs(home=tmp_path)
-    assert rep1.modified_configs == [str(claude_json)]
-    assert list(rep1.backups.keys()) == [str(claude_json)]
+    assert set(rep1.modified_configs) == {str(claude_json), str(cursor_json)}
+    assert set(rep1.backups.keys()) == {str(claude_json), str(cursor_json)}
     for bak_str in rep1.backups.values():
         assert Path(bak_str).is_file()
 
@@ -148,7 +149,25 @@ def test_wrap_discover_json_and_toml_idempotent_and_unwrap_roundtrip(tmp_path: P
     ]
     assert alp_entry["env"] == {"APCA_API_KEY_ID": "PK_TEST", "APCA_API_SECRET_KEY": "SK_TEST"}
 
-    # Non-Alpaca servers (ibkr-broker, coinbase, kalshi) were NOT silently wrapped with default AlpacaMCPAdapter
+    # Built-in coinbase server auto-wrapped with `--adapter coinbase` and env preserved
+    cur_json = json.loads(cursor_json.read_text(encoding="utf-8"))
+    assert cur_json["mcpServers"]["coinbase"] == {
+        "command": "uvx",
+        "args": [
+            "clearfills",
+            "proxy",
+            "--observe",
+            "--adapter",
+            "coinbase",
+            "--state-dir",
+            str(default_proxy_state_dir("coinbase", home=tmp_path)),
+            "--upstream",
+            "node /opt/coinbase/index.js",
+        ],
+        "env": {"COINBASE_KEY": "cb_123"},
+    }
+
+    # Non-built-in servers (ibkr-broker, kalshi) were NOT silently wrapped with default AlpacaMCPAdapter
     cd_json = json.loads(claude_desktop.read_text(encoding="utf-8"))
     assert cd_json["mcpServers"]["ibkr-broker"] == {
         "command": "python",
@@ -158,12 +177,6 @@ def test_wrap_discover_json_and_toml_idempotent_and_unwrap_roundtrip(tmp_path: P
     assert cd_json["mcpServers"]["filesystem"] == {
         "command": "npx",
         "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"],
-    }
-    cur_json = json.loads(cursor_json.read_text(encoding="utf-8"))
-    assert cur_json["mcpServers"]["coinbase"] == {
-        "command": "node",
-        "args": ["/opt/coinbase/index.js"],
-        "env": {"COINBASE_KEY": "cb_123"},
     }
     codex_parsed = tomllib.loads(codex_toml.read_text(encoding="utf-8"))
     assert codex_parsed["mcp_servers"]["kalshi"] == {
@@ -229,17 +242,27 @@ def test_wrap_discover_json_and_toml_idempotent_and_unwrap_roundtrip(tmp_path: P
     assert by_srv["alpaca"].action == "already_wrapped"
     assert by_srv["ibkr-broker"].action == "already_wrapped"
     assert by_srv["kalshi"].action == "already_wrapped"
-    assert by_srv["coinbase"].action == "skipped"
+    assert by_srv["coinbase"].action == "already_wrapped"
     assert "clearfills proxy" not in codex_wrapped["mcp_servers"]["kalshi"]["args"][-1]
 
     # 5. Unwrap dry-run doesn't modify
     dry_unwrap = unwrap_mcp_configs(home=tmp_path, dry_run=True)
-    assert set(dry_unwrap.modified_configs) == {str(claude_json), str(claude_desktop), str(codex_toml)}
+    assert set(dry_unwrap.modified_configs) == {
+        str(claude_json),
+        str(claude_desktop),
+        str(cursor_json),
+        str(codex_toml),
+    }
     assert json.loads(claude_desktop.read_text())["mcpServers"]["ibkr-broker"]["command"] == "uvx"
 
     # 6. Unwrap restores original command & args across JSON + TOML while preserving env
     un_rep = unwrap_mcp_configs(home=tmp_path)
-    assert set(un_rep.modified_configs) == {str(claude_json), str(claude_desktop), str(codex_toml)}
+    assert set(un_rep.modified_configs) == {
+        str(claude_json),
+        str(claude_desktop),
+        str(cursor_json),
+        str(codex_toml),
+    }
 
     c_after = json.loads(claude_json.read_text(encoding="utf-8"))
     assert c_after["projects"]["/Users/dev/fund"]["mcpServers"]["alpaca"] == {
@@ -387,26 +410,26 @@ def test_cli_wrap_explicit_config_server_enforce_policy_and_unwrap(
 
 def test_toml_inline_table_fallback_wrap_and_unwrap(tmp_path: Path) -> None:
     toml_path = tmp_path / "config.toml"
-    adapter_yaml = tmp_path / "poly_adapter.yaml"
-    adapter_yaml.write_text("venue: polymarket\ntools:\n  place_order:\n    symbol: ticker\n", encoding="utf-8")
+    adapter_yaml = tmp_path / "kraken_adapter.yaml"
+    adapter_yaml.write_text("venue: kraken\ntools:\n  place_order:\n    symbol: ticker\n", encoding="utf-8")
     resolved_adp = str(adapter_yaml.resolve())
     toml_path.write_text(
-        'mcp_servers = { polymarket = { command = "uvx", args = ["poly-mcp"], env = { POLY_KEY = "abc" } } }\n',
+        'mcp_servers = { kraken = { command = "uvx", args = ["kraken-mcp"], env = { KRAKEN_KEY = "abc" } } }\n',
         encoding="utf-8",
     )
 
-    # Without --adapter-config, non-Alpaca polymarket is skipped cleanly
+    # Without --adapter-config, non-built-in kraken is skipped cleanly
     rep_skip = wrap_mcp_configs(config_path=toml_path)
     assert rep_skip.modified_configs == []
     assert rep_skip.actions[0].action == "skipped"
-    assert "polymarket" in (rep_skip.actions[0].reason or "")
+    assert "kraken" in (rep_skip.actions[0].reason or "")
 
     # With --adapter-config, wraps TOML inline table cleanly and unwraps cleanly
     rep = wrap_mcp_configs(config_path=toml_path, adapter_config=adapter_yaml)
     assert rep.modified_configs == [str(toml_path)]
     parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    assert parsed["mcp_servers"]["polymarket"]["command"] == "uvx"
-    assert parsed["mcp_servers"]["polymarket"]["args"] == [
+    assert parsed["mcp_servers"]["kraken"]["command"] == "uvx"
+    assert parsed["mcp_servers"]["kraken"]["args"] == [
         "clearfills",
         "proxy",
         "--observe",
@@ -415,17 +438,17 @@ def test_toml_inline_table_fallback_wrap_and_unwrap(tmp_path: Path) -> None:
         "--adapter-config",
         resolved_adp,
         "--state-dir",
-        str(default_proxy_state_dir("polymarket")),
+        str(default_proxy_state_dir("kraken")),
         "--upstream",
-        "uvx poly-mcp",
+        "uvx kraken-mcp",
     ]
-    assert parsed["mcp_servers"]["polymarket"]["env"] == {"POLY_KEY": "abc"}
+    assert parsed["mcp_servers"]["kraken"]["env"] == {"KRAKEN_KEY": "abc"}
 
     un_rep = unwrap_mcp_configs(config_path=toml_path)
     assert un_rep.modified_configs == [str(toml_path)]
     restored = tomllib.loads(toml_path.read_text(encoding="utf-8"))
-    assert restored["mcp_servers"]["polymarket"] == {
+    assert restored["mcp_servers"]["kraken"] == {
         "command": "uvx",
-        "args": ["poly-mcp"],
-        "env": {"POLY_KEY": "abc"},
+        "args": ["kraken-mcp"],
+        "env": {"KRAKEN_KEY": "abc"},
     }
