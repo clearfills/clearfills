@@ -2,6 +2,24 @@
 
 All notable changes to `clearfills` (and the bundled `clearfills_firewall` / `clearfills_desk` modules).
 
+## 0.9.14 (2026-12-25)
+
+### Added & Fixed
+- **Hosted Streamable HTTP MCP Transport & Incremental SSE (`proxy/engine.py`, `cli.py`):** Published `--upstream-url`, repeatable `--upstream-header "Name: ${ENV_VAR}"`, and `--upstream-timeout` in `clearfills proxy` and `clearfills proxy --inspect`. Replaced buffered `resp.read()` on `text/event-stream` with incremental line-by-line SSE parsing so persistent open-ended streams return immediately upon matching `request_id`.
+- **Self-Approval Guard on `--confirm` (`proxy/engine.py`, `cli.py`):** Removed runnable `clearfills proxy --confirm <hold_id>` commands from agent-facing hold messages and required an interactive terminal (TTY) for `clearfills proxy --confirm` unless `--allow-non-interactive` is explicitly passed.
+- **Fail-Closed Watchdog `--halt-on-orphan` (`cli.py`):** `clearfills watchdog --check --halt-on-orphan` now exits nonzero (`2`) when `--state-dir` is omitted instead of silently leaving `kill_switch_tripped: false`.
+- **Strict Adapter Validation, Description Pinning & Default TOFU Schema Pinning (`proxy/config_adapter.py`, `proxy/engine.py`, `cli.py`):**
+  - `ConfigMCPAdapter` rejects unknown YAML/dict keys (such as `expected_schema_sha256`, hinting `upstream_schema_sha256`) with `ValueError`.
+  - `compute_upstream_schema_sha256` now hashes sorted `(name, description, inputSchema)` tuples so tool-description rug-pulls are detected.
+  - Enabled Trust-On-First-Use (TOFU) `tools/list` pinning by default in `MCPProxyEngine` (`--no-pin-schema` to opt out), while honoring explicit `upstream_schema_sha256`.
+  - `inspect_upstream_mcp` (`--inspect`) now rejects JSON-RPC errors, follows `nextCursor` pagination, and exits nonzero on discovery failure instead of fabricating a placeholder `place_order` mapping.
+- **Broker `DISPATCH_UNKNOWN`, `isError` Checking & Reducing-Exit Reservation Accounting (`proxy/engine.py`, `proxy/store.py`, `policy.py`, `models.py`, `state_store.py`):**
+  - Transport exceptions during direct or confirmed order dispatch retain the SQLite notional/closing reservation in persistent `DISPATCH_UNKNOWN` state with deterministic `idempotency_key` metadata until explicitly reconciled (`reconcile_dispatch_unknown`), preventing retries from double-filling.
+  - Upstream JSON-RPC `error` responses and MCP `result.isError == True` are checked and recorded as `broker_rejected` (never reported as `executed` to ClearFills Cloud or confirmed locally).
+  - Tracked committed closing quantities across open working broker closes and pending SQLite approvals/reservations so reducing-exit and short-sale checks use remaining unreserved held quantity rather than gross held quantity.
+- **Z3 SMT Prover Sync & CI Coverage (`smt_prover.py`, `.github/workflows/ci.yml`):** Modeled `kill_switch_tripped` / `kill_switch_corrupt` in Z3 so `SMT-04` catches kill-switch-only relaxations consistently with `policy_bounds.py`, aligned `SMT-01`/`SMT-02` with explicitly configured reducing-exit exceptions, and enabled `--extra smt` in CI so SMT tests run on every build.
+- **Fixed Home State Directory, Built-In Alpaca Quote Lookup & Plain Demo Output (`proxy/engine.py`, `proxy/alpaca.py`, `proxy/demo.py`, `cli.py`):** Changed default proxy state directory to `~/.clearfills/proxy-state`, enabled automatic upstream quote lookup in `AlpacaMCPAdapter` for `MARKETABLE_LIMIT_PRICE_DEVIATION`, updated `clearfills proxy --demo` output to plain wording (`refused`/`allowed`, `simulated broker`), and synced workspace package versions and `uv.lock` to `0.9.14`.
+
 ## 0.9.13 (2026-12-22)
 
 ### Desk engines & per-user workspace

@@ -468,3 +468,57 @@ def test_smt_lattice_veto_to_hold_catchall_hold_case_parity_and_smt06(tmp_path: 
     assert t6.solver_result == "sat"
     assert t6.counterexample is not None
     assert t6.counterexample["order"]["symbol"] == "NVDA"
+
+
+def test_smt_reducing_exits_and_kill_switch_relaxation_parity() -> None:
+    from clearfills_firewall.policy_bounds import loosened_fields
+
+    # 1. Identical exit-enabled candidate & baseline pass ALL 6 theorems (SMT-01..06)
+    exit_pol = RiskPolicy(
+        allow_market_orders=False,
+        max_order_notional_usd=50_000.0,
+        allow_market_orders_for_reducing_exits=True,
+        exempt_reducing_exits_from_notional_cap=True,
+        allow_reducing_exits_when_kill_switch_tripped=True,
+    )
+    rep_ident = prove_policy_smt(exit_pol, baseline_policy=exit_pol)
+    by_id_ident = _by_id(rep_ident)
+    assert rep_ident.passed is True
+    assert by_id_ident["SMT-01"].passed is True
+    assert by_id_ident["SMT-01"].solver_result == "unsat"
+    assert by_id_ident["SMT-02"].passed is True
+    assert by_id_ident["SMT-02"].solver_result == "unsat"
+    assert by_id_ident["SMT-04"].passed is True
+    assert by_id_ident["SMT-04"].solver_result == "unsat"
+
+    # 2. Kill-switch-only relaxation (False -> True) is rejected by BOTH structural diff and SMT-04
+    base_strict = RiskPolicy(allow_reducing_exits_when_kill_switch_tripped=False)
+    cand_ks_loose = RiskPolicy(allow_reducing_exits_when_kill_switch_tripped=True)
+    structural_issues = loosened_fields(
+        base_strict.model_dump(mode="json"),
+        cand_ks_loose.model_dump(mode="json"),
+    )
+    assert any("allow_reducing_exits_when_kill_switch_tripped" in msg for msg in structural_issues)
+
+    rep_ks = prove_policy_smt(cand_ks_loose, baseline_policy=base_strict)
+    t4_ks = _by_id(rep_ks)["SMT-04"]
+    assert rep_ks.passed is False
+    assert t4_ks.passed is False
+    assert t4_ks.solver_result == "sat"
+    assert t4_ks.counterexample is not None
+    assert t4_ks.counterexample["context"]["kill_switch_tripped"] is True
+
+    # 3. Enabling reducing-exit market orders or notional cap exemption vs strict baseline fails SMT-04
+    rep_mkt_exit = prove_policy_smt(
+        RiskPolicy(allow_market_orders_for_reducing_exits=True),
+        baseline_policy=base_strict,
+    )
+    assert _by_id(rep_mkt_exit)["SMT-04"].passed is False
+    assert _by_id(rep_mkt_exit)["SMT-04"].solver_result == "sat"
+
+    rep_notional_exit = prove_policy_smt(
+        RiskPolicy(exempt_reducing_exits_from_notional_cap=True),
+        baseline_policy=base_strict,
+    )
+    assert _by_id(rep_notional_exit)["SMT-04"].passed is False
+    assert _by_id(rep_notional_exit)["SMT-04"].solver_result == "sat"

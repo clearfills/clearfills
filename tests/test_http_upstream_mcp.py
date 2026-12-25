@@ -412,3 +412,71 @@ def test_http_upstream_inspect_and_schema_drift_pinning(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_http_upstream_persistent_open_ended_sse_stream_returns_immediately() -> None:
+    """Verify StreamableHTTPMCPClient parses SSE incrementally and returns on matching ID without waiting for EOF."""
+    import time
+
+    keep_open = threading.Event()
+    notes: list[dict[str, Any]] = []
+
+    class PersistentSSEHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_DELETE(self) -> None:  # noqa: N802
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            req_id = body.get("id")
+
+            note = {"jsonrpc": "2.0", "method": "notifications/message", "params": {"data": "streaming"}}
+            reply = {"jsonrpc": "2.0", "id": req_id, "result": {"tools": [{"name": "place_stock_order"}]}}
+            chunk = (
+                f"event: message\ndata: {json.dumps(note)}\n\n"
+                f"event: message\ndata: {json.dumps(reply)}\n\n"
+            ).encode("utf-8")
+
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Mcp-Session-Id", "mcp_sess_persistent_sse")
+            # Intentionally NO Content-Length and keep socket open after flushing matching reply!
+            self.end_headers()
+            try:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+                # Hold stream open far longer than our assertion window (simulating persistent MCP SSE)
+                keep_open.wait(timeout=10.0)
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), PersistentSSEHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = StreamableHTTPMCPClient(f"http://127.0.0.1:{port}/mcp", timeout_seconds=5.0)
+        t0 = time.perf_counter()
+        resp = client.send_request(
+            {"jsonrpc": "2.0", "id": 77, "method": "tools/list", "params": {}},
+            on_notification=notes.append,
+        )
+        elapsed = time.perf_counter() - t0
+        assert elapsed < 2.0, f"SSE client blocked waiting for EOF ({elapsed:.2f}s)"
+        assert resp["id"] == 77
+        assert resp["result"]["tools"][0]["name"] == "place_stock_order"
+        assert any(n.get("method") == "notifications/message" for n in notes)
+        assert client.session_id == "mcp_sess_persistent_sse"
+        client.close()
+    finally:
+        keep_open.set()
+        server.shutdown()
+        server.server_close()

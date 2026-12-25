@@ -550,13 +550,16 @@ def evaluate_proposal(
 
     # Compute exposure-reduction classification up front so KillSwitch, order-type,
     # notional, and entry-side breakers share one canonical definition.
+    # Use remaining unreserved held quantity (gross held minus committed working/pending closes).
     held_qty = portfolio.held_quantity(proposal.symbol)
-    is_reducing_long = proposal.side == Side.SELL and held_qty > 0 and proposal.quantity <= held_qty
-    is_covering_short = proposal.side == Side.BUY and held_qty < 0 and proposal.quantity <= -held_qty
+    avail_long = portfolio.available_to_close_long_qty(proposal.symbol)
+    avail_short = portfolio.available_to_cover_short_qty(proposal.symbol)
+    is_reducing_long = proposal.side == Side.SELL and avail_long > 0 and proposal.quantity <= avail_long + 1e-9
+    is_covering_short = proposal.side == Side.BUY and avail_short > 0 and proposal.quantity <= avail_short + 1e-9
     reduces_exposure = is_reducing_long or is_covering_short
     is_flipping = (
-        (proposal.side == Side.SELL and held_qty > 0 and proposal.quantity > held_qty)
-        or (proposal.side == Side.BUY and held_qty < 0 and proposal.quantity > -held_qty)
+        (proposal.side == Side.SELL and held_qty > 0 and proposal.quantity > avail_long + 1e-9)
+        or (proposal.side == Side.BUY and held_qty < 0 and proposal.quantity > avail_short + 1e-9)
     )
     metrics["reduces_exposure"] = reduces_exposure
 
@@ -676,11 +679,11 @@ def evaluate_proposal(
             f"Order type '{proposal.order_type.value}' is forbidden by policy; LIMIT orders are required unless allow_market_orders=True",
         )
 
-    # 4. Shorting check
-    if proposal.side == Side.SELL and not eff_allow_shorting and held_qty < proposal.quantity:
+    # 4. Shorting check (respects inventory already committed to working/pending close orders)
+    if proposal.side == Side.SELL and not eff_allow_shorting and avail_long + 1e-9 < proposal.quantity:
         add_veto(
             "SHORTING_NOT_ALLOWED",
-            f"SELL quantity {proposal.quantity} exceeds held long quantity {held_qty} and allow_shorting=False",
+            f"SELL quantity {proposal.quantity} exceeds available unreserved long quantity {avail_long} (held={held_qty}) and allow_shorting=False",
         )
 
     # 5. Daily loss circuit breaker (worst of reported daily P&L and drawdown vs previous-session equity; exits allowed)
@@ -979,7 +982,8 @@ def evaluate_proposal(
         pending_sym_notional = portfolio.pending_notional_for(proposal.symbol)
         pending_gross_usd = portfolio.pending_gross_usd()
         if is_flipping:
-            post_flip_qty = proposal.quantity - abs(held_qty)
+            avail_opposite = avail_long if proposal.side == Side.SELL else avail_short
+            post_flip_qty = max(0.0, proposal.quantity - avail_opposite)
             post_symbol_notional = post_flip_qty * sizing_price * contract_multiplier
             projected_gross_usd = (
                 max(0.0, portfolio.gross_exposure_usd - existing_symbol_notional)
@@ -1292,9 +1296,10 @@ def evaluate_proposal(
 
 
 def _proposal_is_reducing(proposal: TradeProposal, portfolio: PortfolioSnapshot) -> bool:
-    held_qty = portfolio.held_quantity(proposal.symbol)
-    return (proposal.side == Side.SELL and held_qty > 0 and proposal.quantity <= held_qty) or (
-        proposal.side == Side.BUY and held_qty < 0 and proposal.quantity <= -held_qty
+    avail_long = portfolio.available_to_close_long_qty(proposal.symbol)
+    avail_short = portfolio.available_to_cover_short_qty(proposal.symbol)
+    return (proposal.side == Side.SELL and avail_long > 0 and proposal.quantity <= avail_long + 1e-9) or (
+        proposal.side == Side.BUY and avail_short > 0 and proposal.quantity <= avail_short + 1e-9
     )
 
 
@@ -1329,18 +1334,33 @@ def _merge_quota_into_snapshot(
         quota.reserved_buy_notional_usd <= 0.0
         and quota.reserved_gross_exposure_usd <= 0.0
         and not quota.reserved_notional_by_symbol
+        and not quota.reserved_closing_sell_qty_by_symbol
+        and not quota.reserved_closing_buy_qty_by_symbol
     ):
         return portfolio
-    merged_sym = dict(portfolio.pending_open_notional_by_symbol or {})
-    for sym_k, amt in quota.reserved_notional_by_symbol.items():
-        merged_sym[sym_k] = merged_sym.get(sym_k, 0.0) + amt
-    return portfolio.model_copy(
-        update={
-            "pending_buy_notional_usd": portfolio.pending_buy_usd() + quota.reserved_buy_notional_usd,
-            "pending_open_notional_by_symbol": merged_sym,
-            "pending_gross_exposure_usd": portfolio.pending_gross_usd() + quota.reserved_gross_exposure_usd,
-        }
-    )
+    updates: dict[str, Any] = {}
+    if (
+        quota.reserved_buy_notional_usd > 0.0
+        or quota.reserved_gross_exposure_usd > 0.0
+        or quota.reserved_notional_by_symbol
+    ):
+        merged_sym = dict(portfolio.pending_open_notional_by_symbol or {})
+        for sym_k, amt in quota.reserved_notional_by_symbol.items():
+            merged_sym[sym_k] = merged_sym.get(sym_k, 0.0) + amt
+        updates["pending_buy_notional_usd"] = portfolio.pending_buy_usd() + quota.reserved_buy_notional_usd
+        updates["pending_open_notional_by_symbol"] = merged_sym
+        updates["pending_gross_exposure_usd"] = portfolio.pending_gross_usd() + quota.reserved_gross_exposure_usd
+    if quota.reserved_closing_sell_qty_by_symbol:
+        merged_close_sell = dict(portfolio.pending_closing_sell_qty_by_symbol or {})
+        for sym_k, qty in quota.reserved_closing_sell_qty_by_symbol.items():
+            merged_close_sell[sym_k] = merged_close_sell.get(sym_k, 0.0) + qty
+        updates["pending_closing_sell_qty_by_symbol"] = merged_close_sell
+    if quota.reserved_closing_buy_qty_by_symbol:
+        merged_close_buy = dict(portfolio.pending_closing_buy_qty_by_symbol or {})
+        for sym_k, qty in quota.reserved_closing_buy_qty_by_symbol.items():
+            merged_close_buy[sym_k] = merged_close_buy.get(sym_k, 0.0) + qty
+        updates["pending_closing_buy_qty_by_symbol"] = merged_close_buy
+    return portfolio.model_copy(update=updates)
 
 
 class RiskFirewall:
@@ -1438,7 +1458,7 @@ class RiskFirewall:
         proposal: TradeProposal,
         *,
         portfolio: Optional[PortfolioSnapshot] = None,
-        status: Literal["HOLD_FOR_APPROVAL", "RESERVED"] = "RESERVED",
+        status: Literal["HOLD_FOR_APPROVAL", "RESERVED", "DISPATCH_UNKNOWN"] = "RESERVED",
         ttl_seconds: float = 120.0,
         now: Optional[datetime] = None,
         account_id: str = "default",
@@ -1580,7 +1600,7 @@ class RiskFirewall:
         rule_context: Optional[Mapping[str, Any]] = None,
         approved_hold_codes: Optional[Iterable[str]] = None,
         reserve_id: Optional[str] = None,
-        reserve_status: Literal["HOLD_FOR_APPROVAL", "RESERVED"] = "RESERVED",
+        reserve_status: Literal["HOLD_FOR_APPROVAL", "RESERVED", "DISPATCH_UNKNOWN"] = "RESERVED",
         reserve_ttl_seconds: float = 120.0,
         exclude_reservation_id: Optional[str] = None,
     ) -> RiskDecision:
@@ -1641,19 +1661,19 @@ class RiskFirewall:
             decision.evaluated_at = eval_now
 
             if decision.approved:
-                is_reducing = _proposal_is_reducing(effective_proposal, resolved_portfolio)
+                is_reducing = _proposal_is_reducing(effective_proposal, eval_portfolio)
                 if record_approval:
                     self.record_approved_order(
                         effective_proposal,
                         is_reducing_position=is_reducing,
                         now=eval_now,
-                        portfolio=resolved_portfolio,
+                        portfolio=eval_portfolio,
                     )
                 elif reserve_id:
                     self.reserve_order(
                         reserve_id,
                         effective_proposal,
-                        portfolio=resolved_portfolio,
+                        portfolio=eval_portfolio,
                         status=reserve_status,
                         ttl_seconds=reserve_ttl_seconds,
                         now=eval_now,

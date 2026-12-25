@@ -22,6 +22,8 @@ class FirewallQuotaState:
     reserved_buy_notional_usd: float = 0.0
     reserved_gross_exposure_usd: float = 0.0
     reserved_notional_by_symbol: dict[str, float] = field(default_factory=dict)
+    reserved_closing_sell_qty_by_symbol: dict[str, float] = field(default_factory=dict)
+    reserved_closing_buy_qty_by_symbol: dict[str, float] = field(default_factory=dict)
     reserved_count_1m: int = 0
 
 
@@ -189,7 +191,7 @@ class SQLiteFirewallStateStore:
 
             params: list[object] = [account_key, now_ts]
             sql = (
-                "SELECT reservation_id, symbol, side, notional_usd, status, is_reducing, created_at_ts "
+                "SELECT reservation_id, symbol, side, quantity, notional_usd, status, is_reducing, created_at_ts "
                 "FROM pending_reservations "
                 "WHERE account_key = ? AND expires_at_ts > ?"
             )
@@ -202,22 +204,30 @@ class SQLiteFirewallStateStore:
             reserved_buy = 0.0
             reserved_gross = 0.0
             reserved_by_sym: dict[str, float] = {}
+            reserved_closing_sell: dict[str, float] = {}
+            reserved_closing_buy: dict[str, float] = {}
             reserved_count_1m = 0
 
             for r in res_rows:
                 is_red = bool(r["is_reducing"])
                 amt = float(r["notional_usd"])
+                qty = float(r["quantity"])
                 sym = str(r["symbol"]).strip().upper()
                 side = str(r["side"]).strip().upper()
                 status = str(r["status"]).strip().upper()
                 created_ts = float(r["created_at_ts"])
+                if is_red and qty > 0.0:
+                    if side == "SELL":
+                        reserved_closing_sell[sym] = reserved_closing_sell.get(sym, 0.0) + qty
+                    elif side == "BUY":
+                        reserved_closing_buy[sym] = reserved_closing_buy.get(sym, 0.0) + qty
                 if not is_red and amt > 0.0:
                     reserved_daily += amt
                     reserved_gross += amt
                     reserved_by_sym[sym] = reserved_by_sym.get(sym, 0.0) + amt
                     if side == "BUY":
                         reserved_buy += amt
-                if not is_red and status == "RESERVED" and created_ts > now_ts - 60.0:
+                if not is_red and status in ("RESERVED", "DISPATCH_UNKNOWN") and created_ts > now_ts - 60.0:
                     reserved_count_1m += 1
 
             return FirewallQuotaState(
@@ -227,6 +237,8 @@ class SQLiteFirewallStateStore:
                 reserved_buy_notional_usd=reserved_buy,
                 reserved_gross_exposure_usd=reserved_gross,
                 reserved_notional_by_symbol=reserved_by_sym,
+                reserved_closing_sell_qty_by_symbol=reserved_closing_sell,
+                reserved_closing_buy_qty_by_symbol=reserved_closing_buy,
                 reserved_count_1m=reserved_count_1m,
             )
 
@@ -267,7 +279,7 @@ class SQLiteFirewallStateStore:
         side: str,
         quantity: float,
         notional_usd: float,
-        status: Literal["HOLD_FOR_APPROVAL", "RESERVED"] = "RESERVED",
+        status: Literal["HOLD_FOR_APPROVAL", "RESERVED", "DISPATCH_UNKNOWN"] = "RESERVED",
         order_hash: Optional[str] = None,
         is_reducing: bool = False,
         ttl_seconds: float = 120.0,

@@ -164,6 +164,8 @@ class _SymbolicState:
     eval_day: Any
     eval_date_yyyymmdd: Any
     heartbeat_ok: Any
+    kill_switch_tripped: Any
+    kill_switch_corrupt: Any
 
     has_signal_score: Any
     signal_score: Any
@@ -300,6 +302,7 @@ def _build_symbolic_state(
     policies: list[RiskPolicy],
     *,
     concrete_mult: Optional[float] = None,
+    allow_symbolic_kill_switch: Optional[bool] = None,
 ) -> _SymbolicState:
     _ASCII_LOWER = "abcdefghijklmnopqrstuvwxyz"
     _ASCII_UPPER = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -390,6 +393,8 @@ def _build_symbolic_state(
     eval_day = z3.Int("cal_eval_day")
     eval_date_yyyymmdd = eval_year * 10000 + eval_month * 100 + eval_day
     heartbeat_ok = z3.Bool("rt_heartbeat_ok")
+    kill_switch_tripped = z3.Bool("rt_kill_switch_tripped")
+    kill_switch_corrupt = z3.Bool("rt_kill_switch_corrupt")
 
     has_signal_score = z3.Bool("order_has_signal_score")
     signal_score = z3.Real("order_signal_score")
@@ -495,6 +500,15 @@ def _build_symbolic_state(
             z3.If(venue_type == "FUTURES", mult == fut_mult, mult == z3.RealVal(1)),
         )
 
+    any_ks_exit = (
+        allow_symbolic_kill_switch
+        if allow_symbolic_kill_switch is not None
+        else any(p.allow_reducing_exits_when_kill_switch_tripped for p in policies)
+    )
+    ks_constraints: list[Any] = [z3.Implies(kill_switch_corrupt, kill_switch_tripped)]
+    if not any_ks_exit:
+        ks_constraints.extend([z3.Not(kill_switch_tripped), z3.Not(kill_switch_corrupt)])
+
     constraints = [
         *_upper_no_lower_ws(symbol, z3.BoolVal(True)),
         z3.Or(side == "BUY", side == "SELL"),
@@ -591,6 +605,7 @@ def _build_symbolic_state(
         measured_win_rate >= 0,
         measured_win_rate <= 1,
         measured_payoff_ratio > 0,
+        *ks_constraints,
         z3.Implies(z3.And(pf_recent_loss_sale, side == "BUY"), tax_superficial_loss_risk),
     ]
     for bucket in corr_buckets.values():
@@ -656,6 +671,8 @@ def _build_symbolic_state(
         eval_month=eval_month,
         eval_day=eval_day,
         heartbeat_ok=heartbeat_ok,
+        kill_switch_tripped=kill_switch_tripped,
+        kill_switch_corrupt=kill_switch_corrupt,
         has_signal_score=has_signal_score,
         signal_score=signal_score,
         has_asset_class=has_asset_class,
@@ -966,7 +983,7 @@ def encode_policy_verdict(
                 )
             )
 
-    # 4. Unified exposure-reduction / flip predicates (needed by 3b, 4, 5, 6b, 8)
+    # 4. Unified exposure-reduction / flip predicates (needed by 1, 3b, 4, 5, 6b, 8)
     is_reducing_long = z3.And(state.side == "SELL", state.held_qty > 0, state.quantity <= state.held_qty)
     is_covering_short = z3.And(state.side == "BUY", state.held_qty < 0, state.quantity <= -state.held_qty)
     reduces_exposure = z3.Or(is_reducing_long, is_covering_short)
@@ -974,6 +991,15 @@ def encode_policy_verdict(
         z3.And(state.side == "SELL", state.held_qty > 0, state.quantity > state.held_qty),
         z3.And(state.side == "BUY", state.held_qty < 0, state.quantity > -state.held_qty),
     )
+
+    # 1. Fail-closed Kill Switch check (corrupt always blocks; explicit trip blocks unless
+    #    reduces_exposure and allow_reducing_exits_when_kill_switch_tripped=True)
+    if policy.allow_reducing_exits_when_kill_switch_tripped:
+        conjuncts.append(z3.Not(state.kill_switch_corrupt))
+        conjuncts.append(z3.Implies(state.kill_switch_tripped, reduces_exposure))
+    else:
+        conjuncts.append(z3.Not(state.kill_switch_corrupt))
+        conjuncts.append(z3.Not(state.kill_switch_tripped))
 
     # 3b. Order-type enforcement (LIMIT-only unless allow_market_orders=True or opt-in reducing exit)
     if policy.allow_market_orders_for_reducing_exits:
@@ -1494,6 +1520,7 @@ def _extract_witness(z3: Any, model: Any, state: _SymbolicState) -> dict[str, An
                 else None
             ),
             "tax.superficial_loss_risk": _z3_model_value(z3, model, state.tax_superficial_loss_risk),
+            "kill_switch_tripped": _z3_model_value(z3, model, state.kill_switch_tripped),
             "eval_date_yyyymmdd": _z3_model_value(z3, model, state.eval_date_yyyymmdd),
             "eval_et_minutes": _z3_model_value(z3, model, state.eval_et_minutes),
         },
@@ -1527,6 +1554,7 @@ def _run_solver_check(
             state.pending_sym_notional == 0,
             state.pending_gross_usd == 0,
             state.daily_pnl_usd == 0,
+            z3.Not(state.kill_switch_tripped),
         ]
         # Phase 1: try candidate symbols + EQUITY first (still formally checked by Z3 against full policy & AST!)
         for cand_sym in (witness_symbols or ["AAPL"]):
@@ -1585,11 +1613,18 @@ def evaluate_policy_z3_ground(
     daily_cumulative_notional_usd: float = 0.0,
     recent_order_count_1m: int = 0,
     heartbeat_ok: bool = True,
+    kill_switch_tripped: bool = False,
+    kill_switch_corrupt: bool = False,
     timeout_ms: int = 2000,
 ) -> Literal["ALLOW", "HOLD_FOR_APPROVAL", "VETO"]:
     """Evaluate a concrete (TradeProposal, PortfolioSnapshot, RiskPolicy) in Z3 for differential testing."""
     z3 = _require_z3()
-    state = _build_symbolic_state(z3, [policy], concrete_mult=proposal.contract_multiplier)
+    state = _build_symbolic_state(
+        z3,
+        [policy],
+        concrete_mult=proposal.contract_multiplier,
+        allow_symbolic_kill_switch=True,
+    )
     verdict = encode_policy_verdict(z3, state, policy)
 
     eval_dt = (now or proposal.created_at).astimezone(timezone.utc)
@@ -1778,6 +1813,8 @@ def evaluate_policy_z3_ground(
         state.eval_month == z3.IntVal(eval_et.month),
         state.eval_day == z3.IntVal(eval_et.day),
         state.heartbeat_ok == z3.BoolVal(heartbeat_ok),
+        state.kill_switch_tripped == z3.BoolVal(kill_switch_tripped or kill_switch_corrupt),
+        state.kill_switch_corrupt == z3.BoolVal(kill_switch_corrupt),
         state.has_signal_score == z3.BoolVal(proposal.signal_score is not None),
         state.signal_score == _real(z3, proposal.signal_score if proposal.signal_score is not None else 0.0),
         state.has_asset_class == z3.BoolVal(ac_str is not None),
@@ -1851,13 +1888,25 @@ def prove_policy_smt(
     theorems: list[SMTTheoremResult] = []
 
     # SMT-01: NO_MARKET_ORDER_APPROVED (neither ALLOW nor HOLD_FOR_APPROVAL)
+    # Distinguishes absolute ban from explicitly configured allow_market_orders_for_reducing_exits.
+    smt01_query = (
+        z3.And(v_cand.not_vetoed, state.order_type == z3.StringVal("MARKET"), z3.Not(v_cand.meta["reduces_exposure"]))
+        if policy.allow_market_orders_for_reducing_exits
+        else z3.And(v_cand.not_vetoed, state.order_type == z3.StringVal("MARKET"))
+    )
     res1, model1, ms1 = _run_solver_check(
         z3,
         state,
-        z3.And(v_cand.not_vetoed, state.order_type == z3.StringVal("MARKET")),
+        smt01_query,
         timeout_ms=timeout_ms,
     )
     if res1 == "unsat":
+        smt01_detail = (
+            "Proved unsat over all non-reducing orders/portfolios: no new/expanding/flipping MARKET order "
+            "can escape veto (reducing-exit MARKET orders explicitly permitted by allow_market_orders_for_reducing_exits=True)."
+            if policy.allow_market_orders_for_reducing_exits
+            else "Proved unsat over all possible orders/portfolios: no order with order_type=='MARKET' can escape veto."
+        )
         theorems.append(
             SMTTheoremResult(
                 id="SMT-01",
@@ -1865,7 +1914,7 @@ def prove_policy_smt(
                 goal="unsat",
                 solver_result="unsat",
                 passed=True,
-                detail="Proved unsat over all possible orders/portfolios: no order with order_type=='MARKET' can escape veto.",
+                detail=smt01_detail,
                 elapsed_ms=ms1,
             )
         )
@@ -1878,9 +1927,13 @@ def prove_policy_smt(
                 solver_result=res1,  # type: ignore[arg-type]
                 passed=False,
                 detail=(
-                    "Falsified: policy (or a sleeve override) permits non-veto for a MARKET order."
-                    if res1 == "sat"
-                    else "Z3 solver returned unknown within timeout."
+                    "Falsified: policy (or a sleeve override) permits non-veto for a non-reducing MARKET order."
+                    if (res1 == "sat" and policy.allow_market_orders_for_reducing_exits)
+                    else (
+                        "Falsified: policy (or a sleeve override) permits non-veto for a MARKET order."
+                        if res1 == "sat"
+                        else "Z3 solver returned unknown within timeout."
+                    )
                 ),
                 elapsed_ms=ms1,
                 counterexample=model1,
@@ -1888,14 +1941,34 @@ def prove_policy_smt(
         )
 
     # SMT-02: NOTIONAL_BOUNDED_BY_CAP
+    # Distinguishes absolute cap from explicitly configured exempt_reducing_exits_from_notional_cap.
+    smt02_query = (
+        z3.And(
+            v_cand.not_vetoed,
+            v_cand.meta["order_notional"] > v_cand.meta["eff_max_notional"],
+            z3.Not(v_cand.meta["reduces_exposure"]),
+        )
+        if policy.exempt_reducing_exits_from_notional_cap
+        else z3.And(v_cand.not_vetoed, v_cand.meta["order_notional"] > v_cand.meta["eff_max_notional"])
+    )
     res2, model2, ms2 = _run_solver_check(
         z3,
         state,
-        z3.And(v_cand.not_vetoed, v_cand.meta["order_notional"] > v_cand.meta["eff_max_notional"]),
+        smt02_query,
         timeout_ms=timeout_ms,
     )
     if res2 == "unsat":
         sleeve_note = f" (honoring {len(policy.sleeves)} sleeve override(s))" if policy.sleeves else ""
+        smt02_detail = (
+            f"Proved unsat over all non-reducing orders/portfolios: no non-reducing non-vetoed order exceeds "
+            f"effective max_order_notional_usd (${policy.max_order_notional_usd:,.2f}{sleeve_note}; "
+            f"strictly reducing exits explicitly exempt via exempt_reducing_exits_from_notional_cap=True)."
+            if policy.exempt_reducing_exits_from_notional_cap
+            else (
+                f"Proved unsat over all possible orders/portfolios: no non-vetoed order exceeds "
+                f"effective max_order_notional_usd (${policy.max_order_notional_usd:,.2f}{sleeve_note})."
+            )
+        )
         theorems.append(
             SMTTheoremResult(
                 id="SMT-02",
@@ -1903,10 +1976,7 @@ def prove_policy_smt(
                 goal="unsat",
                 solver_result="unsat",
                 passed=True,
-                detail=(
-                    f"Proved unsat over all possible orders/portfolios: no non-vetoed order exceeds "
-                    f"effective max_order_notional_usd (${policy.max_order_notional_usd:,.2f}{sleeve_note})."
-                ),
+                detail=smt02_detail,
                 elapsed_ms=ms2,
             )
         )
@@ -1919,9 +1989,13 @@ def prove_policy_smt(
                 solver_result=res2,  # type: ignore[arg-type]
                 passed=False,
                 detail=(
-                    "Falsified: found non-vetoed order exceeding effective notional cap."
-                    if res2 == "sat"
-                    else "Z3 solver returned unknown within timeout."
+                    "Falsified: found non-reducing non-vetoed order exceeding effective notional cap."
+                    if (res2 == "sat" and policy.exempt_reducing_exits_from_notional_cap)
+                    else (
+                        "Falsified: found non-vetoed order exceeding effective notional cap."
+                        if res2 == "sat"
+                        else "Z3 solver returned unknown within timeout."
+                    )
                 ),
                 elapsed_ms=ms2,
                 counterexample=model2,

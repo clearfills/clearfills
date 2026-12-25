@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import inspect
 import io
@@ -486,7 +487,7 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 
 def _iter_sse_json_messages(raw_body: bytes) -> Iterator[Any]:
-    """Yield parsed JSON objects from a text/event-stream (SSE) payload."""
+    """Yield parsed JSON objects from a buffered text/event-stream (SSE) payload."""
     text = raw_body.decode("utf-8", errors="replace")
     data_lines: list[str] = []
     for raw_line in text.splitlines():
@@ -512,6 +513,70 @@ def _iter_sse_json_messages(raw_body: bytes) -> Iterator[Any]:
                 yield json.loads(payload)
             except json.JSONDecodeError:
                 pass
+
+
+def _iter_sse_json_stream(stream: Any) -> Iterator[Any]:
+    """Incrementally yield parsed JSON objects from a live HTTP text/event-stream response.
+
+    Reads line-by-line and yields each event immediately on the blank-line SSE delimiter
+    without waiting for EOF, so persistent MCP Streamable HTTP SSE responses never hang.
+    """
+    data_lines: list[str] = []
+    while True:
+        raw_line = stream.readline()
+        if not raw_line:
+            break
+        if isinstance(raw_line, bytes):
+            line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        else:
+            line = str(raw_line).rstrip("\r\n")
+        if line == "":
+            if data_lines:
+                payload = "\n".join(data_lines).strip()
+                data_lines.clear()
+                if payload and payload != "[DONE]":
+                    try:
+                        yield json.loads(payload)
+                    except json.JSONDecodeError:
+                        pass
+            continue
+        if line.startswith(":"):
+            continue
+        if line.startswith("data:"):
+            data_lines.append(line[5:].lstrip(" "))
+    if data_lines:
+        payload = "\n".join(data_lines).strip()
+        if payload and payload != "[DONE]":
+            try:
+                yield json.loads(payload)
+            except json.JSONDecodeError:
+                pass
+
+
+def _is_upstream_rpc_error(resp: Any) -> tuple[bool, str]:
+    """Return `(is_error, detail)` for an upstream JSON-RPC 2.0 / MCP tool response."""
+    if not isinstance(resp, dict):
+        return True, "Upstream returned a non-object JSON-RPC response."
+    if "error" in resp and resp["error"] is not None:
+        err = resp["error"]
+        if isinstance(err, dict):
+            msg = str(err.get("message") or f"JSON-RPC error {err.get('code')}")
+        else:
+            msg = str(err)
+        return True, msg
+    res = resp.get("result")
+    if isinstance(res, dict) and res.get("isError") is True:
+        detail = ""
+        content = res.get("content")
+        if isinstance(content, list) and content and isinstance(content[0], dict):
+            detail = str(content[0].get("text") or "").strip()[:240]
+        return True, detail or "Upstream MCP tool returned isError=true."
+    return False, ""
+
+
+def default_global_proxy_state_dir() -> Path:
+    """Return the fixed home-directory default proxy state dir (`~/.clearfills/proxy-state`)."""
+    return (Path.home() / ".clearfills" / "proxy-state").expanduser()
 
 
 class StreamableHTTPMCPClient:
@@ -580,7 +645,7 @@ class StreamableHTTPMCPClient:
         if isinstance(sid, str) and sid.strip():
             self._session_id = sid.strip()
 
-    def _post_json(self, payload: dict[str, Any]) -> tuple[int, str, bytes]:
+    def _open_post_stream(self, payload: dict[str, Any]) -> Any:
         if self._closed:
             raise RuntimeError("Upstream HTTP MCP client is closed.")
         data = json.dumps(payload).encode("utf-8")
@@ -591,10 +656,7 @@ class StreamableHTTPMCPClient:
             method="POST",
         )
         try:
-            with self._opener.open(req, timeout=self.timeout_seconds) as resp:
-                self._capture_session_id(resp.headers)
-                ctype = str(resp.headers.get("Content-Type") or "").lower()
-                return int(resp.status), ctype, resp.read()
+            return self._opener.open(req, timeout=self.timeout_seconds)
         except urllib.error.HTTPError as exc:
             body_preview = ""
             try:
@@ -607,9 +669,14 @@ class StreamableHTTPMCPClient:
             raise RuntimeError(f"Upstream HTTP MCP connection failed: {exc.reason}") from exc
 
     def send_notification(self, notification: dict[str, Any]) -> None:
-        status, _, _ = self._post_json(notification)
-        if status not in (200, 202, 204):
-            raise RuntimeError(f"Upstream HTTP MCP rejected notification with HTTP {status}.")
+        with self._open_post_stream(notification) as resp:
+            self._capture_session_id(resp.headers)
+            status = int(resp.status)
+            if status not in (200, 202, 204):
+                raise RuntimeError(f"Upstream HTTP MCP rejected notification with HTTP {status}.")
+            ctype = str(resp.headers.get("Content-Type") or "").lower()
+            if status == 200 and "text/event-stream" not in ctype:
+                resp.read()
 
     def send_request(
         self,
@@ -618,36 +685,45 @@ class StreamableHTTPMCPClient:
         on_notification: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
         expected_id = request.get("id")
-        status, content_type, raw_body = self._post_json(request)
-        if status not in (200, 202):
-            raise RuntimeError(f"Upstream HTTP MCP returned unexpected HTTP {status}.")
-        if not raw_body.strip():
-            raise RuntimeError("Upstream HTTP MCP returned an empty body for a JSON-RPC request.")
-
-        messages: list[Any] = []
-        if "text/event-stream" in content_type:
-            messages.extend(_iter_sse_json_messages(raw_body))
-        else:
-            try:
-                parsed = json.loads(raw_body.decode("utf-8"))
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(f"Upstream HTTP MCP returned invalid JSON: {exc}") from exc
-            if isinstance(parsed, list):
-                messages.extend(parsed)
-            else:
-                messages.append(parsed)
-
         matched: Optional[dict[str, Any]] = None
-        for msg in messages:
-            if not isinstance(msg, dict):
-                continue
-            if "method" in msg and "result" not in msg and "error" not in msg:
-                if "id" not in msg or msg["id"] is None:
-                    if on_notification is not None:
-                        on_notification(msg)
-                continue
-            if msg.get("id") == expected_id:
-                matched = msg
+        with self._open_post_stream(request) as resp:
+            self._capture_session_id(resp.headers)
+            status = int(resp.status)
+            content_type = str(resp.headers.get("Content-Type") or "").lower()
+            if status not in (200, 202):
+                raise RuntimeError(f"Upstream HTTP MCP returned unexpected HTTP {status}.")
+
+            if "text/event-stream" in content_type:
+                for msg in _iter_sse_json_stream(resp):
+                    if not isinstance(msg, dict):
+                        continue
+                    if "method" in msg and "result" not in msg and "error" not in msg:
+                        if "id" not in msg or msg["id"] is None:
+                            if on_notification is not None:
+                                on_notification(msg)
+                        continue
+                    if msg.get("id") == expected_id:
+                        matched = msg
+                        break
+            else:
+                raw_body = resp.read()
+                if not raw_body.strip():
+                    raise RuntimeError("Upstream HTTP MCP returned an empty body for a JSON-RPC request.")
+                try:
+                    parsed = json.loads(raw_body.decode("utf-8"))
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(f"Upstream HTTP MCP returned invalid JSON: {exc}") from exc
+                messages = parsed if isinstance(parsed, list) else [parsed]
+                for msg in messages:
+                    if not isinstance(msg, dict):
+                        continue
+                    if "method" in msg and "result" not in msg and "error" not in msg:
+                        if "id" not in msg or msg["id"] is None:
+                            if on_notification is not None:
+                                on_notification(msg)
+                        continue
+                    if msg.get("id") == expected_id:
+                        matched = msg
 
         if matched is None:
             raise RuntimeError(
@@ -736,6 +812,7 @@ class MCPProxyEngine:
         auto_hydrate: bool = True,
         allow_unhydrated: bool = False,
         allow_passthrough: bool = False,
+        pin_schema: bool = True,
         observe: bool = False,
         cloud: bool = False,
         cloud_url: str = DEFAULT_CLOUD_API_URL,
@@ -793,6 +870,7 @@ class MCPProxyEngine:
         self.auto_hydrate = auto_hydrate
         self.allow_unhydrated = allow_unhydrated
         self.allow_passthrough = allow_passthrough
+        self.pin_schema = bool(pin_schema)
         self.observe = observe
         self.cloud = cloud
         self.cloud_url = (cloud_url or DEFAULT_CLOUD_API_URL).strip().rstrip("/")
@@ -826,6 +904,7 @@ class MCPProxyEngine:
         self._available_tools: set[str] = set()
         self._tools_discovered: bool = False
         self._upstream_schema_sha256: Optional[str] = None
+        self._tofu_pinned_schema_sha256: Optional[str] = None
         self._upstream_schema_discovery_error: Optional[str] = None
         self._logged_observe_drift_hashes: set[str] = set()
         self._principal: Optional[dict[str, Any]] = None
@@ -866,6 +945,67 @@ class MCPProxyEngine:
         }
         return self._require_upstream().send_request(req, on_notification=self._on_upstream_notification)
 
+    def _tofu_pin_file(self) -> Path:
+        return self.service.ledger.ledger_path.parent / "tofu_schema_pins.json"
+
+    def _tofu_pin_key(self) -> Optional[str]:
+        """Return a stable persistence key for subprocess/HTTP upstreams; None for in-memory test mocks."""
+        up = self.upstream
+        if up is None:
+            return None
+        identity: Optional[str] = None
+        if isinstance(up, StreamableHTTPMCPClient):
+            identity = f"http:{up.url}"
+        elif isinstance(up, SubprocessMCPClient):
+            identity = f"stdio:{' '.join(up.argv)}"
+        if not identity:
+            return None
+        raw = f"{self.adapter.name}|{self.adapter.venue}|{identity}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:32]
+
+    def _load_tofu_pin(self) -> Optional[str]:
+        key = self._tofu_pin_key()
+        if not key:
+            return None
+        path = self._tofu_pin_file()
+        try:
+            with self._state_file_lock(path):
+                data = self._read_json_atomic(path, {})
+            if isinstance(data, dict):
+                val = data.get(key)
+                if isinstance(val, str) and len(val) == 64:
+                    return val
+        except Exception:
+            pass
+        return None
+
+    def _save_tofu_pin(self, digest: str) -> None:
+        key = self._tofu_pin_key()
+        if not key or not digest:
+            return
+        path = self._tofu_pin_file()
+        try:
+            with self._state_file_lock(path):
+                data = self._read_json_atomic(path, {})
+                if not isinstance(data, dict):
+                    data = {}
+                data[key] = digest
+                self._write_json_atomic_0600(path, data)
+        except Exception:
+            pass
+
+    def _effective_schema_pin(self) -> Optional[str]:
+        explicit = getattr(self.adapter, "upstream_schema_sha256", None)
+        if explicit:
+            return str(explicit)
+        if not self.pin_schema:
+            return None
+        if self._tofu_pinned_schema_sha256 is None:
+            loaded = self._load_tofu_pin()
+            if loaded is not None:
+                self._tofu_pinned_schema_sha256 = loaded
+        return self._tofu_pinned_schema_sha256
+
     def _record_discovered_tools(self, tools: Any) -> None:
         from .config_adapter import compute_upstream_schema_sha256
 
@@ -878,26 +1018,53 @@ class MCPProxyEngine:
             if isinstance(tool, dict) and isinstance(tool.get("name"), str):
                 self._available_tools.add(tool["name"])
         self._upstream_schema_sha256 = compute_upstream_schema_sha256(tools)
+        if self.pin_schema and not getattr(self.adapter, "upstream_schema_sha256", None):
+            if self._tofu_pinned_schema_sha256 is None:
+                loaded = self._load_tofu_pin()
+                if loaded is not None:
+                    self._tofu_pinned_schema_sha256 = loaded
+                else:
+                    self._tofu_pinned_schema_sha256 = self._upstream_schema_sha256
+                    self._save_tofu_pin(self._tofu_pinned_schema_sha256)
 
     def _discover_tools_if_needed(self, *, force_refresh: bool = False) -> None:
         if self._tools_discovered and not force_refresh:
             return
-        resp = self._require_upstream().send_request(
-            {"jsonrpc": "2.0", "id": f"__clearfills_tools_{uuid4().hex[:8]}", "method": "tools/list", "params": {}},
-            on_notification=self._on_upstream_notification,
-        )
-        if "error" in resp:
-            self._upstream_schema_discovery_error = str((resp.get("error") or {}).get("message") or "tools/list error")
-            self._upstream_schema_sha256 = None
-            return
-        tools = ((resp.get("result") or {}).get("tools")) or []
-        self._record_discovered_tools(tools)
+        all_tools: list[dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
+        for _ in range(100):
+            params: dict[str, Any] = {"cursor": cursor} if cursor is not None else {}
+            resp = self._require_upstream().send_request(
+                {"jsonrpc": "2.0", "id": f"__clearfills_tools_{uuid4().hex[:8]}", "method": "tools/list", "params": params},
+                on_notification=self._on_upstream_notification,
+            )
+            if "error" in resp:
+                self._upstream_schema_discovery_error = str((resp.get("error") or {}).get("message") or "tools/list error")
+                self._upstream_schema_sha256 = None
+                return
+            result = resp.get("result") or {}
+            page_tools = result.get("tools") or []
+            if isinstance(page_tools, list):
+                all_tools.extend(t for t in page_tools if isinstance(t, dict))
+            next_cursor = result.get("nextCursor") if isinstance(result, dict) else None
+            if not isinstance(next_cursor, str) or not next_cursor.strip():
+                break
+            if next_cursor in seen_cursors:
+                self._upstream_schema_discovery_error = f"tools/list pagination loop on cursor {next_cursor!r}"
+                self._upstream_schema_sha256 = None
+                return
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        self._record_discovered_tools(all_tools)
 
     def _verify_upstream_schema_pin(self, tool_name: str, *, latency_ms: float = 0.0) -> Optional[dict[str, Any]]:
-        """Verify live upstream `tools/list` matches pinned `upstream_schema_sha256` before order tools."""
+        """Verify live upstream `tools/list` matches pinned `upstream_schema_sha256` (or TOFU pin) before order tools."""
         self._last_schema_check_local_ms = 0.0
-        pinned = getattr(self.adapter, "upstream_schema_sha256", None)
-        if not pinned or self.upstream is None:
+        if self.upstream is None:
+            return None
+        pinned = self._effective_schema_pin()
+        if not pinned and not self.pin_schema:
             return None
 
         try:
@@ -907,19 +1074,22 @@ class MCPProxyEngine:
             self._upstream_schema_sha256 = None
 
         t_cmp0 = time.perf_counter()
+        if pinned is None:
+            pinned = self._effective_schema_pin()
         actual = self._upstream_schema_sha256
-        if self._upstream_schema_discovery_error or actual is None:
+        if self._upstream_schema_discovery_error or actual is None or pinned is None:
             detail = self._upstream_schema_discovery_error or "missing tools/list response"
+            pin_preview = f"{pinned[:12]}..." if pinned else "tofu"
             reason = (
                 f"Failed to verify live upstream tools/list against pinned upstream_schema_sha256 "
-                f"({pinned[:12]}...): {detail} (fail closed)."
+                f"({pin_preview}): {detail} (fail closed)."
             )
         elif hmac.compare_digest(actual, pinned):
             self._last_schema_check_local_ms = (time.perf_counter() - t_cmp0) * 1000.0
             return None
         else:
             reason = (
-                f"Upstream MCP tools/list schema SHA-256 drifted from pinned adapter hash "
+                f"Upstream MCP tools/list schema SHA-256 drifted from pinned digest "
                 f"(expected={pinned}, actual={actual}). Re-audit tools with `clearfills proxy --inspect`."
             )
         self._last_schema_check_local_ms = (time.perf_counter() - t_cmp0) * 1000.0
@@ -1052,10 +1222,12 @@ class MCPProxyEngine:
             else self.service.policy.allow_market_orders
         )
         has_explicit_quote_cfg = bool(getattr(self.adapter, "_quote_tools", None))
+        has_auto_quote_lookup = bool(getattr(self.adapter, "auto_quote_lookup", False))
         need_quote_call = (
             self.upstream is not None
             and (
                 has_explicit_quote_cfg
+                or (ref_px is None and has_auto_quote_lookup)
                 or (ref_px is None and proposal.order_type == OrderType.MARKET and eff_allow_market)
             )
         )
@@ -1143,9 +1315,12 @@ class MCPProxyEngine:
         proposal: TradeProposal,
         snapshot: Optional[PortfolioSnapshot],
     ) -> bool:
-        held_qty = snapshot.held_quantity(proposal.symbol) if snapshot is not None else 0.0
-        return (proposal.side.value == "SELL" and held_qty > 0 and proposal.quantity <= held_qty) or (
-            proposal.side.value == "BUY" and held_qty < 0 and proposal.quantity <= -held_qty
+        if snapshot is None:
+            return False
+        avail_long = snapshot.available_to_close_long_qty(proposal.symbol)
+        avail_short = snapshot.available_to_cover_short_qty(proposal.symbol)
+        return (proposal.side.value == "SELL" and avail_long > 0 and proposal.quantity <= avail_long + 1e-9) or (
+            proposal.side.value == "BUY" and avail_short > 0 and proposal.quantity <= avail_short + 1e-9
         )
 
     def _record_dispatched_quota(
@@ -2056,16 +2231,48 @@ class MCPProxyEngine:
 
         confirm_res = self.confirm_held_order(held.hold_id, actor=f"cloud:{approval_id}")
         if not confirm_res.get("confirmed"):
+            is_unknown = bool(confirm_res.get("dispatch_unknown"))
+            is_broker_rej = bool(confirm_res.get("broker_rejected"))
+            cloud_status = (
+                "dispatch_unknown" if is_unknown else ("broker_rejected" if is_broker_rej else "failed")
+            )
+            cf_status = (
+                "DISPATCH_UNKNOWN" if is_unknown else ("BROKER_REJECTED" if is_broker_rej else "VETOED")
+            )
+            if is_unknown or is_broker_rej:
+                try:
+                    quoted_id = urllib.parse.quote(approval_id, safe="")
+                    self._cloud_request(
+                        "POST",
+                        f"/api/v1/cloud/approvals/{quoted_id}/executed",
+                        {
+                            "status": cloud_status,
+                            "hold_id": held.hold_id,
+                            "idempotency_key": confirm_res.get("idempotency_key"),
+                            "attestation_id": confirm_res.get("attestation_id"),
+                            "order_hash": confirm_res.get("order_hash") or held.order_hash,
+                            "reasons": confirm_res.get("reasons"),
+                            "upstream_result": (
+                                (confirm_res.get("upstream_response") or {}).get("result")
+                                or (confirm_res.get("upstream_response") or {}).get("error")
+                                if isinstance(confirm_res.get("upstream_response"), dict)
+                                else None
+                            ),
+                        },
+                    )
+                except Exception:
+                    pass
             return _jsonrpc_result(
                 req_id,
                 _tool_result(
                     {
-                        "clearfills_status": "VETOED",
+                        "clearfills_status": cf_status,
                         "approved": False,
-                        "forwarded": False,
+                        "forwarded": is_unknown or is_broker_rej,
                         "hold_id": held.hold_id,
                         "approval_id": approval_id,
                         "approval_url": approval_url,
+                        **({"idempotency_key": confirm_res["idempotency_key"]} if confirm_res.get("idempotency_key") else {}),
                         "reason_codes": confirm_res.get("reason_codes", ["DISPATCH_REJECTED"]),
                         "reasons": confirm_res.get("reasons", ["Order rejected upon post-approval re-evaluation."]),
                     },
@@ -2195,6 +2402,45 @@ class MCPProxyEngine:
                 ),
             )
 
+        if held.status == "dispatch_unknown":
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "DISPATCH_UNKNOWN",
+                        "hold_id": hold_id,
+                        "idempotency_key": held.idempotency_key,
+                        "confirmed": False,
+                        "forwarded": True,
+                        "reservation_retained": True,
+                        "reason_codes": ["DISPATCH_UNKNOWN"],
+                        "reasons": [
+                            held.decision_reason
+                            or "Upstream transport failed during dispatch; broker acceptance is unknown and reservation remains held until reconciled."
+                        ],
+                    },
+                    is_error=True,
+                ),
+            )
+
+        if held.status in ("broker_rejected", "failed"):
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "BROKER_REJECTED",
+                        "hold_id": hold_id,
+                        "idempotency_key": held.idempotency_key,
+                        "confirmed": False,
+                        "forwarded": True,
+                        "reason_codes": ["BROKER_REJECTED"],
+                        "reasons": [held.decision_reason or "Upstream broker rejected the order."],
+                        "upstream_result": held.upstream_result,
+                    },
+                    is_error=True,
+                ),
+            )
+
         if self.cloud and held.approval_id:
             approval_id = held.approval_id
             approval_url = held.approval_url or f"{self.cloud_url}/approvals/{approval_id}"
@@ -2305,16 +2551,48 @@ class MCPProxyEngine:
 
             confirm_res = self.confirm_held_order(hold_id, actor=f"cloud:{approval_id}")
             if not confirm_res.get("confirmed"):
+                is_unknown = bool(confirm_res.get("dispatch_unknown"))
+                is_broker_rej = bool(confirm_res.get("broker_rejected"))
+                cloud_status = (
+                    "dispatch_unknown" if is_unknown else ("broker_rejected" if is_broker_rej else "failed")
+                )
+                cf_status = (
+                    "DISPATCH_UNKNOWN" if is_unknown else ("BROKER_REJECTED" if is_broker_rej else "VETOED")
+                )
+                if is_unknown or is_broker_rej:
+                    try:
+                        quoted_id = urllib.parse.quote(approval_id, safe="")
+                        self._cloud_request(
+                            "POST",
+                            f"/api/v1/cloud/approvals/{quoted_id}/executed",
+                            {
+                                "status": cloud_status,
+                                "hold_id": hold_id,
+                                "idempotency_key": confirm_res.get("idempotency_key"),
+                                "attestation_id": confirm_res.get("attestation_id"),
+                                "order_hash": confirm_res.get("order_hash") or held.order_hash,
+                                "reasons": confirm_res.get("reasons"),
+                                "upstream_result": (
+                                    (confirm_res.get("upstream_response") or {}).get("result")
+                                    or (confirm_res.get("upstream_response") or {}).get("error")
+                                    if isinstance(confirm_res.get("upstream_response"), dict)
+                                    else None
+                                ),
+                            },
+                        )
+                    except Exception:
+                        pass
                 return _jsonrpc_result(
                     req_id,
                     _tool_result(
                         {
-                            "clearfills_status": "VETOED",
+                            "clearfills_status": cf_status,
                             "hold_id": hold_id,
                             "approval_id": approval_id,
                             "approval_url": approval_url,
+                            **({"idempotency_key": confirm_res["idempotency_key"]} if confirm_res.get("idempotency_key") else {}),
                             "confirmed": False,
-                            "forwarded": False,
+                            "forwarded": is_unknown or is_broker_rej,
                             "reason_codes": confirm_res.get("reason_codes", ["DISPATCH_REJECTED"]),
                             "reasons": confirm_res.get("reasons", ["Order rejected upon post-approval re-evaluation."]),
                         },
@@ -2367,7 +2645,7 @@ class MCPProxyEngine:
                     "status": held.status,
                     "confirmed": False,
                     "forwarded": False,
-                    "message": f"Held order {hold_id} is pending confirmation (`clearfills proxy --confirm {hold_id}`).",
+                    "message": f"Held order {hold_id} is pending out-of-band approval by the account owner.",
                 },
                 is_error=False,
             ),
@@ -2638,6 +2916,7 @@ class MCPProxyEngine:
                 arguments_hash=compute_arguments_hash(tool_name, args_copy),
                 proposal=proposal.model_dump(mode="json"),
                 order_hash=order_hash,
+                idempotency_key=f"cf_{hold_id_cand}_{order_hash[:16]}",
                 attestation_id=att_id,
                 order_notional_usd=round(notional_usd, 4),
                 confirm_above_usd=self.confirm_above_usd,
@@ -2646,7 +2925,11 @@ class MCPProxyEngine:
             )
             self.held_store.add(held)
             if hasattr(self.service.firewall, "reserve_order"):
-                is_red = self._is_reducing_proposal(proposal, snap_before_dispatch)
+                is_red = (
+                    bool(decision.metrics["reduces_exposure"])
+                    if "reduces_exposure" in decision.metrics
+                    else self._is_reducing_proposal(proposal, snap_before_dispatch)
+                )
                 self.service.firewall.reserve_order(
                     reservation_id=held.hold_id,
                     proposal=proposal,
@@ -2695,13 +2978,12 @@ class MCPProxyEngine:
             ):
                 hold_msg = (
                     f"Order held for approval by policy rule ({', '.join(hold_reason_codes)}). "
-                    f"Held locally as {held.hold_id}; confirm out-of-band with `clearfills proxy --confirm {held.hold_id}`."
+                    f"Hold ID: {held.hold_id}. The account owner must approve this order out of band."
                 )
             else:
                 hold_msg = (
-                    f"Order notional ${held.order_notional_usd:,.2f} exceeds confirmation threshold "
-                    f"${self.confirm_above_usd:,.2f}. Held locally as {held.hold_id}; confirm out-of-band "
-                    f"with `clearfills proxy --confirm {held.hold_id}`."
+                    f"Order notional ${held.order_notional_usd:,.2f} meets or exceeds confirmation threshold "
+                    f"${self.confirm_above_usd:,.2f}. Hold ID: {held.hold_id}. The account owner must approve this order out of band."
                 )
             tool_payload: dict[str, Any] = {
                 "clearfills_status": "HELD_FOR_CONFIRMATION",
@@ -2757,22 +3039,107 @@ class MCPProxyEngine:
             )
 
         pre_upstream_ms = (time.perf_counter() - t_local0) * 1000.0
+        idempotency_key = f"cf_{hold_id_cand}_{dispatch.order_hash[:16]}"
         try:
             upstream_resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
-        except Exception:
-            _release_reserved_id()
-            raise
+        except Exception as exc:
+            # Ambiguous broker transport failure: DO NOT release the reservation.
+            # Persist DISPATCH_UNKNOWN state + deterministic idempotency metadata until explicitly reconciled.
+            is_red = (
+                bool(decision.metrics["reduces_exposure"])
+                if "reduces_exposure" in decision.metrics
+                else self._is_reducing_proposal(proposal, snap_before_dispatch)
+            )
+            if hasattr(self.service.firewall, "reserve_order"):
+                self.service.firewall.reserve_order(
+                    reservation_id=hold_id_cand,
+                    proposal=proposal,
+                    portfolio=snap_before_dispatch,
+                    is_reducing_position=is_red,
+                    status="DISPATCH_UNKNOWN",
+                    ttl_seconds=86400.0,
+                    now=self.service.now(),
+                )
+            args_copy = dict(arguments)
+            unknown_rec = HeldOrder(
+                hold_id=hold_id_cand,
+                status="dispatch_unknown",
+                created_at=self.service.now(),
+                decided_at=self.service.now(),
+                decided_by=self._agent_id(),
+                decision_reason=f"Upstream transport failure during dispatch (broker acceptance unknown): {exc}",
+                tool_name=tool_name,
+                arguments=args_copy,
+                arguments_hash=compute_arguments_hash(tool_name, args_copy),
+                proposal=proposal.model_dump(mode="json"),
+                order_hash=dispatch.order_hash,
+                idempotency_key=idempotency_key,
+                attestation_id=decision.attestation.attestation_id,
+                order_notional_usd=round(notional_usd, 4),
+                confirm_above_usd=self.confirm_above_usd,
+                principal=dict(self._principal) if self._principal else None,
+            )
+            self.held_store.add(unknown_rec)
+            self.portfolio_provider.mark_dirty()
+            unk_entry = self.service.ledger.append(
+                event_type="UPSTREAM_DISPATCH_UNKNOWN",
+                actor=self._agent_id(),
+                payload={
+                    "hold_id": hold_id_cand,
+                    "tool_name": tool_name,
+                    "proposal_id": proposal.proposal_id,
+                    "attestation_id": decision.attestation.attestation_id,
+                    "order_hash": dispatch.order_hash,
+                    "idempotency_key": idempotency_key,
+                    "symbol": proposal.symbol,
+                    "side": proposal.side.value,
+                    "quantity": proposal.quantity,
+                    "limit_price": proposal.limit_price,
+                    "reservation_retained": True,
+                    "error": str(exc),
+                    **({"principal": dict(self._principal)} if self._principal else {}),
+                },
+            )
+            proxy_overhead_ms = round(schema_local_ms + norm_ms + pre_upstream_ms, 3)
+            return _jsonrpc_result(
+                req_id,
+                _tool_result(
+                    {
+                        "clearfills_status": "DISPATCH_UNKNOWN",
+                        "approved": False,
+                        "forwarded": True,
+                        "hold_id": hold_id_cand,
+                        "idempotency_key": idempotency_key,
+                        "order_hash": dispatch.order_hash,
+                        "attestation_id": decision.attestation.attestation_id,
+                        "reservation_retained": True,
+                        "reason_codes": ["DISPATCH_UNKNOWN"],
+                        "reasons": [
+                            f"Upstream broker transport failed during dispatch ({exc}); acceptance is unknown. "
+                            "Reservation remains held until broker state is reconciled — do not blindly retry."
+                        ],
+                        "latency_ms": proxy_overhead_ms,
+                        "eval_latency_ms": eval_latency_ms,
+                        "ledger_seq": unk_entry.seq,
+                        "ledger_entry_hash": unk_entry.entry_hash,
+                    },
+                    is_error=True,
+                ),
+            )
 
         t_post0 = time.perf_counter()
-        self._record_dispatched_quota(
-            proposal=proposal,
-            snapshot_before_dispatch=snap_before_dispatch,
-            decision=decision,
-            reservation_id=hold_id_cand,
-        )
+        upstream_err, upstream_err_detail = _is_upstream_rpc_error(upstream_resp)
+        if upstream_err:
+            _release_reserved_id()
+        else:
+            self._record_dispatched_quota(
+                proposal=proposal,
+                snapshot_before_dispatch=snap_before_dispatch,
+                decision=decision,
+                reservation_id=hold_id_cand,
+            )
         self.portfolio_provider.mark_dirty()
 
-        upstream_err = "error" in upstream_resp or bool((upstream_resp.get("result") or {}).get("isError"))
         dispatched_notional = self._estimate_exposure_usd(tool_name, arguments, proposal=proposal, decision=decision)
         disp_entry = self.service.ledger.append(
             event_type="UPSTREAM_ORDER_ERROR" if upstream_err else "UPSTREAM_ORDER_DISPATCHED",
@@ -2782,12 +3149,14 @@ class MCPProxyEngine:
                 "proposal_id": proposal.proposal_id,
                 "attestation_id": decision.attestation.attestation_id,
                 "order_hash": dispatch.order_hash,
+                "idempotency_key": idempotency_key,
                 "symbol": proposal.symbol,
                 "side": proposal.side.value,
                 "quantity": proposal.quantity,
                 "limit_price": proposal.limit_price,
                 "estimated_exposure_usd": round(dispatched_notional, 2),
                 "upstream_error": upstream_err,
+                **({"upstream_error_detail": upstream_err_detail} if upstream_err else {}),
                 **({"principal": dict(self._principal)} if self._principal else {}),
             },
         )
@@ -2796,10 +3165,11 @@ class MCPProxyEngine:
         if isinstance(upstream_resp.get("result"), dict):
             meta = dict(upstream_resp["result"].get("_meta") or {})
             meta["clearfills"] = {
-                "status": "APPROVED_AND_FORWARDED",
+                "status": "BROKER_REJECTED" if upstream_err else "APPROVED_AND_FORWARDED",
                 "decision_id": decision.decision_id,
                 "attestation_id": decision.attestation.attestation_id,
                 "order_hash": dispatch.order_hash,
+                "idempotency_key": idempotency_key,
                 "latency_ms": proxy_overhead_ms,
                 "eval_latency_ms": eval_latency_ms,
                 "ledger_seq": disp_entry.seq,
@@ -2893,6 +3263,7 @@ class MCPProxyEngine:
             self.held_store.release_claim(hold_id)
             raise
 
+        idempotency_key = held.idempotency_key or f"cf_{hold_id}_{dispatch.order_hash[:16]}"
         try:
             upstream_resp = self._require_upstream().send_request(
                 {
@@ -2903,9 +3274,111 @@ class MCPProxyEngine:
                 },
                 on_notification=self._on_upstream_notification,
             )
-        except Exception:
-            self.held_store.release_claim(hold_id)
-            raise
+        except Exception as exc:
+            # Ambiguous broker transport failure: DO NOT revert held order to pending or release reservation!
+            # Record persistent DISPATCH_UNKNOWN state + deterministic idempotency metadata until reconciled.
+            is_red = (
+                bool(decision.metrics["reduces_exposure"])
+                if "reduces_exposure" in decision.metrics
+                else self._is_reducing_proposal(eval_proposal, snap_before_dispatch)
+            )
+            if hasattr(self.service.firewall, "reserve_order"):
+                self.service.firewall.reserve_order(
+                    reservation_id=hold_id,
+                    proposal=eval_proposal,
+                    portfolio=snap_before_dispatch,
+                    is_reducing_position=is_red,
+                    status="DISPATCH_UNKNOWN",
+                    ttl_seconds=86400.0,
+                    now=self.service.now(),
+                )
+            self.held_store.mark_dispatch_unknown(
+                hold_id,
+                actor=actor,
+                decided_at=self.service.now(),
+                reason=f"Upstream transport failure during confirm dispatch (broker acceptance unknown): {exc}",
+                idempotency_key=idempotency_key,
+            )
+            self.portfolio_provider.mark_dirty()
+            unk_entry = self.service.ledger.append(
+                event_type="UPSTREAM_DISPATCH_UNKNOWN",
+                actor=actor,
+                payload={
+                    "hold_id": hold_id,
+                    "proposal_id": proposal.proposal_id,
+                    "attestation_id": decision.attestation.attestation_id,
+                    "order_hash": dispatch.order_hash,
+                    "idempotency_key": idempotency_key,
+                    "tool_name": held.tool_name,
+                    "reservation_retained": True,
+                    "error": str(exc),
+                },
+            )
+            return {
+                "confirmed": False,
+                "dispatch_unknown": True,
+                "status": "dispatch_unknown",
+                "hold_id": hold_id,
+                "idempotency_key": idempotency_key,
+                "attestation_id": decision.attestation.attestation_id,
+                "order_hash": dispatch.order_hash,
+                "reservation_retained": True,
+                "ledger_seq": unk_entry.seq,
+                "ledger_entry_hash": unk_entry.entry_hash,
+                "reason_codes": ["DISPATCH_UNKNOWN"],
+                "reasons": [
+                    f"Upstream transport failed during dispatch ({exc}); broker acceptance is unknown "
+                    "and reservation remains held until reconciled."
+                ],
+            }
+
+        upstream_err, upstream_err_detail = _is_upstream_rpc_error(upstream_resp)
+        if upstream_err:
+            if hasattr(self.service.firewall, "release_reservation"):
+                self.service.firewall.release_reservation(hold_id)
+            self.portfolio_provider.mark_dirty()
+            err_result = (
+                upstream_resp.get("result")
+                if isinstance(upstream_resp, dict) and upstream_resp.get("result") is not None
+                else (upstream_resp.get("error") if isinstance(upstream_resp, dict) else {"error": upstream_err_detail})
+            )
+            self.held_store.mark_broker_rejected(
+                hold_id,
+                actor=actor,
+                decided_at=self.service.now(),
+                reason=upstream_err_detail,
+                upstream_result=err_result if isinstance(err_result, dict) else {"detail": err_result},
+                idempotency_key=idempotency_key,
+            )
+            err_entry = self.service.ledger.append(
+                event_type="UPSTREAM_ORDER_ERROR",
+                actor=actor,
+                payload={
+                    "hold_id": hold_id,
+                    "proposal_id": proposal.proposal_id,
+                    "attestation_id": decision.attestation.attestation_id,
+                    "order_hash": dispatch.order_hash,
+                    "idempotency_key": idempotency_key,
+                    "tool_name": held.tool_name,
+                    "upstream_error": True,
+                    "upstream_error_detail": upstream_err_detail,
+                },
+            )
+            return {
+                "confirmed": False,
+                "broker_rejected": True,
+                "status": "broker_rejected",
+                "hold_id": hold_id,
+                "idempotency_key": idempotency_key,
+                "attestation_id": decision.attestation.attestation_id,
+                "order_hash": dispatch.order_hash,
+                "ledger_seq": err_entry.seq,
+                "ledger_entry_hash": err_entry.entry_hash,
+                "reason_codes": ["BROKER_REJECTED"],
+                "reasons": [upstream_err_detail],
+                "upstream_response": upstream_resp,
+            }
+
         self._record_dispatched_quota(
             proposal=eval_proposal,
             snapshot_before_dispatch=snap_before_dispatch,
@@ -2919,6 +3392,7 @@ class MCPProxyEngine:
                 "status": "confirmed",
                 "decided_at": self.service.now(),
                 "decided_by": actor,
+                "idempotency_key": idempotency_key,
                 "upstream_result": upstream_resp.get("result") or upstream_resp.get("error"),
             }
         )
@@ -2931,18 +3405,60 @@ class MCPProxyEngine:
                 "proposal_id": proposal.proposal_id,
                 "attestation_id": decision.attestation.attestation_id,
                 "order_hash": dispatch.order_hash,
+                "idempotency_key": idempotency_key,
                 "tool_name": held.tool_name,
             },
         )
         return {
             "confirmed": True,
+            "status": "confirmed",
             "hold_id": hold_id,
+            "idempotency_key": idempotency_key,
             "attestation_id": decision.attestation.attestation_id,
             "order_hash": dispatch.order_hash,
             "ledger_seq": entry.seq,
             "ledger_entry_hash": entry.entry_hash,
             "upstream_response": upstream_resp,
         }
+
+    def reconcile_dispatch_unknown(
+        self,
+        hold_id: str,
+        *,
+        outcome: Literal["confirmed", "rejected", "broker_rejected"],
+        actor: str = "operator",
+        reason: str = "Reconciled with broker state",
+        upstream_result: Optional[dict[str, Any]] = None,
+    ) -> HeldOrder:
+        """Explicitly reconcile a `dispatch_unknown` order after checking broker state."""
+        now = self.service.now()
+        updated = self.held_store.reconcile_dispatch_unknown(
+            hold_id,
+            outcome=outcome,
+            actor=actor,
+            decided_at=now,
+            reason=reason,
+            upstream_result=upstream_result,
+        )
+        if outcome == "confirmed":
+            if hasattr(self.service.firewall, "commit_reservation"):
+                self.service.firewall.commit_reservation(hold_id, now=now)
+        else:
+            if hasattr(self.service.firewall, "release_reservation"):
+                self.service.firewall.release_reservation(hold_id)
+        self.portfolio_provider.mark_dirty()
+        self.service.ledger.append(
+            event_type="DISPATCH_UNKNOWN_RECONCILED",
+            actor=actor,
+            payload={
+                "hold_id": hold_id,
+                "outcome": outcome,
+                "order_hash": updated.order_hash,
+                "idempotency_key": updated.idempotency_key,
+                "reason": reason,
+            },
+        )
+        return updated
 
     def reject_held_order(
         self,
@@ -3149,7 +3665,12 @@ class MCPProxyEngine:
             resp = self._require_upstream().send_request(request, on_notification=self._on_upstream_notification)
             if "error" not in resp and isinstance(resp.get("result"), dict):
                 raw_tools = list((resp["result"].get("tools")) or [])
-                self._record_discovered_tools(raw_tools)
+                if not params.get("cursor") and not resp["result"].get("nextCursor"):
+                    self._record_discovered_tools(raw_tools)
+                else:
+                    for tool in raw_tools:
+                        if isinstance(tool, dict) and isinstance(tool.get("name"), str):
+                            self._available_tools.add(tool["name"])
                 exposed_tools = list(raw_tools)
                 if not any(isinstance(t, dict) and t.get("name") == "clearfills_check_hold" for t in exposed_tools):
                     exposed_tools.append(dict(_CLEARFILLS_CHECK_HOLD_TOOL))
@@ -3460,7 +3981,7 @@ def run_stdio_proxy(
     upstream_headers: Optional[dict[str, str] | list[str] | tuple[str, ...]] = None,
     upstream_timeout_seconds: float = 30.0,
     policy_path: Optional[str | Path] = None,
-    state_dir: str | Path = ".clearfills_proxy_state",
+    state_dir: Optional[str | Path] = None,
     adapter_name: str = "alpaca",
     adapter_config: Optional[str | Path] = None,
     confirm_above_usd: Optional[float] = None,
@@ -3468,6 +3989,7 @@ def run_stdio_proxy(
     auto_hydrate: bool = True,
     allow_unhydrated: bool = False,
     allow_passthrough: bool = False,
+    pin_schema: bool = True,
     observe: bool = False,
     cloud: bool = False,
     cloud_url: str = DEFAULT_CLOUD_API_URL,
@@ -3528,7 +4050,7 @@ def run_stdio_proxy(
         adapter_name=adapter_name,
     )
     provider = PassivePortfolioProvider()
-    state_path = Path(state_dir)
+    state_path = Path(state_dir) if state_dir is not None else default_global_proxy_state_dir()
     service = FirewallService.from_data_dir(
         data_dir=state_path,
         policy=effective_policy,
@@ -3563,6 +4085,7 @@ def run_stdio_proxy(
         auto_hydrate=auto_hydrate,
         allow_unhydrated=allow_unhydrated,
         allow_passthrough=allow_passthrough,
+        pin_schema=pin_schema,
         observe=observe,
         cloud=cloud,
         cloud_url=cloud_url,

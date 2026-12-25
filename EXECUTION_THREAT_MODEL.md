@@ -1,6 +1,6 @@
 # ClearFills Execution Threat Model
 
-> **Audit Status:** `v0.9.11 Public Beta - Paper-First Recommended; no third-party security audit completed yet.`
+> **Audit Status:** `v0.9.14 Public Beta - Paper-First Recommended; no third-party security audit completed yet.`
 > Start with Interactive Brokers Paper Trading (`port 4002`, `DU*` account) and `--dry-run` before connecting live capital.
 
 This document describes the security boundaries, attacker models, and honest limitations of the ClearFills open-core execution firewall (`clearfills_firewall`, `clearfills_desk`, and the `clearfills` CLI). ClearFills is deterministic pre-trade risk software, not an OS sandbox or a hardware wallet.
@@ -45,6 +45,7 @@ A compromised or prompt-injected agent sharing your UID can:
 2. Delete or overwrite `killswitch.json` to re-enable trading after a halt.
 3. Modify `.clearfills.yaml` to raise notional caps or remove stop-loss rules.
 4. Connect directly to IB Gateway on `127.0.0.1:4001` without going through ClearFills at all.
+5. Invoke `clearfills proxy --confirm <hold_id> --allow-non-interactive` to approve its own held orders (interactive TTY checking blocks accidental non-interactive self-approval, but same-UID shell access requires passkey approval via `--cloud` or OS/Docker isolation for a real security boundary).
 
 **Required mitigations for live capital:**
 - **Docker isolation (recommended):** Run `clearfills watch` inside [`deploy/isolated-worker/`](deploy/isolated-worker/). The container runs as a dedicated non-root user (`clearfills:clearfills`, UID `10001`) with a root-owned Docker named volume (`clearfills_state`) and `0600` file permissions. Your host coding-agent user cannot read keys or tamper with `killswitch.json` inside that volume.
@@ -108,7 +109,7 @@ A local append-only file cannot prevent an attacker with filesystem write access
 
 ## 5. MCP Proxy & Local Key Isolation
 
-When you run `clearfills wrap` or `clearfills proxy --upstream "<broker-mcp>"`, ClearFills intercepts every JSON-RPC `tools/call` between the LLM client and the upstream broker MCP server, verifies live `tools/list` integrity against `upstream_schema_sha256` (when pinned), enforces your `RiskPolicy` and `clearfills.rule/v1` rules, and logs every allow/veto decision to the hash-chained `AuditLedger`.
+When you run `clearfills wrap` or `clearfills proxy --upstream "<broker-mcp>"` (or `--upstream-url "https://..."`), ClearFills intercepts every JSON-RPC `tools/call` between the LLM client and the upstream broker MCP server, pins the canonical RFC 8785 JCS SHA-256 digest over sorted `(name, description, inputSchema)` tool tuples on first use (or against explicit `upstream_schema_sha256` in your adapter YAML), enforces your `RiskPolicy` and `clearfills.rule/v1` rules, and logs every allow/veto decision to the hash-chained `AuditLedger`.
 
 **Critical boundary for local stdio proxies:**
 - **Same-UID shell bypass:** A coding agent with shell execution privileges on the **same OS UID** as the wrapped MCP process can read broker API keys (`APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`, `KALSHI_API_KEY`, etc.) directly from environment files, `~/.zshrc`, `~/.claude.json` `env` blocks, or disk, and call the brokerage REST/WebSocket API directly — bypassing `clearfills proxy` completely.

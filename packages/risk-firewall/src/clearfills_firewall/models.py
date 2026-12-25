@@ -300,6 +300,8 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
             "pending_buy_notional_usd",
             "pending_open_notional_by_symbol",
             "pending_gross_exposure_usd",
+            "pending_closing_sell_qty_by_symbol",
+            "pending_closing_buy_qty_by_symbol",
         }
     )
 
@@ -360,6 +362,14 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
         allow_inf_nan=False,
         description="Total working/reserved non-reducing gross exposure across open orders",
     )
+    pending_closing_sell_qty_by_symbol: Optional[dict[str, Annotated[float, Field(ge=0.0, allow_inf_nan=False)]]] = Field(
+        default=None,
+        description="Working/reserved SELL quantities already committed to closing long inventory, keyed by upper-case symbol",
+    )
+    pending_closing_buy_qty_by_symbol: Optional[dict[str, Annotated[float, Field(ge=0.0, allow_inf_nan=False)]]] = Field(
+        default=None,
+        description="Working/reserved BUY quantities already committed to covering short inventory, keyed by upper-case symbol",
+    )
 
     @field_validator(
         "nav_usd",
@@ -393,19 +403,24 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
                 out[sym] = val
         return out
 
-    @field_validator("pending_open_notional_by_symbol")
+    @field_validator(
+        "pending_open_notional_by_symbol",
+        "pending_closing_sell_qty_by_symbol",
+        "pending_closing_buy_qty_by_symbol",
+    )
     @classmethod
     def _normalize_pending_open_by_symbol(
-        cls, v: Optional[dict[str, float]]
+        cls, v: Optional[dict[str, float]], info: Any
     ) -> Optional[dict[str, float]]:
         if v is None:
             return None
+        field_name = str(info.field_name)
         out: dict[str, float] = {}
         for k, amt in v.items():
             sym = str(k).strip().upper()
-            val = _ensure_finite_optional(amt, f"pending_open_notional_by_symbol[{sym!r}]")
+            val = _ensure_finite_optional(amt, f"{field_name}[{sym!r}]")
             if val is None or val < 0.0:
-                raise ValueError(f"pending_open_notional_by_symbol[{sym!r}] must be >= 0 and finite")
+                raise ValueError(f"{field_name}[{sym!r}] must be >= 0 and finite")
             if sym:
                 out[sym] = val
         return out
@@ -434,6 +449,30 @@ class PortfolioSnapshot(_OmitUnsetOptionalFields):
         if self.pending_gross_exposure_usd is not None:
             return float(self.pending_gross_exposure_usd)
         return float(self.pending_buy_notional_usd or 0.0)
+
+    def pending_closing_sell_qty(self, symbol: str) -> float:
+        if not self.pending_closing_sell_qty_by_symbol:
+            return 0.0
+        return float(self.pending_closing_sell_qty_by_symbol.get(symbol.strip().upper(), 0.0))
+
+    def pending_closing_buy_qty(self, symbol: str) -> float:
+        if not self.pending_closing_buy_qty_by_symbol:
+            return 0.0
+        return float(self.pending_closing_buy_qty_by_symbol.get(symbol.strip().upper(), 0.0))
+
+    def available_to_close_long_qty(self, symbol: str) -> float:
+        """Remaining unreserved long quantity eligible for strictly reducing SELL exits."""
+        held = self.held_quantity(symbol)
+        if held <= 0.0:
+            return 0.0
+        return max(0.0, held - self.pending_closing_sell_qty(symbol))
+
+    def available_to_cover_short_qty(self, symbol: str) -> float:
+        """Remaining unreserved short quantity eligible for strictly reducing BUY covers."""
+        held = self.held_quantity(symbol)
+        if held >= 0.0:
+            return 0.0
+        return max(0.0, (-held) - self.pending_closing_buy_qty(symbol))
 
     def correlation(self, a: str, b: str) -> Optional[float]:
         """Correlation between two symbols from pair_correlations (either key order); None when unknown."""

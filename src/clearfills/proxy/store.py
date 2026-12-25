@@ -46,6 +46,8 @@ class PassivePortfolioProvider(PortfolioProvider):
         self._pending_buy_notional_usd: Optional[float] = None
         self._pending_open_notional_by_symbol: Optional[dict[str, float]] = None
         self._pending_gross_exposure_usd: Optional[float] = None
+        self._pending_closing_sell_qty_by_symbol: Optional[dict[str, float]] = None
+        self._pending_closing_buy_qty_by_symbol: Optional[dict[str, float]] = None
 
     def _with_overlay_locked(self, snap: PortfolioSnapshot) -> PortfolioSnapshot:
         updates: dict[str, Any] = {}
@@ -69,6 +71,18 @@ class PassivePortfolioProvider(PortfolioProvider):
             updates["pending_gross_exposure_usd"] = round(self._pending_gross_exposure_usd, 4)
         else:
             updates["pending_gross_exposure_usd"] = None
+        if self._pending_closing_sell_qty_by_symbol:
+            updates["pending_closing_sell_qty_by_symbol"] = {
+                k: round(v, 8) for k, v in self._pending_closing_sell_qty_by_symbol.items() if v > 0
+            }
+        else:
+            updates["pending_closing_sell_qty_by_symbol"] = None
+        if self._pending_closing_buy_qty_by_symbol:
+            updates["pending_closing_buy_qty_by_symbol"] = {
+                k: round(v, 8) for k, v in self._pending_closing_buy_qty_by_symbol.items() if v > 0
+            }
+        else:
+            updates["pending_closing_buy_qty_by_symbol"] = None
         return snap.model_copy(update=updates)
 
     def update_account(self, snapshot: PortfolioSnapshot) -> PortfolioSnapshot:
@@ -135,6 +149,8 @@ class PassivePortfolioProvider(PortfolioProvider):
             pending_buy = 0.0
             pending_gross = 0.0
             pending_by_sym: dict[str, float] = {}
+            closing_sell_by_sym: dict[str, float] = {}
+            closing_buy_by_sym: dict[str, float] = {}
             for ord_item in open_orders:
                 if not isinstance(ord_item, dict):
                     continue
@@ -146,16 +162,21 @@ class PassivePortfolioProvider(PortfolioProvider):
                 if not sym or rem_qty <= 0 or side not in {"BUY", "SELL"}:
                     continue
 
-                # Subtract any portion of the open order that strictly closes existing opposite inventory
+                # Subtract any portion of the open order that strictly closes existing opposite inventory,
+                # and record that committed closing quantity so subsequent close orders cannot reuse it.
                 exposure_qty = rem_qty
                 if side == "SELL":
                     held_l = remaining_long.get(sym, 0.0)
                     close_l = min(held_l, rem_qty)
+                    if close_l > 0:
+                        closing_sell_by_sym[sym] = closing_sell_by_sym.get(sym, 0.0) + close_l
                     remaining_long[sym] = max(0.0, held_l - close_l)
                     exposure_qty = max(0.0, rem_qty - close_l)
                 elif side == "BUY":
                     held_s = remaining_short.get(sym, 0.0)
                     close_s = min(held_s, rem_qty)
+                    if close_s > 0:
+                        closing_buy_by_sym[sym] = closing_buy_by_sym.get(sym, 0.0) + close_s
                     remaining_short[sym] = max(0.0, held_s - close_s)
                     # Note: a resting BUY cover still reserves BUY cash if not short-exempt,
                     # while we only add net non-reducing exposure to gross/concentration.
@@ -186,6 +207,8 @@ class PassivePortfolioProvider(PortfolioProvider):
             self._pending_buy_notional_usd = pending_buy if pending_buy > 0 else None
             self._pending_open_notional_by_symbol = pending_by_sym or None
             self._pending_gross_exposure_usd = pending_gross if pending_gross > 0 else None
+            self._pending_closing_sell_qty_by_symbol = closing_sell_by_sym or None
+            self._pending_closing_buy_qty_by_symbol = closing_buy_by_sym or None
             if self._snapshot is not None:
                 self._snapshot = self._with_overlay_locked(self._snapshot)
 
@@ -199,6 +222,8 @@ class PassivePortfolioProvider(PortfolioProvider):
             self._pending_buy_notional_usd = None
             self._pending_open_notional_by_symbol = None
             self._pending_gross_exposure_usd = None
+            self._pending_closing_sell_qty_by_symbol = None
+            self._pending_closing_buy_qty_by_symbol = None
 
     def current_snapshot(self) -> Optional[PortfolioSnapshot]:
         with self._lock:
@@ -236,7 +261,15 @@ class HeldOrder(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     hold_id: str = Field(default_factory=lambda: f"hold_{uuid4().hex[:16]}")
-    status: Literal["pending", "confirming", "confirmed", "rejected"] = "pending"
+    status: Literal[
+        "pending",
+        "confirming",
+        "confirmed",
+        "rejected",
+        "dispatch_unknown",
+        "broker_rejected",
+        "failed",
+    ] = "pending"
     created_at: datetime
     decided_at: Optional[datetime] = None
     decided_by: Optional[str] = None
@@ -246,6 +279,7 @@ class HeldOrder(BaseModel):
     arguments_hash: Optional[str] = None
     proposal: dict[str, Any]
     order_hash: str
+    idempotency_key: Optional[str] = None
     attestation_id: Optional[str] = None
     order_notional_usd: float
     confirm_above_usd: Optional[float] = None
@@ -372,7 +406,14 @@ class HeldOrderStore:
             verify_held_order_integrity(held)
             if held.status != "pending":
                 raise ValueError(f"Held order {hold_id} is already {held.status}")
-            claimed = held.model_copy(update={"status": "confirming", "decided_by": actor})
+            idem_key = held.idempotency_key or f"cf_{held.hold_id}_{held.order_hash[:16]}"
+            claimed = held.model_copy(
+                update={
+                    "status": "confirming",
+                    "decided_by": actor,
+                    "idempotency_key": idem_key,
+                }
+            )
             items[hold_id] = claimed
             self._save_all_locked(items)
             return claimed
@@ -388,6 +429,100 @@ class HeldOrderStore:
                 self._save_all_locked(items)
                 return reverted
             return held
+
+    def mark_dispatch_unknown(
+        self,
+        hold_id: str,
+        *,
+        actor: str = "operator",
+        decided_at: datetime,
+        reason: str,
+        idempotency_key: Optional[str] = None,
+    ) -> HeldOrder:
+        """Persistently mark an order as `dispatch_unknown` after an ambiguous upstream transport failure."""
+        with self._lock, self._file_lock():
+            items = self._load_all_locked()
+            held = items.get(hold_id)
+            if held is None:
+                raise KeyError(f"Held order not found: {hold_id}")
+            verify_held_order_integrity(held)
+            idem = idempotency_key or held.idempotency_key or f"cf_{held.hold_id}_{held.order_hash[:16]}"
+            updated = held.model_copy(
+                update={
+                    "status": "dispatch_unknown",
+                    "decided_at": decided_at,
+                    "decided_by": actor,
+                    "decision_reason": reason,
+                    "idempotency_key": idem,
+                }
+            )
+            items[hold_id] = updated
+            self._save_all_locked(items)
+            return updated
+
+    def mark_broker_rejected(
+        self,
+        hold_id: str,
+        *,
+        actor: str = "operator",
+        decided_at: datetime,
+        reason: str,
+        upstream_result: Optional[dict[str, Any]] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> HeldOrder:
+        """Persistently mark a dispatched held order as `broker_rejected` when upstream returned an error."""
+        with self._lock, self._file_lock():
+            items = self._load_all_locked()
+            held = items.get(hold_id)
+            if held is None:
+                raise KeyError(f"Held order not found: {hold_id}")
+            verify_held_order_integrity(held)
+            idem = idempotency_key or held.idempotency_key or f"cf_{held.hold_id}_{held.order_hash[:16]}"
+            updated = held.model_copy(
+                update={
+                    "status": "broker_rejected",
+                    "decided_at": decided_at,
+                    "decided_by": actor,
+                    "decision_reason": reason,
+                    "idempotency_key": idem,
+                    "upstream_result": upstream_result,
+                }
+            )
+            items[hold_id] = updated
+            self._save_all_locked(items)
+            return updated
+
+    def reconcile_dispatch_unknown(
+        self,
+        hold_id: str,
+        *,
+        outcome: Literal["confirmed", "rejected", "broker_rejected"],
+        actor: str = "operator",
+        decided_at: datetime,
+        reason: str = "Reconciled with broker state",
+        upstream_result: Optional[dict[str, Any]] = None,
+    ) -> HeldOrder:
+        """Explicitly transition a `dispatch_unknown` order once broker state is verified."""
+        with self._lock, self._file_lock():
+            items = self._load_all_locked()
+            held = items.get(hold_id)
+            if held is None:
+                raise KeyError(f"Held order not found: {hold_id}")
+            verify_held_order_integrity(held)
+            if held.status != "dispatch_unknown":
+                raise ValueError(f"Held order {hold_id} is {held.status}, not dispatch_unknown")
+            updated = held.model_copy(
+                update={
+                    "status": outcome,
+                    "decided_at": decided_at,
+                    "decided_by": actor,
+                    "decision_reason": reason,
+                    "upstream_result": upstream_result if upstream_result is not None else held.upstream_result,
+                }
+            )
+            items[hold_id] = updated
+            self._save_all_locked(items)
+            return updated
 
     def reject(
         self,

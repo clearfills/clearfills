@@ -155,10 +155,101 @@ def _parse_order_lookup_spec(raw: Any) -> tuple[list[str], dict[str, str]]:
 
 _SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
+_ALLOWED_TOP_LEVEL_KEYS: frozenset[str] = frozenset(
+    {
+        "schema",
+        "schema_id",
+        "venue",
+        "venue_type",
+        "account_scale",
+        "position_scale",
+        "upstream_schema_sha256",
+        "tools",
+        "read_tools",
+        "account_tool",
+        "positions_tool",
+        "order_lookup_tool",
+        "order_lookup_id_arg",
+        "order_id_arg",
+        "orders_list_tool",
+        "quote_tool",
+        "quote_symbol_arg",
+        "env_allowlist",
+        "upstream_env_allowlist",
+        "cancel_tools",
+        "blocked_tools",
+        "account_fields",
+        "positions_fields",
+    }
+)
+_ALLOWED_READ_TOOLS_KEYS: frozenset[str] = frozenset(
+    {
+        "account",
+        "account_read",
+        "positions",
+        "positions_read",
+        "orders",
+        "order_lookup",
+        "order_lookup_id_arg",
+        "order_id_arg",
+        "quote",
+        "quote_read",
+        "quote_symbol_arg",
+        "passthrough",
+    }
+)
+_ALLOWED_ORDER_TOOL_KEYS: frozenset[str] = frozenset(
+    {
+        "symbol",
+        "side",
+        "side_field",
+        "qty",
+        "quantity",
+        "notional",
+        "limit_price",
+        "conditional_limit_price",
+        "price",
+        "stop_price",
+        "stop",
+        "target_price",
+        "target",
+        "order_type",
+        "type",
+        "time_in_force",
+        "tif",
+        "outside_rth",
+        "extended_hours",
+        "confidence",
+        "strategy_id",
+        "reasoning_trace",
+        "venue",
+        "venue_type",
+        "price_scale",
+        "require_order_class_for_stop",
+        "side_map",
+        "order_type_map",
+        "defaults",
+    }
+)
+_ALLOWED_CANCEL_TOOL_KEYS: frozenset[str] = frozenset({"order_id", "lookup_order_id_arg"})
+
+
+def _reject_unknown_keys(mapping: dict[str, Any], allowed: frozenset[str], *, section: str) -> None:
+    unknown = sorted(str(k) for k in mapping.keys() if k not in allowed)
+    if not unknown:
+        return
+    hint = ""
+    if "expected_schema_sha256" in unknown and "upstream_schema_sha256" in allowed:
+        hint = " (did you mean 'upstream_schema_sha256'?)"
+    raise ValueError(
+        f"Unknown key(s) in adapter config {section}: {', '.join(unknown)}{hint}. "
+        f"Allowed keys: {', '.join(sorted(allowed))}."
+    )
+
 
 def compute_upstream_schema_sha256(tools: list[dict[str, Any]]) -> str:
-    """Compute canonical RFC 8785 JCS SHA-256 over sorted `(name, inputSchema)` tool tuples."""
-    entries: list[tuple[str, str, list[Any]]] = []
+    """Compute canonical RFC 8785 JCS SHA-256 over sorted `(name, description, inputSchema)` tool tuples."""
+    entries: list[tuple[str, str, str, list[Any]]] = []
     for tool in tools:
         if not isinstance(tool, dict):
             continue
@@ -166,11 +257,13 @@ def compute_upstream_schema_sha256(tools: list[dict[str, Any]]) -> str:
         if not isinstance(raw_name, str) or not raw_name.strip():
             continue
         name = raw_name.strip()
+        raw_desc = tool.get("description")
+        description = raw_desc.strip() if isinstance(raw_desc, str) else ""
         raw_schema = tool.get("inputSchema")
         input_schema: dict[str, Any] = dict(raw_schema) if isinstance(raw_schema, dict) else {}
-        entries.append((name, canonical_json(input_schema), [name, input_schema]))
-    entries.sort(key=lambda item: (item[0], item[1]))
-    canonical_tuples = [item[2] for item in entries]
+        entries.append((name, description, canonical_json(input_schema), [name, description, input_schema]))
+    entries.sort(key=lambda item: (item[0], item[1], item[2]))
+    canonical_tuples = [item[3] for item in entries]
     return canonical_sha256(canonical_tuples)
 
 
@@ -190,6 +283,7 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
     def __init__(self, config: dict[str, Any]) -> None:
         if not isinstance(config, dict):
             raise ValueError("Adapter config must be a YAML mapping at top level.")
+        _reject_unknown_keys(config, _ALLOWED_TOP_LEVEL_KEYS, section="top-level")
 
         self.config = dict(config)
         self.venue = str(config.get("venue") or "custom").strip().lower() or "custom"
@@ -221,6 +315,7 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 raise ValueError("Adapter config 'tools' keys must be non-empty tool names.")
             if not isinstance(mapping, dict):
                 raise ValueError(f"Adapter config tools.{tool_name} must be a mapping.")
+            _reject_unknown_keys(mapping, _ALLOWED_ORDER_TOOL_KEYS, section=f"tools.{tool_name}")
             self._order_tools[tool_name.strip().lower()] = dict(mapping)
 
         self._account_tools: list[str] = []
@@ -235,6 +330,7 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
                 if isinstance(item, str) and item.strip():
                     self._passthrough_tools.add(item.strip().lower())
         elif isinstance(raw_reads, dict):
+            _reject_unknown_keys(raw_reads, _ALLOWED_READ_TOOLS_KEYS, section="read_tools")
             self._account_tools.extend(
                 [t.lower() for t in _as_tool_list(raw_reads.get("account") or raw_reads.get("account_read"))]
             )
@@ -271,6 +367,10 @@ class ConfigMCPAdapter(UpstreamMCPAdapter):
         elif isinstance(raw_cancels, dict):
             for t, cfg in raw_cancels.items():
                 if isinstance(t, str) and t.strip():
+                    if cfg is not None and not isinstance(cfg, dict):
+                        raise ValueError(f"Adapter config cancel_tools.{t} must be a mapping or null.")
+                    if isinstance(cfg, dict):
+                        _reject_unknown_keys(cfg, _ALLOWED_CANCEL_TOOL_KEYS, section=f"cancel_tools.{t}")
                     self._cancel_tools[t.strip().lower()] = dict(cfg) if isinstance(cfg, dict) else {}
         elif raw_cancels is not None:
             raise ValueError("Adapter config 'cancel_tools' must be a list or mapping.")
@@ -1266,16 +1366,14 @@ def generate_starter_adapter_yaml(
 
         unmapped_tools.append(name)
 
+    if not tools or not any(isinstance(t, dict) and isinstance(t.get("name"), str) and t["name"].strip() for t in tools):
+        raise ValueError(
+            "Cannot generate starter adapter YAML: upstream MCP server reported no tools."
+        )
     if not order_mappings:
-        missing_price_or_stop_tools.append("place_order (missing: limit_price, stop_price)")
-        order_mappings["place_order"] = {
-            "symbol": "ticker",
-            "side": "action",
-            "qty": "count",
-            "limit_price": "price",
-            "stop_price": "stop",
-            "order_type": "type",
-        }
+        raise ValueError(
+            "Cannot generate starter adapter YAML: no order-submission tools were discovered in upstream tools/list."
+        )
 
     venue_guess = "custom"
     if isinstance(server_info, dict):
@@ -1355,7 +1453,7 @@ def inspect_upstream_mcp(
     headers: Optional[dict[str, str] | list[str] | tuple[str, ...]] = None,
     timeout_seconds: float = 30.0,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], str]:
-    """Connect to an upstream MCP server (stdio command or Streamable HTTP URL), call `tools/list`, and generate starter YAML."""
+    """Connect to an upstream MCP server (stdio command or Streamable HTTP URL), call `tools/list` (following pagination), and generate starter YAML."""
     from .engine import create_upstream_transport
 
     client = create_upstream_transport(
@@ -1376,19 +1474,53 @@ def inspect_upstream_mcp(
                 },
             }
         )
+        if not isinstance(init_resp, dict):
+            raise RuntimeError("Upstream MCP initialize returned a non-object JSON-RPC response.")
+        if "error" in init_resp and init_resp["error"] is not None:
+            err = init_resp["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(f"Upstream MCP initialize failed: {msg}")
         client.send_notification({"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}})
-        tools_resp = client.send_request(
-            {
-                "jsonrpc": "2.0",
-                "id": 2,
-                "method": "tools/list",
-                "params": {},
-            }
-        )
+
+        tools: list[dict[str, Any]] = []
+        cursor: Optional[str] = None
+        seen_cursors: set[str] = set()
+        req_id = 2
+        for _ in range(100):
+            params: dict[str, Any] = {"cursor": cursor} if cursor is not None else {}
+            tools_resp = client.send_request(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/list",
+                    "params": params,
+                }
+            )
+            req_id += 1
+            if not isinstance(tools_resp, dict):
+                raise RuntimeError("Upstream MCP tools/list returned a non-object JSON-RPC response.")
+            if "error" in tools_resp and tools_resp["error"] is not None:
+                err = tools_resp["error"]
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                raise RuntimeError(f"Upstream MCP tools/list returned JSON-RPC error: {msg}")
+            result = tools_resp.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("tools"), list):
+                raise RuntimeError("Upstream MCP tools/list response missing 'result.tools' list.")
+            tools.extend(t for t in result["tools"] if isinstance(t, dict))
+            next_cursor = result.get("nextCursor")
+            if not isinstance(next_cursor, str) or not next_cursor.strip():
+                break
+            if next_cursor in seen_cursors:
+                raise RuntimeError(f"Upstream MCP tools/list pagination loop detected on cursor {next_cursor!r}.")
+            seen_cursors.add(next_cursor)
+            cursor = next_cursor
+        else:
+            raise RuntimeError("Upstream MCP tools/list exceeded 100 pagination pages.")
     finally:
         client.close()
 
     server_info = (init_resp.get("result") or {}).get("serverInfo") or {}
-    tools = ((tools_resp.get("result") or {}).get("tools")) or []
+    if not tools:
+        raise RuntimeError("Upstream MCP tools/list returned 0 tools; cannot generate a broker adapter config.")
     starter_yaml = generate_starter_adapter_yaml(tools, server_info=server_info)
     return tools, server_info, starter_yaml

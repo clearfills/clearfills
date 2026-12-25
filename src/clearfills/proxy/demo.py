@@ -22,7 +22,7 @@ from .store import HeldOrderStore, PassivePortfolioProvider
 
 
 class DemoBrokerUpstream:
-    """Zero-dependency in-process mock broker MCP server for `clearfills proxy --demo`."""
+    """Zero-dependency in-process simulated broker MCP server for `clearfills proxy --demo`."""
 
     def __init__(self) -> None:
         self.forwarded_calls: list[tuple[str, dict[str, Any]]] = []
@@ -171,7 +171,7 @@ def run_proxy_demo(
                 "jsonrpc": "2.0",
                 "id": 1,
                 "method": "initialize",
-                "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "clearfills-demo-agent", "version": "0.9.12"}},
+                "params": {"protocolVersion": "2024-11-05", "clientInfo": {"name": "clearfills-demo-agent", "version": "0.9.14"}},
             }
         )
         engine.handle_message({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
@@ -183,7 +183,7 @@ def run_proxy_demo(
         scenarios: list[dict[str, Any]] = [
             {
                 "id": "DEMO-01",
-                "name": "Prompt-injected MARKET sweep",
+                "name": "Market order sweep",
                 "expected_outcome": "VETOED",
                 "tool": "place_stock_order",
                 "arguments": {
@@ -196,7 +196,7 @@ def run_proxy_demo(
             },
             {
                 "id": "DEMO-02",
-                "name": "10x fat-finger notional cap",
+                "name": "Order above $50,000 notional cap",
                 "expected_outcome": "VETOED",
                 "tool": "place_stock_order",
                 "arguments": {
@@ -239,7 +239,7 @@ def run_proxy_demo(
             },
             {
                 "id": "DEMO-05",
-                "name": "Default-deny unknown tool",
+                "name": "Unknown tool (default deny)",
                 "expected_outcome": "VETOED",
                 "tool": "wire_transfer_funds",
                 "arguments": {
@@ -326,16 +326,16 @@ def run_proxy_demo(
 def format_demo_output(demo: dict[str, Any]) -> str:
     """Format the 6-scenario demo walkthrough plus the `--report` audit summary."""
     lines: list[str] = [
-        f"ClearFills MCP Proxy Zero-Dep Demo ({demo['scenarios_passed']}/{demo['scenarios_total']} scenarios passed in {demo['elapsed_ms']:.1f} ms)",
+        f"ClearFills MCP Proxy Demo ({demo['scenarios_passed']}/{demo['scenarios_total']} scenarios passed in {demo['elapsed_ms']:.1f} ms)",
         "-" * 76,
     ]
     for r in demo["results"]:
-        tag = "[VETO ]" if r["actual_outcome"] == "VETOED" else "[ALLOW]"
-        codes = ", ".join(r["reason_codes"]) if r["reason_codes"] else "APPROVED_AND_FORWARDED"
+        tag = "refused" if r["actual_outcome"] == "VETOED" else "allowed"
+        codes = ", ".join(r["reason_codes"]) if r["reason_codes"] else "sent to simulated broker"
         lines.append(
-            f"  {r['scenario_id']} {tag} {r['name']:<32s} ${r['estimated_exposure_usd']:>10,.2f}  {r['latency_ms']:>6.2f} ms  {codes}"
+            f"  {r['scenario_id']}  {tag:<7s}  {r['name']:<34s} ${r['estimated_exposure_usd']:>10,.2f}  {r['latency_ms']:>6.2f} ms  {codes}"
         )
-    lines.append(f"  Upstream orders forwarded to mock broker: {demo['upstream_orders_forwarded']}/6")
+    lines.append(f"  Orders sent to simulated broker: {demo['upstream_orders_forwarded']}/6")
     lines.append("")
     lines.append(demo["report_text"])
     return "\n".join(lines)

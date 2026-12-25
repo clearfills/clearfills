@@ -1699,6 +1699,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         apply_adapter_default_venues,
         build_proxy_report,
         create_upstream_transport,
+        default_global_proxy_state_dir,
         format_demo_output,
         format_proxy_report,
         get_adapter,
@@ -1723,7 +1724,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
     state_dir: Path = (
         args.state_dir
         if args.state_dir is not None
-        else Path(os.environ.get("CLEARFILLS_DATA_DIR") or ".clearfills_proxy_state")
+        else Path(os.environ.get("CLEARFILLS_DATA_DIR") or default_global_proxy_state_dir())
     )
 
     if args.inspect:
@@ -1805,6 +1806,15 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
         return 2
 
     if args.confirm:
+        if not getattr(args, "allow_non_interactive", False) and not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print(
+                "Error: `clearfills proxy --confirm` requires an interactive terminal (TTY) so shell-equipped "
+                "AI agents cannot approve their own held orders. Run from an interactive terminal with matching "
+                "`--upstream` (or `--upstream-url`) and `--state-dir`, use passkey approval (`--cloud`), or pass "
+                "`--allow-non-interactive` to explicitly override.",
+                file=sys.stderr,
+            )
+            return 2
         try:
             policy_cfg = load_proxy_policy(
                 args.policy,
@@ -1844,6 +1854,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
                 auto_hydrate=not args.no_auto_hydrate,
                 allow_unhydrated=args.allow_unhydrated,
                 allow_passthrough=args.allow_passthrough,
+                pin_schema=not args.no_pin_schema,
             )
             try:
                 res = engine.confirm_held_order(args.confirm)
@@ -1874,6 +1885,7 @@ def _cmd_proxy(args: argparse.Namespace) -> int:
             auto_hydrate=not args.no_auto_hydrate,
             allow_unhydrated=args.allow_unhydrated,
             allow_passthrough=args.allow_passthrough,
+            pin_schema=not args.no_pin_schema,
             observe=args.observe,
             cloud=args.cloud,
             cloud_url=resolved_cloud_url,
@@ -2035,6 +2047,14 @@ def _cmd_watchdog(args: argparse.Namespace) -> int:
 
     if not (args.check or args.positions_json or args.orders_json):
         print("Error: Pass --demo or --check --positions-json <file> [--orders-json <file>].", file=sys.stderr)
+        return 2
+
+    if args.halt_on_orphan and args.state_dir is None:
+        print(
+            "Error: --halt-on-orphan requires --state-dir <path> pointing to the same state directory "
+            "enforced by your proxy or worker so the kill switch actually halts subsequent orders.",
+            file=sys.stderr,
+        )
         return 2
 
     positions: list[Any] = []
@@ -2325,7 +2345,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--state-dir",
         type=Path,
         default=None,
-        help="State directory for authority keys, kill-switch, held orders, and SHA-256 ledger (ephemeral temp dir for --demo if omitted).",
+        help="State directory for authority keys, kill-switch, held orders, and SHA-256 ledger (default: ~/.clearfills/proxy-state or CLEARFILLS_DATA_DIR; ephemeral temp dir for --demo).",
     )
     p_proxy.add_argument(
         "--confirm-above-usd",
@@ -2352,6 +2372,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--allow-passthrough",
         action="store_true",
         help="Permit unrecognized non-order upstream tools (explicit risk-altering tools remain blocked).",
+    )
+    p_proxy.add_argument(
+        "--no-pin-schema",
+        action="store_true",
+        help="Disable default Trust-On-First-Use (TOFU) tools/list schema & description pinning.",
     )
     p_proxy.add_argument(
         "--observe",
@@ -2412,7 +2437,17 @@ def build_parser() -> argparse.ArgumentParser:
         help="Allow --cloud without pinned passkey SPKIs (paper/dev only; unsafe for live funds).",
     )
     p_proxy.add_argument("--list-held", action="store_true", help="List held orders in --state-dir and exit.")
-    p_proxy.add_argument("--confirm", default=None, metavar="HOLD_ID", help="Confirm a held order ID and forward to --upstream.")
+    p_proxy.add_argument(
+        "--confirm",
+        default=None,
+        metavar="HOLD_ID",
+        help="Confirm a held order ID interactively and forward it (requires --upstream/--upstream-url and matching --state-dir).",
+    )
+    p_proxy.add_argument(
+        "--allow-non-interactive",
+        action="store_true",
+        help="Allow --confirm without an interactive TTY (unsafe when shell-equipped agents share this login).",
+    )
     p_proxy.add_argument("--reject", default=None, metavar="HOLD_ID", help="Reject a held order ID.")
     p_proxy.add_argument("--reason", default="Rejected by operator", help="Reason when rejecting a held order.")
     p_proxy.add_argument("--json", action="store_true", help="Output --report as JSON.")
@@ -2565,7 +2600,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_wd.add_argument("--config", type=Path, default=None, help="Optional .clearfills.yaml for IBKR portfolio check.")
     p_wd.add_argument("--policy", type=Path, default=None, help="Optional RiskPolicy YAML to read stop-exempt sleeves.")
     p_wd.add_argument("--exempt-symbol", action="append", default=[], help="Stop-exempt symbol (repeatable).")
-    p_wd.add_argument("--halt-on-orphan", action="store_true", help="Trip KillSwitch if uncovered positions are detected.")
+    p_wd.add_argument(
+        "--halt-on-orphan",
+        action="store_true",
+        help="Trip KillSwitch if uncovered positions are detected (requires --state-dir).",
+    )
     p_wd.add_argument("--stop-pct", type=float, default=0.05, help="Fallback stop distance pct (default: 0.05).")
     p_wd.add_argument("--state-dir", type=Path, default=None, help="State directory for AuditLedger and KillSwitch.")
     p_wd.add_argument("--json", action="store_true", help="Output structured JSON report.")

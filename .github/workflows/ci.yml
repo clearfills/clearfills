@@ -18,19 +18,19 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - name: Run unified clearfills tests
         run: |
-          uv sync --extra dev --extra radar
-          uv run pytest -v
+          uv sync --extra dev --extra radar --extra smt
+          uv run --no-sync python -m pytest -v
       - name: Run clearfills-firewall tests
         working-directory: packages/risk-firewall
         run: |
-          uv sync --extra dev
-          uv run pytest -v
+          uv sync --extra dev --extra smt
+          uv run --no-sync python -m pytest -v
       - name: Run clearfills-desk tests
         working-directory: packages/clearfills-desk
         run: |
           uv sync --extra dev
           uv pip install -e ../risk-firewall
-          uv run --no-sync pytest -v
+          uv run --no-sync python -m pytest -v
       - name: Build & verify unified clearfills wheel
         run: |
           uv build

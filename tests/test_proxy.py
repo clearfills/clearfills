@@ -114,7 +114,10 @@ for raw in sys.stdin:
             }
             resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps(order)}]}}
         elif name == "get_stock_quote":
-            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"symbol": args.get("symbol", "AAPL"), "bid": 224.9, "ask": 225.1})}]}}
+            sym = str(args.get("symbol") or "AAPL").upper()
+            qmap = {"NVDA": (134.9, 135.0), "AAPL": (224.9, 225.0), "MSFT": (399.9, 400.0)}
+            bid, ask = qmap.get(sym, (134.9, 135.0))
+            resp = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": json.dumps({"symbol": sym, "bid": bid, "ask": ask})}]}}
         else:
             resp = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown tool: {name}"}}
     else:
@@ -227,10 +230,13 @@ class InMemoryUpstreamMock:
                     },
                 }
             if name == "get_stock_quote":
+                sym = str(args.get("symbol") or "NVDA").strip().upper()
+                default_quotes = {"NVDA": 135.0, "AAPL": 200.0, "MSFT": 400.0, "SGOV": 100.0, "SPY": 500.0, "TSLA": 250.0}
+                px = default_quotes.get(sym, 135.0)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "result": {"content": [{"type": "text", "text": json.dumps({"symbol": args.get("symbol"), "price": 135.0})}]},
+                    "result": {"content": [{"type": "text", "text": json.dumps({"symbol": sym, "price": px})}]},
                 }
         return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"Unknown method/tool: {method}"}}
 
@@ -976,6 +982,7 @@ def test_cli_proxy_stdio_integration_with_mock_alpaca_subprocess(tmp_path: Path)
                 str(state_dir),
                 "--confirm",
                 hold_id,
+                "--allow-non-interactive",
             ]
         )
         assert rc_confirm == 0
@@ -2137,8 +2144,8 @@ def test_proxy_demo_6_scenarios_and_report_exposure(tmp_path: Path, capsys: pyte
     assert "MISSING_STOP_LOSS" in out
     assert "SYMBOL_BLOCKED" in out
     assert "BLOCKED_UNKNOWN_TOOL" in out
-    assert "APPROVED_AND_FORWARDED" in out
-    assert "Upstream orders forwarded to mock broker: 1/6" in out
+    assert "sent to simulated broker" in out
+    assert "Orders sent to simulated broker: 1/6" in out
     assert "$315,270.00 blocked" in out
     assert "$6,750.00 allowed" in out
     assert (state_dir / "audit_ledger.jsonl").exists()

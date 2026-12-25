@@ -79,7 +79,9 @@ _POSITIONS_TOOL_PRIORITY: tuple[str, ...] = (
 _QUOTE_TOOL_PRIORITY: tuple[str, ...] = (
     "get_stock_quote",
     "get_latest_quote",
+    "get_stock_latest_quote",
     "get_latest_trade",
+    "get_stock_latest_trade",
 )
 _READ_ONLY_EXACT_TOOLS: frozenset[str] = frozenset(
     {
@@ -427,6 +429,7 @@ class AlpacaMCPAdapter(UpstreamMCPAdapter):
 
     name = "alpaca"
     venue = "alpaca"
+    auto_quote_lookup: bool = True
     upstream_env_allowlist: tuple[str, ...] = (
         "APCA_API_KEY_ID",
         "APCA_API_SECRET_KEY",
