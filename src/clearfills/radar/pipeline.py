@@ -25,6 +25,7 @@ import pandas as pd
 from clearfills.radar.config import RadarConfig, load_radar_config
 from clearfills.radar.output import write_radar_outputs
 from clearfills.radar.ranker import rank_candidates
+from clearfills.radar.sessions import resolve_radar_session, validate_radar_prices
 from clearfills.radar.sec_bulk import (
     fetch_8k_202_ciks,
     fetch_efts_form4_open_market,
@@ -83,6 +84,8 @@ def run_daily_radar(
     preloaded_prices: dict[str, pd.DataFrame] | None = None,
 ) -> RadarReport:
     """Run the full v2 Opportunity Radar strictly point-in-time as of as_of."""
+    requested_date = as_of
+    as_of = resolve_radar_session(as_of)
     cfg: RadarConfig = load_radar_config(weights_path, workspace=workspace)
     min_price = float(cfg.thresholds.get("min_price_usd", 3.0))
     min_adv = float(cfg.thresholds.get("min_adv20_usd", 5_000_000.0))
@@ -102,7 +105,12 @@ def run_daily_radar(
 
     start_dt = as_of - timedelta(days=400)
     all_syms = sorted(set(member_map.keys()) | set(BENCHMARK_ETFS))
-    prices = preloaded_prices if preloaded_prices is not None else fetch_prices_bulk(all_syms, start=start_dt, end=as_of)
+    prices = (
+        preloaded_prices
+        if preloaded_prices is not None
+        else fetch_prices_bulk(all_syms, start=start_dt, end=as_of, completed_session=True)
+    )
+    prices, missing_price_symbols = validate_radar_prices(prices, member_map.keys(), BENCHMARK_ETFS, as_of)
 
     liquid = filter_liquid_universe(
         members,
@@ -322,6 +330,10 @@ def run_daily_radar(
         require_multi_signal=require_multi_signal,
         metadata={
             "radar_version": "v2",
+            "price_session": as_of.isoformat(),
+            "requested_date": requested_date.isoformat(),
+            "missing_price_count": len(missing_price_symbols),
+            "missing_price_symbols": missing_price_symbols,
             "enriched_count": len(enrich_pool),
             "stage1_triggers": triggered_counts,
             "social_enabled": bool(social_syms),
