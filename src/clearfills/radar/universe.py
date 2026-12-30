@@ -12,7 +12,7 @@ import logging
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Iterable
 
@@ -21,6 +21,7 @@ import pandas as pd
 import yfinance as yf
 
 from clearfills.radar.cache import cache_root, fetch_json, fetch_text
+from clearfills.radar.sessions import has_session_bar, radar_now, resolve_radar_session, session_close
 from clearfills.radar.types import UniverseMember
 
 log = logging.getLogger(__name__)
@@ -224,13 +225,44 @@ def _read_cached_price(symbol: str, end_date: date) -> pd.DataFrame | None:
     return None
 
 
-def _write_cached_price(symbol: str, df: pd.DataFrame) -> None:
+def _cache_written_after_close(p: Path, session: date) -> bool:
+    written = datetime.fromtimestamp(p.stat().st_mtime, tz=timezone.utc)
+    return written >= session_close(session)
+
+
+def _read_completed_cached_price(symbol: str, session: date, start: date) -> pd.DataFrame | None:
+    # Read only a cache containing the exact session, written after that session closed.
+    safe = symbol.replace("/", "_").upper()
+    candidates = [_price_cache_dir() / f"{safe}.parquet"]
+    if os.environ.get("CLEARFILLS_DATA_DIR"):
+        data_root = Path(os.environ["CLEARFILLS_DATA_DIR"])
+        candidates.extend([data_root / "1d" / f"{safe}.parquet", data_root / "1d_sp500" / f"{safe}.parquet"])
+    for p in candidates:
+        if p.exists():
+            try:
+                if not _cache_written_after_close(p, session):
+                    continue
+                df = _normalize_ohlcv(pd.read_parquet(p))
+                if df.empty or df.index.min().date() > start + timedelta(days=30):
+                    continue
+                df = df.loc[: pd.Timestamp(session)]
+                if has_session_bar(df, session):
+                    return df
+            except Exception:
+                continue
+    return None
+
+
+def _write_cached_price(symbol: str, df: pd.DataFrame, *, fetched_at: datetime | None = None) -> None:
     if df.empty:
         return
     safe = symbol.replace("/", "_").upper()
     p = _price_cache_dir() / f"{safe}.parquet"
     tmp = p.with_suffix(".tmp.parquet")
     df.to_parquet(tmp)
+    if fetched_at is not None:
+        ts = fetched_at.timestamp()
+        os.utime(tmp, (ts, ts))
     tmp.replace(p)
 
 
@@ -280,11 +312,17 @@ def fetch_prices_bulk(
     chunk_size: int = 120,
     max_workers: int = 4,
     use_cache: bool = True,
+    completed_session: bool = False,
 ) -> dict[str, pd.DataFrame]:
     """Fetch daily OHLCV for many symbols using cache + chunked yfinance download.
 
     Strictly returns frames truncated to <= end for point-in-time safety.
     """
+    if completed_session:
+        return _fetch_completed_prices(
+            symbols, start=start, end=end, chunk_size=chunk_size,
+            max_workers=max_workers, use_cache=use_cache,
+        )
     unique = sorted({s.upper().strip() for s in symbols if s and s.strip()})
     prices: dict[str, pd.DataFrame] = {}
     missing: list[str] = []
@@ -315,6 +353,65 @@ def fetch_prices_bulk(
                     if not sliced.empty:
                         prices[sym] = sliced
 
+    return prices
+
+
+def _fetch_completed_prices(
+    symbols: Iterable[str],
+    *,
+    start: date,
+    end: date,
+    chunk_size: int,
+    max_workers: int,
+    use_cache: bool,
+) -> dict[str, pd.DataFrame]:
+    session = resolve_radar_session(end)
+    unique = sorted({s.upper().strip() for s in symbols if s and s.strip()})
+    prices: dict[str, pd.DataFrame] = {}
+    missing: list[str] = []
+
+    for sym in unique:
+        if use_cache:
+            cached = _read_completed_cached_price(sym, session, start)
+            if cached is not None:
+                prices[sym] = cached
+                continue
+        missing.append(sym)
+
+    def download(chunk: list[str]) -> tuple[datetime, dict[str, pd.DataFrame]]:
+        started = radar_now()
+        return started, _download_chunk(chunk, start.isoformat(), (session + timedelta(days=1)).isoformat())
+
+    if missing:
+        chunks = [missing[i : i + chunk_size] for i in range(0, len(missing), chunk_size)]
+        with ThreadPoolExecutor(max_workers=max_workers) as ex:
+            futs = [ex.submit(download, ch) for ch in chunks]
+            for fut in as_completed(futs):
+                started, got = fut.result()
+                if started < session_close(session):
+                    continue
+                for sym, raw in got.items():
+                    df = _normalize_ohlcv(raw)
+                    if df.empty:
+                        continue
+                    df = df.loc[: pd.Timestamp(session)]
+                    if not has_session_bar(df, session):
+                        continue
+                    prices[sym] = df
+                    if use_cache:
+                        # A historical run must not replace newer completed data
+                        # in the cache shared with other desk components.
+                        p = _price_cache_dir() / f"{sym.replace('/', '_').upper()}.parquet"
+                        if p.exists():
+                            try:
+                                existing = _normalize_ohlcv(pd.read_parquet(p))
+                                if not existing.empty:
+                                    last = existing.index.max().date()
+                                    if last > session and _cache_written_after_close(p, last):
+                                        continue
+                            except Exception:
+                                pass
+                        _write_cached_price(sym, df, fetched_at=started)
     return prices
 
 

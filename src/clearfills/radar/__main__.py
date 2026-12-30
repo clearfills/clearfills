@@ -9,6 +9,7 @@ import click
 
 from clearfills.radar.output import load_latest_radar_watchlist
 from clearfills.radar.pipeline import run_daily_radar
+from clearfills.radar.sessions import RadarPriceError, resolve_radar_session
 
 
 @click.group("radar")
@@ -33,7 +34,7 @@ _WS_USER_OPT = click.option("--user", default=None, help="User ID whose workspac
 @cli.command("run")
 @_WS_ROOT_OPT
 @_WS_USER_OPT
-@click.option("--date", "as_of_str", default=None, help="As-of date YYYY-MM-DD (default: today)")
+@click.option("--date", "as_of_str", default=None, help="As-of date YYYY-MM-DD, resolved to a completed US session (default: latest completed US session)")
 @click.option("--weights", "weights_path", default=None, help="Optional weights JSON path")
 @click.option("--output-dir", default=None, help="Override output directory")
 @click.option("--social/--no-social", default=False, help="Enable xAI X-velocity lookups on top 10")
@@ -56,20 +57,26 @@ def run_cmd(
     as_json: bool,
 ) -> None:
     """Run the daily Opportunity Radar and write YYYYMMDD.json + YYYYMMDD.md."""
-    as_of = date.fromisoformat(as_of_str) if as_of_str else date.today()
+    try:
+        resolved = resolve_radar_session(date.fromisoformat(as_of_str) if as_of_str else None)
+    except (RadarPriceError, ValueError) as exc:
+        raise click.ClickException(str(exc)) from exc
     ws = _workspace(workspace_root, user)
-    report = run_daily_radar(
-        workspace=ws,
-        as_of=as_of,
-        weights_path=weights_path,
-        output_dir=Path(output_dir) if output_dir else None,
-        write_outputs=True,
-        update_watchlist_hook=not no_watchlist_hook,
-        enable_social=social,
-        enrich_limit=enrich_limit,
-        max_universe=max_universe,
-        require_multi_signal=require_multi_signal,
-    )
+    try:
+        report = run_daily_radar(
+            workspace=ws,
+            as_of=date.fromisoformat(as_of_str) if as_of_str else resolved,
+            weights_path=weights_path,
+            output_dir=Path(output_dir) if output_dir else None,
+            write_outputs=True,
+            update_watchlist_hook=not no_watchlist_hook,
+            enable_social=social,
+            enrich_limit=enrich_limit,
+            max_universe=max_universe,
+            require_multi_signal=require_multi_signal,
+        )
+    except RadarPriceError as exc:
+        raise click.ClickException(str(exc)) from exc
     if as_json:
         click.echo(json.dumps(report.to_dict(), indent=2))
         return
